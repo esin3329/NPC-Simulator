@@ -229,7 +229,7 @@ class RuleTests(unittest.TestCase):
     def test_satisfiability(self):
         spec_data = world_spec_data()
         spec_data["variables"].append({"key": "ratio", "type": "float", "default": 0})
-        spec = WorldSpec.model_validate(spec_data)
+        variables = WorldSpec.model_validate(spec_data).variable_index()
         keys = {"n": "player.reputation", "f": "ratio", "b": "quest.incinerator_key", "s": "player.title"}
         cases = (
             ("n > 5, n < 6", False),
@@ -262,10 +262,10 @@ class RuleTests(unittest.TestCase):
                 short, op, value = part.split(" ")
                 conditions.append(Condition(var=keys[short], op=op, value=value))
             with self.subTest(conditions=text):
-                self.assertEqual(conditions_satisfiable(conditions, spec), expected)
+                self.assertEqual(conditions_satisfiable(conditions, variables), expected)
 
     def test_int_satisfiability_matches_brute_force(self):
-        spec = WorldSpec.model_validate(world_spec_data())
+        variables = WorldSpec.model_validate(world_spec_data()).variable_index()
         tests = [(op, value) for op in ("==", "!=", ">", ">=", "<", "<=") for value in (0, 1, 2)]
         compare = {
             "==": lambda a, b: a == b, "!=": lambda a, b: a != b, ">": lambda a, b: a > b,
@@ -274,7 +274,7 @@ class RuleTests(unittest.TestCase):
         for combination in itertools.combinations(tests, 3):
             conditions = [Condition(var="player.reputation", op=op, value=str(value)) for op, value in combination]
             expected = any(all(compare[op](x, value) for op, value in combination) for x in range(-5, 8))
-            self.assertEqual(conditions_satisfiable(conditions, spec), expected, combination)
+            self.assertEqual(conditions_satisfiable(conditions, variables), expected, combination)
 
     def test_long_lines_use_the_configured_limit(self):
         self.assertEqual(report_for(max_line_length=5)["production_readiness"], "NEEDS_REVIEW")

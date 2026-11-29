@@ -9,6 +9,7 @@ from npcdoc.models import (
     Node,
     NpcDocument,
     Option,
+    Variable,
     WorldSpec,
     find_reference_problems,
     parse_value,
@@ -79,12 +80,12 @@ def _numeric_satisfiable(tests: list[tuple[str, float]], is_int: bool) -> bool:
     return True
 
 
-def conditions_satisfiable(conditions: list[Condition], world_spec: WorldSpec) -> bool:
+def conditions_satisfiable(conditions: list[Condition], variables: dict[str, Variable]) -> bool:
     """Can any variable values satisfy all conditions at once? The game may set variables to
     anything, so only contradictions count. Invalid conditions are reported elsewhere."""
     by_variable: dict[str, list] = {}
     for condition in conditions:
-        variable = world_spec.variable(condition.var)
+        variable = variables.get(condition.var)
         if variable is None:
             continue
         try:
@@ -94,7 +95,7 @@ def conditions_satisfiable(conditions: list[Condition], world_spec: WorldSpec) -
         by_variable.setdefault(variable.key, []).append((condition.op, value))
 
     for key, tests in by_variable.items():
-        kind = world_spec.variable(key).type
+        kind = variables[key].type
         if kind in ("int", "float"):
             if not _numeric_satisfiable(tests, kind == "int"):
                 return False
@@ -128,6 +129,7 @@ def has_project_action(option: Option) -> bool:
 def check_openable(document: NpcDocument, world_spec: WorldSpec) -> tuple[list[Finding], list[Finding]]:
     """Return (issues, warnings) about options and a root that can never open."""
     nodes = document.node_map()
+    variables = world_spec.variable_index()
     issues, warnings = [], []
 
     root = nodes.get(document.root_node)
@@ -145,7 +147,7 @@ def check_openable(document: NpcDocument, world_spec: WorldSpec) -> tuple[list[F
     for node in document.nodes:
         for option in node.options:
             location = f"nodes.{node.id}.options.{option.id}"
-            if not conditions_satisfiable(option.conditions, world_spec):
+            if not conditions_satisfiable(option.conditions, variables):
                 issues.append(
                     Finding("major", "contradictory_conditions", location, "its conditions can never all be true")
                 )

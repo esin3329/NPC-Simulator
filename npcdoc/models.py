@@ -140,8 +140,10 @@ class WorldSpec(_Model):
         _require_unique([variable.key for variable in self.variables], "variable key")
         return self
 
-    def variable(self, key: str) -> Variable | None:
-        return next((variable for variable in self.variables if variable.key == key), None)
+    def variable_index(self) -> dict[str, Variable]:
+        """Build once per pass: looking variables up one by one was half of the validation
+        time on large documents. Not cached, because the model can be edited."""
+        return {variable.key: variable for variable in self.variables}
 
     def allows_action(self, action: str) -> bool:
         return action in BUILTIN_ACTIONS or action in self.actions
@@ -253,8 +255,8 @@ class ReferenceProblem(NamedTuple):
     message: str
 
 
-def _condition_problems(condition: Condition, world_spec: WorldSpec, location: str):
-    variable = world_spec.variable(condition.var)
+def _condition_problems(condition: Condition, variables: dict[str, Variable], location: str):
+    variable = variables.get(condition.var)
     if variable is None:
         yield ReferenceProblem("unknown_variable", location, f"undeclared variable '{condition.var}'")
         return
@@ -270,7 +272,7 @@ def _condition_problems(condition: Condition, world_spec: WorldSpec, location: s
         yield ReferenceProblem("invalid_value", location, f"{exc} for variable '{variable.key}'")
 
 
-def _effect_problems(effect: Effect, world_spec: WorldSpec, location: str):
+def _effect_problems(effect: Effect, world_spec: WorldSpec, variables: dict[str, Variable], location: str):
     if not world_spec.allows_action(effect.action):
         yield ReferenceProblem("unknown_action", location, f"undeclared action '{effect.action}'")
         return
@@ -284,7 +286,7 @@ def _effect_problems(effect: Effect, world_spec: WorldSpec, location: str):
     if effect.action == "set_state" and effect.state and effect.state not in world_spec.states:
         yield ReferenceProblem("unknown_state", location, f"undeclared state '{effect.state}'")
     if effect.action == "set_variable" and effect.key:
-        variable = world_spec.variable(effect.key)
+        variable = variables.get(effect.key)
         if variable is None:
             yield ReferenceProblem("unknown_variable", location, f"undeclared variable '{effect.key}'")
         elif effect.value is not None:
@@ -297,6 +299,7 @@ def _effect_problems(effect: Effect, world_spec: WorldSpec, location: str):
 def find_reference_problems(document: NpcDocument, world_spec: WorldSpec) -> list[ReferenceProblem]:
     """Every use of a state, faction, variable or action that the WorldSpec does not allow."""
     problems: list[ReferenceProblem] = []
+    variables = world_spec.variable_index()
     if world_spec.factions and document.profile.faction not in world_spec.factions:
         problems.append(
             ReferenceProblem("unknown_faction", "profile.faction", f"undeclared faction '{document.profile.faction}'")
@@ -315,9 +318,9 @@ def find_reference_problems(document: NpcDocument, world_spec: WorldSpec) -> lis
         for option in node.options:
             base = f"nodes.{node.id}.options.{option.id}"
             for index, condition in enumerate(option.conditions):
-                problems.extend(_condition_problems(condition, world_spec, f"{base}.conditions.{index}"))
+                problems.extend(_condition_problems(condition, variables, f"{base}.conditions.{index}"))
             for index, effect in enumerate(option.effects):
-                problems.extend(_effect_problems(effect, world_spec, f"{base}.effects.{index}"))
+                problems.extend(_effect_problems(effect, world_spec, variables, f"{base}.effects.{index}"))
     return problems
 
 
