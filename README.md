@@ -188,6 +188,34 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations
 curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 ```
 
+## v2 API (개발 중)
+
+`/api/v2`는 NPC를 데이터 문서로 다룹니다(`docs/design-v2.md`). v1 API와 대시보드는 그대로입니다. 지금 있는 것은 프로젝트, World Spec, NPC 조회·삭제, 검증, v1 번들 가져오기, 프로젝트 번들 다운로드·복원입니다. **생성, job 조회, Unity export는 아직 없습니다.** 모든 문서는 서명 세션 쿠키별로 분리됩니다.
+
+| 라우트 | 설명 |
+| --- | --- |
+| `POST /api/v2/projects` | `{name, world_spec}`. 프로젝트 ID는 서버가 정합니다 |
+| `GET /api/v2/projects`, `GET`·`DELETE /api/v2/projects/{pid}` | 목록, 조회, 삭제 |
+| `PUT /api/v2/projects/{pid}/world-spec` | `If-Match: "r1"` 필수. 저장 후 프로젝트의 모든 NPC를 다시 검증합니다. 리비전이 어긋나면 `412` |
+| `GET /api/v2/projects/{pid}/npcs`, `GET`·`DELETE .../npcs/{npc_id}` | NPC 목록, 최신 리비전과 검증 리포트, 삭제 |
+| `GET .../npcs/{npc_id}/revisions[/{rev}]` | 리비전 이력 |
+| `POST /api/v2/validate` | `{world_spec, npc_document, max_depth?}`. 저장하지 않고 검사합니다 |
+| `POST /api/v2/projects/{pid}/imports` | v1 번들을 기존 프로젝트에 가져오거나(`?npc_id=`로 이름 지정), v2 프로젝트 번들을 새 ID나 빈 프로젝트에 복원합니다 |
+| `GET /api/v2/projects/{pid}/bundle` | World Spec과 NPC 최신 리비전, 가져오기 손실 기록을 담은 번들 |
+
+v1 가져오기에서 버린 조건(`import_losses`)은 리비전과 번들에 함께 저장됩니다. 해당 선택지에 조건을 새로 넣거나 그 선택지를 지우기 전까지 검증 결과는 `READY`가 되지 않습니다.
+
+저장 방식은 `PERSIST_GENERATIONS`를 따릅니다. 현재 방식은 `/api/v1/health`의 `v2_storage`(`file` 또는 `memory`)로 확인합니다.
+
+| 한도 (환경 변수 `V2_*`로 변경) | file | memory |
+| --- | --- | --- |
+| 세션당 프로젝트 / 프로젝트당 NPC / NPC당 리비전 | 20 / 100 / 50 | 5 / 20 / 10 |
+| 세션당 총량 / NPC 문서 1개 | 50MB / 2MB | 10MB / 2MB |
+
+개수 한도를 넘으면 `409`, 크기 한도를 넘으면 `413`을 반환하며, 메시지에 무엇을 지울지 적습니다. 리비전이 넘치면 첫 리비전과 최신 리비전을 남기고 오래된 것부터 지웁니다. memory 모드는 24시간 동안 접근하지 않은 세션의 데이터를 지우고, 서버 전체 256MB를 넘으면 `503`을 반환합니다. 서버를 다시 시작하면 모두 사라지므로 번들을 내려받아 두세요. 본문 한도는 `/validate`와 `PUT world-spec`이 2MB, `/imports`가 10MB이고 그 밖은 `MAX_REQUEST_BODY_BYTES`입니다.
+
+**두 저장 방식 모두 서버 프로세스 하나를 전제로 합니다.** Cloud Run에서는 `--max-instances=1`을 유지하고 uvicorn worker를 늘리지 마세요.
+
 ## Docker / Cloud Run 배포 개요
 
 1. Google Cloud 프로젝트에서 Artifact Registry, Cloud Run, Secret Manager API를 활성화합니다.

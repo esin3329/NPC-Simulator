@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from api_security import RequestBodyLimitMiddleware, SessionCookieMiddleware
+from api_v2 import BODY_LIMITS, create_store, router as v2_router
 from gemini_client import GenerationDeadlineExceeded, deadline, get_sync_deadline_seconds
 from orchestrator import GENERATION_FAILED_MESSAGE, QUOTA_EXCEEDED_MESSAGE, Orchestrator, log_generation_failure, public_error_message
 from schemas import GenerateNpcRequest
@@ -15,6 +16,8 @@ SYNC_DEADLINE_MESSAGE = (
 )
 app = FastAPI(title="XPRIZE NPC Multi-Agent Server")
 orchestrator = Orchestrator()
+# Loaded after Orchestrator, which reads .env.
+app.state.v2_store = create_store(orchestrator.persist_generations)
 BASE_DIR = Path(__file__).resolve().parent
 MAX_REQUEST_BODY_BYTES = max(1, int(os.getenv("MAX_REQUEST_BODY_BYTES", "65536")))
 SESSION_SECRET_CONFIGURED = bool(os.getenv("SESSION_SECRET"))
@@ -30,9 +33,11 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["ETag", "Content-Disposition"],
 )
-app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES, route_limits=BODY_LIMITS)
 app.add_middleware(SessionCookieMiddleware)
+app.include_router(v2_router)
 
 @app.get("/")
 def dashboard():
@@ -49,6 +54,7 @@ def health():
     result = orchestrator.health_status()
     result["config"]["max_request_body_bytes"] = MAX_REQUEST_BODY_BYTES
     result["config"]["session_secret_configured"] = SESSION_SECRET_CONFIGURED
+    result["v2_storage"] = app.state.v2_store.mode
     return result
 
 

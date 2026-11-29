@@ -781,7 +781,14 @@ class DocumentStore:
             raise NotFoundError("not found")
         return [self._get_npc(owner, project_id, npc_id, f"r{number}") for number in numbers]
 
-    def list_npcs(self, owner_id: str, project_id: str) -> list[Revision]:
+    def export_project(self, owner_id: str, project_id: str) -> tuple[Project, list[Revision]]:
+        """A consistent snapshot for a download. An unreadable NPC is an error here: leaving
+        it out would silently lose it when the bundle is restored."""
+        with _write_lock:
+            project = self.get_project(owner_id, project_id)
+            return project, self.list_npcs(owner_id, project_id, strict=True)
+
+    def list_npcs(self, owner_id: str, project_id: str, strict: bool = False) -> list[Revision]:
         """The latest revision of each NPC in the project, ordered by npc_id."""
         owner = self._owner(owner_id)
         self._get_project(owner, project_id)
@@ -792,5 +799,7 @@ class DocumentStore:
                 npc_id = self._stored_id((*base, directory), "npc_id")
                 latest.append(self._get_npc(owner, project_id, npc_id, None))
             except StorageError:
+                if strict:
+                    raise CorruptDocumentError(f"an NPC in {directory} cannot be read") from None
                 logger.warning("Skipping an unreadable NPC in %s", directory)
         return sorted(latest, key=lambda revision: revision.document.npc_id)

@@ -63,6 +63,9 @@
   <body class="min-h-screen text-slate-100 antialiased">
     <main class="mx-auto grid min-h-screen max-w-[1500px] gap-4 px-3 py-3 sm:px-4 lg:grid-cols-[400px_minmax(0,1fr)] lg:px-6 lg:py-6">
       <p id="appStatus" class="col-span-full rounded-md border border-line bg-void/75 px-4 py-3 text-sm text-slate-300" role="status" aria-live="polite" aria-atomic="true">백엔드 연결을 확인하는 중입니다.</p>
+      <p id="storageBanner" role="status" class="rounded-md border border-amber/40 bg-amber/10 px-4 py-3 text-sm text-amber lg:col-span-2" hidden>
+        이 서버는 작업을 보관하지 않습니다. 번들을 내려받으세요.
+      </p>
       <aside class="glass flex flex-col rounded-lg border border-line shadow-deck">
         <header class="border-b border-line px-5 py-5">
           <div class="flex items-center justify-between gap-3">
@@ -679,6 +682,7 @@
           const payload = await readApiResponse(response);
           if (sequence !== healthSequence) return;
           serverPersistsGenerations = payload.config?.persist_generations !== false;
+          $("storageBanner").hidden = payload.v2_storage !== "memory";
           const canUpdateStatus = statusSequence === appStatusSequence && !generationActive;
           if (payload.status === "ok") {
             if (canUpdateStatus) setAppStatus("백엔드와 Gemini 설정이 준비되었습니다.", "success");
