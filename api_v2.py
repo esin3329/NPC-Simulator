@@ -1,7 +1,7 @@
 """/api/v2: projects, NPC documents, validation, import and project bundles (design-v2.md 2.5).
 
-Every route is scoped to the signed browser session. Generation, jobs and Unity export are not
-here yet (design tasks T2, T6 and T9).
+Every route is scoped to the signed browser session. Generation and jobs are not here yet
+(design tasks T2 and T6).
 """
 
 import json
@@ -10,6 +10,8 @@ import os
 import re
 import traceback
 from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -22,6 +24,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
 from api_limits import CPU_RETRY_AFTER_SECONDS, env_int
+from export.runtime_package import RuntimePackageError
+from export.unity_zip import ExportNameError, build_unity_export
 from npcdoc.convert_v1 import ConversionError, convert_v1
 from npcdoc.losses import ImportLoss
 from npcdoc.models import ID_PATTERN, NpcDocument, WorldSpec, find_reference_problems
@@ -55,13 +59,17 @@ logger = logging.getLogger("npc_simulator")
 UNEXPECTED_ERROR_MESSAGE = "Unexpected server error."
 STORAGE_FAILURE_MESSAGE = "Stored data could not be read or written."
 _SECRET_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "SESSION_SECRET")
-# Routes with a per-session rate limit and a CPU slot. GET routes have neither. Edit and
-# export routes get their buckets when they are added.
+# Routes with a per-session rate limit and a CPU slot. Plain reads have neither. The edit
+# route gets its bucket when it is added.
 _CPU_ROUTES = {
     ("POST", "/api/v2/validate"): "validate",
     ("POST", "/api/v2/projects/{project_id}/imports"): "imports",
     ("PUT", "/api/v2/projects/{project_id}/world-spec"): "world_spec",
+    # A GET, but it validates every NPC and builds an archive.
+    ("GET", "/api/v2/projects/{project_id}/exports/unity.zip"): "exports",
 }
+# Where the Unity package lives when the repository includes it.
+DEFAULT_RUNTIME_DIRECTORY = Path(__file__).resolve().parent / "unity" / "com.npcsim.runtime"
 # A full memory store frees room as idle sessions expire; the sweep runs about once a minute.
 _STORAGE_FULL_RETRY_AFTER_SECONDS = 60
 # Google API keys, wherever they come from.
@@ -643,4 +651,41 @@ def download_bundle(project_id: str, request: Request):
         content=content,
         media_type="application/json",
         headers={"Content-Disposition": f'attachment; filename="{project.project_id}.npcsim.json"'},
+    )
+
+
+# --- Unity export ----------------------------------------------------------------------
+
+
+@router.get("/projects/{project_id}/exports/unity.zip", summary="Unity export zip")
+def export_unity(
+    project_id: str, request: Request, include_runtime: bool = False, include_failed: bool = False
+):
+    """Unpack into the Unity project root. FAILED NPCs are left out unless include_failed."""
+    runtime_directory = None
+    if include_runtime:
+        runtime_directory = Path(os.getenv("NPCSIM_RUNTIME_PACKAGE_DIR", "").strip() or DEFAULT_RUNTIME_DIRECTORY)
+    with _storage_errors():
+        project, revisions = _store(request).export_project(_owner(request), project_id)
+        try:
+            export = build_unity_export(
+                project,
+                revisions,
+                generated_at=datetime.now(UTC),
+                include_failed=include_failed,
+                runtime_directory=runtime_directory,
+            )
+        except ExportNameError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except RuntimePackageError as exc:
+            log_failure("v2 runtime package is unavailable", exc)
+            raise HTTPException(
+                status_code=501,
+                detail="This server cannot bundle the runtime package. Export without include_runtime "
+                "and install it from the git URL.",
+            ) from None
+    return Response(
+        content=export.content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{export.file_name}"'},
     )

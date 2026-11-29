@@ -1,0 +1,211 @@
+"""The Unity export zip (design-v2.md 3.1), read by com.npcsim.runtime's importers.
+
+The same input gives the same bytes: entries are sorted, their times are fixed, and only
+generated_at in the manifest reflects when the export was made.
+"""
+
+import csv
+import hashlib
+import io
+import json
+import re
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from export.runtime_package import PACKAGE_NAME, build_runtime_tarball
+from npcdoc.ids import assign_loc_keys
+from storage.documents import Project, Revision
+from validation import validate_npc
+
+
+EXPORT_TYPE = "npcsim.unity-export"
+EXPORT_FORMAT_VERSION = 1
+SCHEMA_VERSION = "2.0"
+RUNTIME_MIN_VERSION = "0.1.0"
+RUNTIME_GIT_URL = (
+    "https://github.com/esin3329/NPC-Simulator.git?path=/unity/com.npcsim.runtime#runtime-v0.1.0"
+)
+MANIFEST_NAME = "npcsim-manifest.json"
+_TEMPLATE = Path(__file__).resolve().parent / "templates" / "README.md.tmpl"
+_ZIP_ENTRY_TIME = (1980, 1, 1, 0, 0, 0)
+# Windows cannot create these names, with or without an extension.
+_WINDOWS_RESERVED = re.compile(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])", re.IGNORECASE)
+
+
+class ExportNameError(ValueError):
+    """The ids cannot become distinct files in a Unity project."""
+
+
+@dataclass(frozen=True)
+class UnityExport:
+    file_name: str
+    content: bytes
+    manifest: dict
+
+
+def _check_file_names(project_id: str, npc_ids: list[str]) -> None:
+    for kind, identifier in [("project_id", project_id), *(("npc_id", item) for item in npc_ids)]:
+        if _WINDOWS_RESERVED.fullmatch(identifier):
+            raise ExportNameError(
+                f"{kind} '{identifier}' is a reserved file name on Windows; use a different id"
+            )
+    by_lower: dict[str, str] = {}
+    for npc_id in npc_ids:
+        other = by_lower.setdefault(npc_id.lower(), npc_id)
+        if other != npc_id:
+            # Windows and macOS would silently overwrite one file with the other.
+            raise ExportNameError(
+                f"npc_id '{other}' and '{npc_id}' differ only in letter case; rename one of them"
+            )
+
+
+def _json_bytes(value) -> bytes:
+    return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _strings_csv(documents) -> bytes:
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(["loc_key", "ko"])
+    for document in documents:
+        for node in document.nodes:
+            writer.writerow([node.loc_key, node.text])
+            writer.writerows([option.loc_key, option.text] for option in node.options)
+        writer.writerows([line.loc_key, line.text] for line in document.ambient_lines)
+    return output.getvalue().encode("utf-8")
+
+
+def _skip_reason(report: dict) -> str:
+    return next(
+        (item["code"] for item in report["issue_details"] if item["severity"] == "critical"), "failed_validation"
+    )
+
+
+def _readme(project: Project, npcs: list[dict], skipped: list[dict], tarball_name: str | None) -> bytes:
+    if tarball_name:
+        tarball_instruction = (
+            f"이 zip의 `Packages/{tarball_name}`를 씁니다. `Packages/manifest.json`의 `dependencies`에 "
+            f"`\"{PACKAGE_NAME}\": \"file:{tarball_name}\"`를 추가하거나, **Add package from tarball...**로 고릅니다."
+        )
+    else:
+        tarball_instruction = (
+            f"이 export에는 tarball이 없습니다. `include_runtime=true`로 다시 받으면 "
+            f"`Packages/{PACKAGE_NAME}-<버전>.tgz`가 들어 있으며, `Packages/manifest.json`의 `dependencies`에 "
+            f"`\"{PACKAGE_NAME}\": \"file:{PACKAGE_NAME}-<버전>.tgz\"`를 추가합니다."
+        )
+    spec = project.world_spec.document
+    needs_review = [item["npc_id"] for item in npcs if item["readiness"] != "READY"]
+    summary = [
+        f"- 포함한 NPC {len(npcs)}개"
+        + (f", 확인이 필요한 NPC: {', '.join(needs_review)}" if needs_review else ""),
+        f"- 제외한 NPC {len(skipped)}개"
+        + (f": {', '.join(item['npc_id'] + ' (' + item['reason'] + ')' for item in skipped)}" if skipped else ""),
+    ]
+    values = {
+        "project_name": " ".join(project.name.split()),
+        "project_id": project.project_id,
+        "git_url": RUNTIME_GIT_URL,
+        "tarball_instruction": tarball_instruction,
+        "actions": ", ".join(f"`{action}`" for action in spec.actions) or "없음",
+        "summary": "\n".join(summary),
+    }
+    template = _TEMPLATE.read_text(encoding="utf-8")
+    # One pass, so that text inside a value (a project name) is never expanded again.
+    return re.sub(r"\{\{(\w+)\}\}", lambda match: values[match.group(1)], template).encode("utf-8")
+
+
+def _zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path in sorted(entries):
+            info = zipfile.ZipInfo(path, date_time=_ZIP_ENTRY_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            # Fixed, so that the bytes do not depend on the server's operating system.
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, entries[path])
+    return buffer.getvalue()
+
+
+def build_unity_export(
+    project: Project,
+    revisions: list[Revision],
+    *,
+    generated_at: datetime,
+    include_failed: bool = False,
+    runtime_directory: Path | None = None,
+) -> UnityExport:
+    """Build the zip from a project snapshot (DocumentStore.export_project).
+
+    `generated_at` is a UTC time. With `runtime_directory`, the runtime package there is
+    bundled under Packages/. Raises ExportNameError or RuntimePackageError."""
+    spec = project.world_spec.document
+    ordered = sorted(revisions, key=lambda revision: revision.document.npc_id)
+    _check_file_names(project.project_id, [revision.document.npc_id for revision in ordered])
+
+    files: dict[str, bytes] = {"WorldSpec.npcworld.json": _json_bytes(spec.model_dump(mode="json"))}
+    npcs, skipped, reports, exported = [], [], [], []
+    for revision in ordered:
+        document = assign_loc_keys(revision.document)
+        npc_id = document.npc_id
+        report = validate_npc(document, spec, import_losses=revision.import_losses)
+        readiness = report["production_readiness"]
+        included = readiness != "FAILED" or include_failed
+        reports.append(
+            {"npc_id": npc_id, "revision_id": revision.revision_id, "included": included, "report": report}
+        )
+        if not included:
+            skipped.append({"npc_id": npc_id, "readiness": readiness, "reason": _skip_reason(report)})
+            continue
+        path = f"Npcs/{npc_id}.npc.json"
+        files[path] = _json_bytes(document.model_dump(mode="json"))
+        exported.append(document)
+        npcs.append(
+            {
+                "npc_id": npc_id,
+                "revision_id": revision.revision_id,
+                "readiness": readiness,
+                "file": path,
+                "import_losses": len(report["import_losses"]),
+            }
+        )
+
+    tarball_name = tarball = None
+    if runtime_directory is not None:
+        _, tarball_name, tarball = build_runtime_tarball(runtime_directory)
+
+    files["Localization/strings.ko.csv"] = _strings_csv(exported)
+    files["Reports/validation-report.json"] = _json_bytes(
+        {"project_id": project.project_id, "world_spec_revision": project.world_spec.revision_id, "npcs": reports}
+    )
+    files["README.md"] = _readme(project, npcs, skipped, tarball_name)
+
+    manifest = {
+        "export_type": EXPORT_TYPE,
+        "export_format_version": EXPORT_FORMAT_VERSION,
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": generated_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "project": {
+            "project_id": project.project_id,
+            "name": project.name,
+            "world_spec_revision": project.world_spec.revision_id,
+        },
+        "runtime": {
+            "package": PACKAGE_NAME,
+            "min_version": RUNTIME_MIN_VERSION,
+            "git_url": RUNTIME_GIT_URL,
+            "bundled_tgz": f"Packages/{tarball_name}" if tarball_name else None,
+        },
+        "npcs": npcs,
+        "skipped": skipped,
+        "files": [{"path": path, "sha256": hashlib.sha256(files[path]).hexdigest()} for path in sorted(files)],
+    }
+    root = f"Assets/NpcSim/{project.project_id}/"
+    entries = {root + path: content for path, content in files.items()}
+    entries[root + MANIFEST_NAME] = _json_bytes(manifest)
+    if tarball_name:
+        entries[f"Packages/{tarball_name}"] = tarball
+    file_name = f"npcsim-{project.project_id}-{generated_at.strftime('%Y%m%d-%H%M%S')}.zip"
+    return UnityExport(file_name, _zip_bytes(entries), manifest)

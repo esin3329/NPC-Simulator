@@ -22,6 +22,7 @@ RATE_DEFAULTS = {
     "validate": ("V2_VALIDATE_PER_MINUTE", 30, 60),
     "imports": ("V2_IMPORTS_PER_HOUR", 10, 3600),
     "world_spec": ("V2_WORLD_SPEC_PER_MINUTE", 10, 60),
+    "exports": ("V2_EXPORTS_PER_HOUR", 30, 3600),
 }
 DEFAULT_MAX_CPU_TASKS = 2
 

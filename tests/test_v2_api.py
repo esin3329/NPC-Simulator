@@ -350,14 +350,15 @@ class V2ConfigurationTests(V2ApiTestCase):
             "V2_MAX_OWNER_BYTES": "200000", "V2_MAX_DOCUMENT_BYTES": "100000",
             "V2_MEMORY_TTL_SECONDS": "600", "V2_MEMORY_TOTAL_BYTES": "300000",
             "V2_VALIDATE_PER_MINUTE": "4", "V2_IMPORTS_PER_HOUR": "5", "V2_WORLD_SPEC_PER_MINUTE": "6",
-            "V2_MAX_CPU_TASKS": "7",
+            "V2_MAX_CPU_TASKS": "7", "V2_EXPORTS_PER_HOUR": "8",
         }
         with patch.dict(os.environ, env, clear=True):
             store, limits = create_store(False), V2Limits.from_env()
 
         self.assertEqual(store.policy, StoragePolicy(1, 2, 3, 200_000, 100_000))
         self.assertEqual((store.backend.ttl_seconds, store.backend.max_total_bytes), (600, 300_000))
-        self.assertEqual([limits.rates[name].limit for name in ("validate", "imports", "world_spec")], [4, 5, 6])
+        names = ("validate", "imports", "world_spec", "exports")
+        self.assertEqual([limits.rates[name].limit for name in names], [4, 5, 6, 8])
         self.assertEqual(limits.max_cpu_tasks, 7)
         self.use(store)
         self.create_project()
@@ -390,7 +391,7 @@ class V2LimitTests(V2ApiTestCase):
 
         self.assertEqual(
             {name: (item.limit, item.window_seconds) for name, item in limits.rates.items()},
-            {"validate": (30, 60), "imports": (10, 3600), "world_spec": (10, 60)},
+            {"validate": (30, 60), "imports": (10, 3600), "world_spec": (10, 60), "exports": (30, 3600)},
         )
         self.assertEqual(limits.max_cpu_tasks, 2)
 

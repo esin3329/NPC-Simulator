@@ -190,7 +190,7 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 
 ## v2 API (개발 중)
 
-`/api/v2`는 NPC를 데이터 문서로 다룹니다(`docs/design-v2.md`). v1 API와 대시보드는 그대로입니다. 지금 있는 것은 프로젝트, World Spec, NPC 조회·삭제, 검증, v1 번들 가져오기, 프로젝트 번들 다운로드·복원입니다. **생성, job 조회, Unity export는 아직 없습니다.** 모든 문서는 서명 세션 쿠키별로 분리됩니다.
+`/api/v2`는 NPC를 데이터 문서로 다룹니다(`docs/design-v2.md`). v1 API와 대시보드는 그대로입니다. 지금 있는 것은 프로젝트, World Spec, NPC 조회·삭제, 검증, v1 번들 가져오기, 프로젝트 번들 다운로드·복원입니다. **생성과 job 조회는 아직 없습니다.** 모든 문서는 서명 세션 쿠키별로 분리됩니다.
 
 | 라우트 | 설명 |
 | --- | --- |
@@ -201,6 +201,7 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 | `GET .../npcs/{npc_id}/revisions[/{rev}]` | 리비전 이력 |
 | `POST /api/v2/validate` | `{world_spec, npc_document, max_depth?}`. 저장하지 않고 검사합니다 |
 | `POST /api/v2/projects/{pid}/imports` | v1 번들을 기존 프로젝트에 가져오거나(`?npc_id=`로 이름 지정), v2 프로젝트 번들을 새 ID나 빈 프로젝트에 복원합니다. 기존 프로젝트에 복원하면 이름과 World Spec을 덮어쓰므로 `If-Match`가 필요합니다(`428`/`412`). 응답에 NPC별 readiness와 `failed_npcs`가 담깁니다 |
+| `GET /api/v2/projects/{pid}/exports/unity.zip` | Unity 프로젝트 루트에 풀 zip. `include_runtime=true`면 런타임 tarball을 담고(서버에 패키지가 없으면 `501`), `include_failed=true`면 `FAILED` NPC도 담습니다. `npc_id`가 대소문자만 다르거나 Windows 예약어면 `409` |
 | `GET /api/v2/projects/{pid}/bundle` | World Spec과 NPC 최신 리비전, 가져오기 손실 기록을 담은 번들 |
 
 v1 가져오기에서 버린 조건(`import_losses`)은 리비전과 번들에 함께 저장됩니다. 해당 선택지에 조건을 새로 넣거나 그 선택지를 지우기 전까지 검증 결과는 `READY`가 되지 않습니다.
@@ -214,7 +215,7 @@ v1 가져오기에서 버린 조건(`import_losses`)은 리비전과 번들에 �
 
 개수 한도를 넘으면 `409`, 크기 한도를 넘으면 `413`을 반환하며, 메시지에 무엇을 지울지 적습니다. 리비전이 넘치면 첫 리비전과 최신 리비전을 남기고 오래된 것부터 지웁니다. memory 모드는 24시간 동안 접근하지 않은 세션의 데이터를 지우고, 서버 전체 256MB를 넘으면 `503`을 반환합니다. 서버를 다시 시작하면 모두 사라지므로 번들을 내려받아 두세요. 본문 한도는 `/validate`와 `PUT world-spec`이 2MB, `/imports`가 해당 모드의 세션당 총량(file 50MB, memory 10MB, `V2_MAX_OWNER_BYTES`를 따름)이고 그 밖은 `MAX_REQUEST_BODY_BYTES`입니다. 세션당 총량을 넘으면 `413`과 `"reason": "owner_quota"`를 반환합니다. file 모드 서버의 큰 번들은 memory 모드 서버에 올릴 수 없습니다.
 
-CPU를 쓰는 라우트는 세션당 호출 한도가 있습니다: `/validate` 분당 30회, `/imports` 시간당 10회, `PUT world-spec` 분당 10회(`429`와 `Retry-After`). 이 작업은 서버 전체에서 동시에 2개까지만 실행하며, 넘으면 `503`과 `Retry-After: 2`를 반환합니다(`V2_MAX_CPU_TASKS`). 세션 쿠키는 새로 받을 수 있으므로 이 전역 상한이 실제 방어선입니다. GET 조회에는 한도가 없습니다. `If-Match`는 강한 비교를 하며(`W/` 태그는 불일치), `*`와 목록도 받습니다.
+CPU를 쓰는 라우트는 세션당 호출 한도가 있습니다: `/validate` 분당 30회, `/imports` 시간당 10회, `PUT world-spec` 분당 10회, Unity export 시간당 30회(`429`와 `Retry-After`). 이 작업은 서버 전체에서 동시에 2개까지만 실행하며, 넘으면 `503`과 `Retry-After: 2`를 반환합니다(`V2_MAX_CPU_TASKS`). 세션 쿠키는 새로 받을 수 있으므로 이 전역 상한이 실제 방어선입니다. export를 제외한 GET 조회에는 한도가 없습니다. `If-Match`는 강한 비교를 하며(`W/` 태그는 불일치), `*`와 목록도 받습니다.
 
 삭제하기 전에 번들을 내려받아 두세요. 삭제는 되돌릴 수 없습니다.
 
