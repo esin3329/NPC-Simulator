@@ -8,6 +8,7 @@ from npcdoc.models import Condition, NpcDocument, WorldSpec
 from tests.v2_fixtures import node, npc_data, option, world_spec_data
 from validation import validate_npc
 from validation import simulate as simulate_module
+from validation.normalize import normalize_state_transitions
 from validation.rules import conditions_satisfiable
 from validation.simulate import simulate
 
@@ -291,6 +292,74 @@ class RuleTests(unittest.TestCase):
         document = assign_loc_keys(NpcDocument.model_validate(npc_data()))
 
         self.assertEqual(validate_npc(document, world_spec_data())["issues"], [])
+
+
+class NormalizeStateTransitionTests(unittest.TestCase):
+    @staticmethod
+    def implicit_transitions() -> NpcDocument:
+        """v1 style: entering a node set the state, so no option says set_state."""
+        data = npc_data()
+        data["nodes"] = [
+            node("root", [option("a", "guard"), option("b", "trust")]),
+            node("guard", [option("c", "calm"), option("d", "stay")], state="Guarded"),
+            node("stay", state="Guarded", is_end=True),
+            node("trust", state="Trusting", is_end=True),
+            node("calm", state="Idle", is_end=True),
+        ]
+        # An explicit but wrong transition is corrected by appending, so the last one wins.
+        data["nodes"][0]["options"][1]["effects"] = [{"action": "set_state", "state": "Guarded"}]
+        return NpcDocument.model_validate(data)
+
+    def test_no_state_mismatch_remains_and_notes_count_the_changes(self):
+        original = self.implicit_transitions()
+        before = original.model_dump()
+        self.assertEqual(codes(validate_npc(original, world_spec_data())).count("state_mismatch"), 3)
+
+        normalized = normalize_state_transitions(original)
+        report = validate_npc(normalized.document, world_spec_data(), notes=normalized.notes)
+
+        self.assertEqual(original.model_dump(), before, "input must not be modified")
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(len(normalized.notes), 3)
+        self.assertEqual({item.code for item in normalized.notes}, {"auto_set_state"})
+        self.assertEqual(report["production_readiness"], "READY")
+        self.assertEqual(report["overall_score"], 100)
+        self.assertEqual(report["issue_count"], 0)
+        self.assertEqual([item["severity"] for item in report["info_details"]], ["info"] * 3)
+        self.assertIn("nodes.root.options.b.effects.1", " ".join(report["info"]))
+        effects = normalized.document.nodes[0].options[1].effects
+        self.assertEqual([effect.state for effect in effects], ["Guarded", "Trusting"])
+        self.assertEqual(normalized.document.nodes[1].options[1].effects, [], "same state needs nothing")
+
+    def test_applying_it_twice_changes_nothing_more(self):
+        first = normalize_state_transitions(self.implicit_transitions())
+        second = normalize_state_transitions(first.document)
+
+        self.assertEqual(second.document, first.document)
+        self.assertEqual(second.notes, [])
+
+    def test_options_with_a_project_action_are_not_touched(self):
+        data = npc_data()
+        data["nodes"][0]["options"][1]["effects"] = [{"action": "open_shop"}]
+        document = NpcDocument.model_validate(data)
+
+        normalized = normalize_state_transitions(document)
+
+        self.assertEqual(normalized.document, document)
+        self.assertEqual(normalized.notes, [])
+        self.assertEqual(len(validate_npc(normalized.document, world_spec_data())["warnings"]), 1)
+
+    def test_broken_links_and_full_effect_lists_are_left_for_the_validator(self):
+        data = npc_data()
+        data["nodes"][0]["options"][0]["next_node_id"] = "gone"
+        data["nodes"][0]["options"][1]["effects"] = [{"action": "give_item", "item_id": f"i{n}"} for n in range(20)]
+        document = NpcDocument.model_validate(data)
+
+        normalized = normalize_state_transitions(document)
+
+        self.assertEqual(normalized.document, document)
+        NpcDocument.model_validate(normalized.document.model_dump())
+        self.assertIn("state_mismatch", codes(validate_npc(normalized.document, world_spec_data())))
 
 
 class SimulationTests(unittest.TestCase):

@@ -29,6 +29,7 @@ from pydantic import (
 
 
 SCHEMA_VERSION = "2.0"
+MAX_EFFECTS = 20
 
 # Ids end up in loc keys, file names, C# constants and Yarn titles, so they stay ASCII and
 # dot-free ("." separates the parts of a loc_key).
@@ -178,7 +179,7 @@ class Option(_Model):
     text: str = Field(min_length=1, max_length=500)
     next_node_id: str = Field(min_length=1, max_length=128)
     conditions: list[Condition] = Field(default_factory=list, max_length=20)
-    effects: list[Effect] = Field(default_factory=list, max_length=20)
+    effects: list[Effect] = Field(default_factory=list, max_length=MAX_EFFECTS)
     loc_key: str | None = Field(default=None, max_length=400, pattern=LOC_KEY_PATTERN)
 
 

@@ -120,7 +120,7 @@ def state_after(node: Node, option: Option) -> str:
     return state
 
 
-def _has_project_action(option: Option) -> bool:
+def has_project_action(option: Option) -> bool:
     known = set(BUILTIN_ACTIONS) | set(REQUIRED_EFFECT_FIELDS)
     return any(effect.action not in known for effect in option.effects)
 
@@ -157,7 +157,7 @@ def check_openable(document: NpcDocument, world_spec: WorldSpec) -> tuple[list[F
                 f"leaves the NPC in '{resulting}', but node '{target.id}' opens only in "
                 f"'{target.state_context}'; add a set_state effect"
             )
-            if _has_project_action(option):
+            if has_project_action(option):
                 # Game code runs project actions and may change the state itself.
                 warnings.append(Finding("minor", "state_depends_on_action", location, message))
             else:

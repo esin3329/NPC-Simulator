@@ -54,10 +54,14 @@ def validate_npc(
     max_depth: int | None = None,
     max_line_length: int = DEFAULT_MAX_LINE_LENGTH,
     scenarios: list[dict] | None = None,
+    notes: list[Finding] | None = None,
     attempt: int = 1,
 ) -> dict:
     """Validate raw data (or models) and always return a report. `scenarios` are optional
     variable presets, {"name": str, "variables": {key: str}}, simulated after the defaults.
+
+    `notes` are "info" findings such as auto_set_state from normalize_state_transitions.
+    They are listed under "info" and never affect the status or score.
 
     Reference checks run apart from parsing, so one report lists reference and graph
     problems together."""
@@ -104,6 +108,8 @@ def validate_npc(
         "issues": [_text(item) for item in findings],
         "issue_details": [item._asdict() for item in findings],
         "warnings": [_text(item) for item in warnings],
+        "info": [_text(item) for item in notes or []],
+        "info_details": [item._asdict() for item in notes or []],
         "overall_score": max(0, score),
         "schema_valid": schema_valid,
         "dialogue_tree_valid": parsed is not None and spec is not None and not tree_findings,
