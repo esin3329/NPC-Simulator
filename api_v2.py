@@ -212,7 +212,7 @@ def create_store(persist: bool) -> DocumentStore:
             log_failure("v2 storage cleanup failed", exc)
         else:
             if removed:
-                logger.warning("Removed %s unfinished v2 project director(ies).", removed)
+                logger.warning("Removed %s leftover v2 folder(s) from unfinished work.", removed)
         return store
     backend = MemoryBackend(
         ttl_seconds=env_int("V2_MEMORY_TTL_SECONDS", MEMORY_TTL_SECONDS, 60),
