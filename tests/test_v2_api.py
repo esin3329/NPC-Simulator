@@ -33,6 +33,13 @@ def v1_bundle(conditions=None) -> dict:
     return {"blueprint": blueprint}
 
 
+def unnamed_spec() -> dict:
+    """The fixture WorldSpec without a project_id, so that the server names the project."""
+    spec = world_spec_data()
+    del spec["project_id"]
+    return spec
+
+
 class V2ApiTestCase(unittest.TestCase):
     def setUp(self):
         tmpdir = tempfile.TemporaryDirectory()
@@ -54,7 +61,7 @@ class V2ApiTestCase(unittest.TestCase):
         return limits
 
     def create_project(self) -> str:
-        response = self.client.post("/api/v2/projects", json={"name": "town", "world_spec": world_spec_data()})
+        response = self.client.post("/api/v2/projects", json={"name": "town", "world_spec": unnamed_spec()})
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["project_id"]
 
@@ -85,6 +92,76 @@ class V2ApiTests(V2ApiTestCase):
         response = self.client.get(npc)
         self.assertEqual(response.status_code, 200)
         self.assertIn("no-store", response.headers["cache-control"])
+
+    def create_named(self, project_id, name="town", client=None):
+        spec = {**world_spec_data(), "project_id": project_id}
+        return (client or self.client).post("/api/v2/projects", json={"name": name, "world_spec": spec})
+
+    def test_a_chosen_project_id_is_kept_and_without_one_the_server_names_it(self):
+        chosen = self.create_named("My_Town_01")
+
+        self.assertEqual(chosen.status_code, 201, chosen.text)
+        self.assertEqual(chosen.json()["project_id"], "My_Town_01")
+        self.assertEqual(chosen.json()["world_spec"]["project_id"], "My_Town_01")
+        self.assertEqual(self.client.get("/api/v2/projects/My_Town_01").status_code, 200)
+        self.assertRegex(self.create_project(), r"^prj_[0-9a-f]{16}$")
+        self.assertEqual(self.create_named("p" * 48).json()["project_id"], "p" * 48)
+
+    def test_a_chosen_project_id_that_breaks_the_rules_is_422_and_creates_nothing(self):
+        for bad in ("con", "COM1", "p" * 49, "bad-id", "../up", "town\n", "", None, 7):
+            with self.subTest(project_id=bad):
+                response = self.create_named(bad)
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.client.get("/api/v2/projects").json(), {"projects": []})
+
+    def test_a_taken_project_id_is_409_and_leaves_the_project_alone(self):
+        self.assertEqual(self.create_named("town_a", "first").status_code, 201)
+
+        again = self.create_named("town_a", "second")
+
+        self.assertEqual(again.status_code, 409, again.text)
+        self.assertEqual(again.json()["detail"], "project 'town_a' already exists")
+        kept = self.client.get("/api/v2/projects/town_a").json()
+        self.assertEqual((kept["name"], kept["world_spec_revision"]), ("first", "r1"))
+        # Ids are per session: another one may use the same id.
+        self.assertEqual(self.create_named("town_a", "theirs", self.other).status_code, 201)
+
+    def test_creating_with_a_chosen_id_does_not_use_the_import_limit(self):
+        self.use_limits(V2Limits({"imports": 1}))
+        for number in range(3):
+            self.assertEqual(self.create_named(f"town_{number}").status_code, 201)
+
+    def test_npc_list_takes_readiness_from_the_cache_and_never_validates(self):
+        pid, imported = self.imported({"items": ["key"]})
+        url = f"/api/v2/projects/{pid}/npcs"
+        detail_url = f"{url}/{imported['npc_id']}"
+
+        def listed():
+            forbidden = AssertionError("the list must not validate")
+            with patch("validation.report.validate_npc", side_effect=forbidden), patch(
+                "api_v2.validate_npc", side_effect=forbidden
+            ):
+                response = self.client.get(url)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["npcs"][0]
+
+        first = listed()
+        detail = self.client.get(detail_url).json()
+        # The import loss caps the cached READY report, as in the detail.
+        self.assertEqual(first["readiness"], "NEEDS_REVIEW")
+        self.assertEqual(first["readiness"], detail["validation"]["production_readiness"])
+        self.assertEqual(first["import_loss_count"], 1)
+        self.assertEqual(first["latest_revision_at"], detail["created_at"])
+
+        current = self.client.get(f"/api/v2/projects/{pid}").json()
+        self.client.put(
+            f"/api/v2/projects/{pid}/world-spec", json=current["world_spec"],
+            headers={"If-Match": f'"{current["world_spec_revision"]}"'},
+        )
+        self.assertIsNone(listed()["readiness"])  # not computed against the new WorldSpec yet
+
+        self.client.get(detail_url)
+        self.assertEqual(listed()["readiness"], "NEEDS_REVIEW")
 
     def test_world_spec_needs_the_latest_revision_and_import_does_not_break_other_npcs(self):
         pid, first = self.imported()
@@ -197,7 +274,7 @@ class V2ApiTests(V2ApiTestCase):
         self.use(DocumentStore(backend=MemoryBackend()))
         for _ in range(MEMORY_POLICY.max_projects):
             self.create_project()
-        response = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": world_spec_data()})
+        response = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": unnamed_spec()})
         self.assertEqual(response.status_code, 409)
         self.assertIn("Delete a project", response.json()["detail"])
         self.assertEqual(self.client.get("/api/v1/health").json()["v2_storage"], "memory")
@@ -288,7 +365,7 @@ class V2ApiTests(V2ApiTestCase):
         pid = self.create_project()
         self.use(DocumentStore(policy=replace(FILE_POLICY, max_owner_bytes=1024), backend=MemoryBackend()))
         response = self.client.post("/api/v2/projects", json={"name": "x" * 200, "world_spec": {
-            **world_spec_data(), "states": ["Idle"] + [f"state_{i}" for i in range(49)]}})
+            **unnamed_spec(), "states": ["Idle"] + [f"state_{i}" for i in range(49)]}})
         self.assertEqual(response.status_code, 413, response.text)
         self.assertEqual(response.json()["detail"]["reason"], "owner_quota")
         self.assertIn("저장 한도 초과(요청 본문이 아니라 계정 총량)", response.json()["detail"]["message"])
@@ -421,7 +498,7 @@ class V2ConfigurationTests(V2ApiTestCase):
         self.assertEqual(limits.max_cpu_tasks, 7)
         self.use(store)
         self.create_project()
-        second = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": world_spec_data()})
+        second = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": unnamed_spec()})
         self.assertEqual(second.status_code, 409)
 
     def test_invalid_environment_values_keep_safe_values(self):
@@ -480,7 +557,7 @@ class V2LimitTests(V2ApiTestCase):
     def test_a_full_memory_store_answers_503_with_retry_after(self):
         self.use(DocumentStore(backend=MemoryBackend(max_total_bytes=10)))
 
-        response = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": world_spec_data()})
+        response = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": unnamed_spec()})
 
         self.assert_limited(response, 503, 60)
 

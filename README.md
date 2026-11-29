@@ -194,10 +194,10 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 
 | 라우트 | 설명 |
 | --- | --- |
-| `POST /api/v2/projects` | `{name, world_spec}`. 프로젝트 ID는 서버가 정합니다 |
+| `POST /api/v2/projects` | `{name, world_spec}`. `world_spec.project_id`를 지정하면 그대로 씁니다. 형식·길이(48자)·Windows 예약어 위반은 `422`, 이미 있으면 `409`입니다. 생략하면 서버가 정합니다 |
 | `GET /api/v2/projects`, `GET`·`DELETE /api/v2/projects/{pid}` | 목록, 조회, 삭제(**되돌릴 수 없음**) |
 | `PUT /api/v2/projects/{pid}/world-spec` | `If-Match: "r1"` 필수. 저장 후 프로젝트의 모든 NPC를 다시 검증합니다. 리비전이 어긋나면 `412` |
-| `GET /api/v2/projects/{pid}/npcs`, `GET`·`DELETE .../npcs/{npc_id}` | NPC 목록, 최신 리비전과 검증 리포트, 삭제(**모든 리비전, 되돌릴 수 없음**) |
+| `GET /api/v2/projects/{pid}/npcs`, `GET`·`DELETE .../npcs/{npc_id}` | NPC 목록, 최신 리비전과 검증 리포트, 삭제(**모든 리비전, 되돌릴 수 없음**). 목록의 `readiness`는 저장된 리포트의 값이고, 아직 계산하지 않았으면 `null`입니다(목록 조회는 검증하지 않으며, NPC를 조회하면 계산됩니다). `latest_revision_at`, `import_loss_count`도 담깁니다 |
 | `GET .../npcs/{npc_id}/revisions[/{rev}]` | 리비전 이력 |
 | `POST /api/v2/validate` | `{world_spec, npc_document, max_depth?}`. 저장하지 않고 검사합니다 |
 | `POST /api/v2/projects/{pid}/imports` | v1 번들을 기존 프로젝트에 가져오거나(`?npc_id=`로 이름 지정), v2 프로젝트 번들을 새 ID나 빈 프로젝트에 복원합니다. 기존 프로젝트에 복원하면 이름과 World Spec을 덮어쓰므로 `If-Match`가 필요합니다(`428`/`412`). 응답에 NPC별 readiness와 `failed_npcs`가 담깁니다 |

@@ -2,21 +2,21 @@
 
 ## Dashboard v2 tab (design-v2 T12) — 2026-11-29
 
-Run on Windows with Python 3.11 (`-c constraints.txt`) against a local Uvicorn server in the desktop app's built-in Chromium browser. No Gemini key was set and no live model call was made. The tab uses the v2 API plus the existing `/api/v1/health`; no server code changed. In `index.html` the only change to the v1 markup is `id="v1App"` on its `<main>`.
+Run on Windows with Python 3.11 (`-c constraints.txt`) against a local Uvicorn server in the desktop app's built-in Chromium browser. No Gemini key was set and no live model call was made. The tab uses the v2 API plus the existing `/api/v1/health`. The first version needed no server change; two follow-ups did (below). In `index.html` the only change to the v1 markup is `id="v1App"` on its `<main>`.
 
-- `python -m unittest discover -s tests`: 365 tests passed.
+- `python -m unittest discover -s tests`: 370 tests passed.
 - `node --check` passed for all 3 inline scripts. The v2 script has no `innerHTML`, `eval`, or similar sink.
 
-### Scenario: memory and file mode (30/30 checks in each, on the final code)
+### Scenario: memory and file mode (40/40 checks in each, on the final code)
 
-A script run inside the page clicked the real buttons. It put files into the file inputs with `DataTransfer` and caught download links, so nothing was saved to disk.
+A script run inside the page clicked the real buttons. It put files into the file inputs with `DataTransfer`, caught download links so nothing was saved to disk, and recorded the requests the page sent.
 
 | Step | Checked | memory | file |
 | --- | --- | --- | --- |
 | Banner | Shown in memory mode only; v1 screen hidden while v2 is open | Passed | Passed |
-| Create project | Reserved name and 49 characters flagged while typing and not sent; a chosen `project_id` is used | Passed | Passed |
+| Create project | Reserved name, 49 characters, and an id differing from the JSON's are not sent; a bad id in the JSON gets the server's 422; a chosen `project_id` is kept through `POST /api/v2/projects` with no import request; a taken id is refused and the project keeps its name; a blank id gets a server-made one | Passed | Passed |
 | v1 import | One lost condition with its original text; conversion warnings and dropped fields | Passed | Passed |
-| NPC detail and list | Issues by severity with location; warnings, info, simulation, document JSON; readiness badges and loss counts | Passed | Passed |
+| NPC detail and list | Issues by severity with location; warnings, info, simulation, document JSON; readiness badges, loss counts, revision times. With cached reports the list reads no NPC detail; after a World Spec change it reads each NPC once, then none | Passed | Passed |
 | Export | Skipped FAILED NPC previewed; zip keeps the server's file name; `include_runtime` adds the runtime tarball | Passed | Passed |
 | Bundle | Holds both NPCs and the import loss | Passed | Passed |
 | World Spec | `If-Match` conflict keeps the edit and says to reload; saving after reload re-validates both NPCs; a 422 is shown as a sentence | Passed | Passed |
@@ -28,6 +28,8 @@ A script run inside the page clicked the real buttons. It put files into the fil
 In file mode the projects were still listed after a server restart.
 
 ### Other checks
+
+These were run on the first version (`2c8a068`) and not repeated after the follow-ups.
 
 | Check | How | Result |
 | --- | --- | --- |
@@ -49,10 +51,10 @@ The first browser run found one defect, now fixed and covered by the scenario: a
 - The 501 message (runtime package missing on the server) was not triggered.
 - The downloaded zip was not imported into a Unity project. Browsers other than Chromium were not tried.
 
-### Server gaps found (not changed here)
+### Server follow-ups (changed after the first version)
 
-1. `POST /api/v2/projects` replaces a client-supplied `project_id` with its own, while the design says a chosen id must not be rewritten. The tab creates a chosen id by restoring an empty bundle into it, which counts against the import limit of 10 per hour.
-2. The NPC list route has no readiness, so the tab reads each NPC's detail one after another.
+1. `POST /api/v2/projects` replaced a client-supplied `project_id` with its own. It now keeps it, answers 422 for a bad format, more than 48 characters, or a Windows reserved name, and 409 for a taken id, and names the project itself only when the id is omitted. An id with surrounding spaces or a line break, which the model would have trimmed, is also 422. The tab no longer creates projects by restoring an empty bundle, so creating does not count against the import limit.
+2. The NPC list now has `readiness` (from the cached report only, `null` when not computed; listing never validates) and `latest_revision_at`, which replaces `updated_at`. `import_loss_count` was already there. The tab reads an NPC's detail only when `readiness` is `null`.
 
 ## Earlier reports
 

@@ -1330,7 +1330,7 @@
 
         function createCard() {
           const name = el("input", { class: STYLE.input, id: "v2NewName", required: true, maxlength: "200" });
-          const id = projectIdInput({ id: "v2NewId", placeholder: "비워 두면 서버가 정합니다" });
+          const id = projectIdInput({ id: "v2NewId", placeholder: "비워 두면 JSON의 project_id, 없으면 서버가 정합니다" });
           const spec = el("textarea", { class: `${STYLE.input} min-h-40 font-mono`, id: "v2NewSpec", spellcheck: "false" });
           spec.value = JSON.stringify({ states: ["Idle", "Guarded", "Trusting"], variables: [], factions: [], actions: [] }, null, 2);
           const submit = el("button", { type: "submit", class: STYLE.primary }, "프로젝트 만들기");
@@ -1344,24 +1344,19 @@
               if (problem) throw new ApiError(0, `project_id: ${problem}`);
               const worldSpec = parseSpec(spec.value);
               const chosen = id.input.value.trim();
-              let projectId;
-              if (!chosen) {
-                projectId = (await getJson("POST", "/projects", { body: { name: name.value, world_spec: worldSpec } })).project_id;
-              } else {
-                // POST /projects always assigns its own id. A chosen id is created by restoring an
-                // empty bundle into it; an existing id is refused (409 or 428), never overwritten.
-                const empty = { bundle_type: "npcsim.project", schema_version: "2.0", project_name: name.value,
-                  world_spec: { ...worldSpec, schema_version: "2.0", project_id: chosen }, npcs: [] };
-                try {
-                  projectId = (await getJson("POST", `/projects/${encodeURIComponent(chosen)}/imports`, { body: empty })).project.project_id;
-                } catch (error) {
-                  if (error.status === 409 || error.status === 428) {
-                    throw new ApiError(error.status, /limit|한도/i.test(describeDetail(error.detail)) ? error.message : `'${chosen}'는 이미 있는 프로젝트 ID입니다. 다른 ID를 쓰세요.`);
-                  }
-                  throw error;
-                }
+              if (chosen && "project_id" in worldSpec && worldSpec.project_id !== chosen) {
+                throw new ApiError(0, "project_id 칸과 World Spec JSON의 project_id가 다릅니다. 같게 맞추거나 한쪽을 지우세요.");
               }
-              await showProject(projectId, "프로젝트를 만들었습니다.");
+              let created;
+              try {
+                created = await getJson("POST", "/projects", { body: { name: name.value, world_spec: chosen ? { ...worldSpec, project_id: chosen } : worldSpec } });
+              } catch (error) {
+                // The project count limit also answers 409 and keeps its own text.
+                const taken = error.status === 409 && /^project '(.+)' already exists$/.exec(describeDetail(error.detail));
+                if (taken) throw new ApiError(409, `'${taken[1]}'는 이미 있는 프로젝트 ID입니다. 다른 ID를 쓰세요. 아무것도 바꾸지 않았습니다.`);
+                throw error;
+              }
+              await showProject(created.project_id, "프로젝트를 만들었습니다.");
             });
           });
           return card("새 프로젝트", form);
@@ -1428,9 +1423,11 @@
 
         const projectPath = (project) => `/projects/${encodeURIComponent(project.project_id)}`;
 
-        // The list route has no readiness, so each NPC's report is read one after another.
+        // The list has readiness only for cached reports. For the rest (null) the detail is
+        // read, which computes it, one NPC after another.
         async function loadReadiness(project, npcs, token, onResult) {
-          for (const npc of npcs) {
+          for (const npc of npcs) if (npc.readiness) onResult(npc, npc.readiness);
+          for (const npc of npcs.filter((item) => !item.readiness)) {
             if (stale(token)) return;
             try {
               const detail = await getWithRetry(`${projectPath(project)}/npcs/${encodeURIComponent(npc.npc_id)}`);
@@ -1455,7 +1452,7 @@
               button(npc.display_name, () => showNpc(project.project_id, npc.npc_id), "link"),
               el("span", { class: STYLE.muted }, npc.npc_id), slot,
               el("span", { class: STYLE.muted }, `가져오기 손실 ${npc.import_loss_count}건`),
-              el("span", { class: STYLE.muted }, `${npc.revision_id} · ${new Date(npc.updated_at).toLocaleString()}`));
+              el("span", { class: STYLE.muted }, `${npc.revision_id} · ${new Date(npc.latest_revision_at).toLocaleString()}`));
           }, "아직 NPC가 없습니다. 'v1 가져오기'로 추가할 수 있습니다.");
           const remove = button("프로젝트 삭제", () => confirmDelete(project, null), "danger");
           body.replaceChildren(card("NPC 목록", rows), el("div", {}, remove));

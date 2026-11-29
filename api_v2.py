@@ -454,10 +454,13 @@ def _etag(response: Response, revision_id: str) -> None:
 def create_project(request: Request, response: Response, body: Any = Body(...)):
     with _storage_errors():
         data = CreateProjectRequest.model_validate(_json_object(body))
-        # The server names projects; the other fields come from the client.
-        spec = WorldSpec.model_validate(
-            {**data.world_spec, "schema_version": "2.0", "project_id": f"prj_{uuid4().hex[:16]}"}
-        )
+        spec_data = {**data.world_spec, "schema_version": "2.0"}
+        # A chosen project_id is used as given or refused, never rewritten (design-v2.md 3.1).
+        spec_data.setdefault("project_id", f"prj_{uuid4().hex[:16]}")
+        spec = WorldSpec.model_validate(spec_data)
+        if spec.project_id != spec_data["project_id"]:
+            # The model trims strings, which would rename the project the client asked for.
+            raise InvalidRequestError("world_spec.project_id must not start or end with spaces or line breaks")
         project = _store(request).create_project(_owner(request), spec, data.name)
     _etag(response, project.world_spec.revision_id)
     return _project_detail(project)
@@ -523,19 +526,25 @@ def put_world_spec(project_id: str, request: Request, response: Response, body: 
 @router.get("/projects/{project_id}/npcs")
 def list_npcs(project_id: str, request: Request):
     with _storage_errors():
-        revisions = _store(request).list_npcs(_owner(request), project_id)
-    return {
-        "npcs": [
-            {
-                "npc_id": item.document.npc_id,
-                "display_name": item.document.profile.display_name,
-                "revision_id": item.revision_id,
-                "updated_at": item.created_at,
-                "import_loss_count": len(item.import_losses),
-            }
-            for item in revisions
-        ]
-    }
+        store, owner = _store(request), _owner(request)
+        revisions = store.list_npcs(owner, project_id)
+        world_spec = store.get_world_spec(owner, project_id)
+        npcs = []
+        for item in revisions:
+            # Only a cached report is read: listing never validates. None means not computed
+            # yet; reading the NPC computes it.
+            report = store.cached_report(owner, project_id, item, world_spec)
+            npcs.append(
+                {
+                    "npc_id": item.document.npc_id,
+                    "display_name": item.document.profile.display_name,
+                    "revision_id": item.revision_id,
+                    "latest_revision_at": item.created_at,
+                    "import_loss_count": len(item.import_losses),
+                    "readiness": report["production_readiness"] if report else None,
+                }
+            )
+    return {"npcs": npcs}
 
 
 @router.get("/projects/{project_id}/npcs/{npc_id}")
