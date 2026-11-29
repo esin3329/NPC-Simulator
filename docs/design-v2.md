@@ -191,6 +191,13 @@ v1 `NpcBlueprint`에서 바뀌는 점:
   - `factions`가 빈 목록이면 팩션을 추가하지 않는다. 추가하면 다른 NPC가 갑자기 팩션 제한을 받는다.
   - World Spec이 바뀌면 새 World Spec 리비전으로 저장하고, 같은 프로젝트의 다른 NPC를 다시 검증한다(2.5 `PUT world-spec`과 같은 경로). 덧붙이기만 하므로 다른 NPC가 새로 실패하는 일은 없어야 한다. 이를 테스트로 확인한다.
 
+#### 1.3.4 런타임 진행 정책 (T10 구현, `claude/unity-runtime-5b0d17` `5de51df` 기준)
+
+- **시작 불가:** 현재 상태에서 root 노드가 열리지 않으면 `StartDialogue()`는 경고만 남기고 대화를 시작하지 않는다. 검증기의 `root_never_opens`(major)와 짝을 이룬다. 게임 코드는 `CanStartDialogue`로 미리 확인할 수 있다.
+- **진행 불가:** 액션 핸들러가 상태를 바꿔서 다음 노드에 들어갈 수 없게 되면, 경고를 남기고 대화를 끝낸다(`DialogueEnded` 발생). 검증기의 `state_depends_on_action` 경고와 짝을 이룬다.
+- **설계 추가 제안(0.2, 호환 유지):** 이벤트 시그니처는 그대로 두고, 왜 끝났는지 알 수 있게 `LastEndReason` 속성(`Completed`, `EndedByCaller`, `Blocked`)을 둔다. 게임은 `Blocked`일 때 "말을 걸 수 없음" 같은 반응을 할 수 있다.
+- **검증 범위:** 런타임은 Unity 6000.6에서 EditMode 5/5, PlayMode 46/46 통과, 경고 0(`-warnaserror+`)이다. 시뮬레이션 결과(경로 수, 도달 노드, 끝 노드)가 서버 `validation.simulate`와 같다는 것도 확인했다. **Unity 2022.3과 CI(T11)는 아직 검증하지 못했다.** 1단계 완료 기준의 "2022.3 LTS와 Unity 6 컴파일"은 아직 열려 있다.
+
 ### 1.4 C# 코드가 생기는 곳 (전부 결정적)
 
 | 산출물 | 생성 주체 | 컴파일 검증 |
@@ -372,29 +379,73 @@ v1 엔드포인트(`/api/v1/*`)는 1단계 동안 유지하고 이후 deprecated
 
 ### 3.1 Unity zip (기본)
 
+**T9 확정 구성** (런타임 `com.npcsim.runtime` 0.1.0, `claude/unity-runtime-5b0d17` `5de51df`의 임포터 동작 기준)
+
 ```text
-npcsim-export-{project_slug}-{yyyyMMdd-HHmm}.zip
-├─ README.md                         설치 방법, 런타임 버전 요구사항, 씬 연결 3단계
-├─ manifest.json                     schema_version, runtime_version 범위, 생성 시각, 파일 해시, 리비전 ID
-├─ Packages/
-│  └─ (선택) com.npcsim.runtime-{ver}.tgz   런타임을 같이 받는 옵션. 기본은 git URL이나 OpenUPM 안내
-└─ Assets/NpcSim/{ProjectName}/
-   ├─ WorldSpec.npcworld.json         ScriptedImporter가 WorldSpec ScriptableObject로 변환
-   ├─ Npcs/
-   │  ├─ guard_kim.npc.json           NpcDefinition ScriptableObject로 임포트
-   │  └─ ...
-   ├─ Localization/
-   │  └─ strings.ko.csv               loc_key, ko(, en ...): Unity Localization에서 임포트 가능
-   ├─ Generated/
-   │  ├─ NpcSimIds.g.cs               (선택) 상수: 상태, 변수, NPC ID
-   │  └─ Actions/                     (선택) 커스텀 액션 partial 스텁
-   └─ Reports/
-      └─ validation.json              export 시점 검증 리포트
+npcsim-{project_id}-{yyyyMMdd-HHmmss}.zip          ← Unity 프로젝트 루트에 그대로 풀면 된다
+├─ Assets/NpcSim/{project_id}/
+│  ├─ README.md                       설치·연결 안내(TextAsset으로 보임, 무해)
+│  ├─ npcsim-manifest.json            export 메타데이터(아래). 임포터 대상이 아님(TextAsset)
+│  ├─ WorldSpec.npcworld.json         → WorldSpecAsset
+│  ├─ Npcs/
+│  │  ├─ {npc_id}.npc.json            → NpcDefinition (WorldSpec은 상위 폴더에서 자동으로 찾음)
+│  │  └─ ...
+│  ├─ Localization/
+│  │  └─ strings.ko.csv               loc_key,ko (1단계는 한국어 1열)
+│  └─ Reports/
+│     └─ validation-report.json       export 시점 NPC별 검증 리포트
+└─ Packages/                           (선택: include_runtime=true일 때만)
+   └─ com.npcsim.runtime-{ver}.tgz    오프라인·비공개 설치용
 ```
 
-- `.json`을 직접 넣는 방식(ScriptedImporter)을 기본으로 한다. `.asset`(YAML)을 서버에서 만드는 방식은 GUID 관리와 Unity 버전 직렬화 차이 때문에 피한다.
-- 같은 프로젝트를 다시 export해도 파일 경로와 ID가 같다. 덮어쓰면 임포터가 기존 에셋을 갱신해 씬 참조가 깨지지 않는다.
-- `.meta` 파일은 넣지 않는다. GUID는 Unity가 만들고, 덮어쓰기로 유지된다.
+**파일 이름과 경로 규칙**
+- **zip 루트에는 파일을 두지 않는다.** `Assets/NpcSim/{project_id}/`와 (선택) `Packages/*.tgz` 아래에만 둔다. 사용자가 프로젝트 루트에 풀어도 기존 파일(`README.md`, `Packages/manifest.json` 등)을 덮어쓰지 않는다. 이전 초안의 루트 `README.md`, `manifest.json`은 이 이유로 옮겼다.
+- 폴더 이름에는 표시 이름 대신 **`project_id`**(ASCII)를 쓴다. NPC 파일은 **`{npc_id}.npc.json`**이다. id는 바뀌지 않으므로 다시 export해도 경로가 같다. Unity는 같은 경로에 덮어쓴 파일의 GUID를 유지하고, 임포터의 메인 오브젝트 식별자도 고정(`"main"`)이므로 씬과 프리팹 참조가 유지된다. 이는 T10 테스트로 확인했다.
+- **에셋 이름:** Unity는 임포트한 메인 에셋 이름을 파일 이름(`guard_kim.npc`)으로 덮어쓴다. 게임 코드와 README 예제는 에셋 이름 대신 `NpcDefinition`의 `npc_id` 필드를 쓰도록 안내한다.
+- **WorldSpec 찾기:** 임포터는 NPC 파일이 있는 폴더부터 위로 올라가며 처음 찾은 `*.npcworld.json`(같은 폴더에 여럿이면 이름순 첫 번째)을 쓴다. 그래서 프로젝트 폴더마다 정확히 하나의 `WorldSpec.npcworld.json`을 두고, `Assets/NpcSim/` 바로 아래에는 두지 않는다. 이 규칙도 README에 적는다. 이 레이아웃이면 여러 프로젝트를 한 Unity 프로젝트에 함께 넣어도 섞이지 않는다.
+- **씬 파일은 넣지 않는다.** 직렬화 형식이 Unity 버전마다 다르다. 샘플 UI도 런타임 패키지 샘플처럼 코드로 만든다.
+- **`Generated/`(`NpcSimIds.g.cs`, 액션 스텁)는 1단계 zip에 넣지 않는다**(2단계). `.meta`도 넣지 않는다.
+- **결정성:** zip 항목은 경로순으로 정렬하고, 항목 수정 시각은 고정값(1980-01-01 00:00)으로 둔다. 같은 입력이면 `npcsim-manifest.json`의 `generated_at` 외에는 바이트가 같다. zip 파일 이름의 시각은 내려받기용 표시일 뿐이다.
+
+**어떤 NPC를 넣는가**
+- `READY`와 `NEEDS_REVIEW`인 NPC는 넣는다.
+- `FAILED`인 NPC(끊긴 링크, 순환 등)는 기본으로 **빼고** manifest의 `skipped`에 사유와 함께 적는다. `include_failed=true`로 강제로 넣을 수 있다. 빼는 이유는 런타임 임포트 경고나 진행 불가 대화가 게임에 들어가는 것을 막기 위해서다.
+- 다시 export해도 예전에 넣었다가 지금은 빠지거나 삭제된 NPC 파일은 사용자 프로젝트에서 지워지지 않는다. manifest의 `npcs[]` 목록과 비교하라고 README에 안내한다. 자동 삭제는 하지 않는다.
+
+**`npcsim-manifest.json`**
+```json
+{
+  "export_type": "npcsim.unity-export",
+  "export_format_version": 1,
+  "schema_version": "2.0",
+  "generated_at": "2026-11-29T12:00:00Z",
+  "project": {"project_id": "...", "name": "...", "world_spec_revision": "..."},
+  "runtime": {
+    "package": "com.npcsim.runtime",
+    "min_version": "0.1.0",
+    "git_url": "https://github.com/esin3329/NPC-Simulator.git?path=/unity/com.npcsim.runtime#runtime-v0.1.0",
+    "bundled_tgz": null
+  },
+  "npcs": [{"npc_id": "guard_kim", "revision_id": "...", "readiness": "READY", "file": "Npcs/guard_kim.npc.json", "import_losses": 0}],
+  "skipped": [{"npc_id": "...", "readiness": "FAILED", "reason": "broken_link"}],
+  "files": [{"path": "WorldSpec.npcworld.json", "sha256": "..."}]
+}
+```
+`files[].path`는 `Assets/NpcSim/{project_id}/` 기준 상대 경로다. manifest 자신은 `files`에 넣지 않는다.
+
+**README.md (zip 안) 필수 항목**
+1. **런타임 설치(택 1):**
+   - 기본: Package Manager → Add package from git URL → `…NPC-Simulator.git?path=/unity/com.npcsim.runtime#runtime-v{ver}`. 저장소 공개(D1)와 `runtime-v0.1.0` 태그가 있어야 한다. 태그는 T11/T14에서 만든다.
+   - 오프라인: zip의 `Packages/com.npcsim.runtime-{ver}.tgz`를 쓴다. `Packages/manifest.json`의 dependencies에 `"com.npcsim.runtime": "file:com.npcsim.runtime-{ver}.tgz"`를 추가한다.
+   - 요구 Unity: 2022.3 이상
+2. **데이터 넣기:** zip을 프로젝트 루트에 푼다(덮어쓰는 기존 파일 없음).
+3. **연결 3단계:** GameObject에 `NpcController` 추가 → `definition`에 `{npc_id}.npc` 에셋 지정 → `NodeEntered`, `DialogueEnded` 이벤트를 UI에 연결한다. 패키지 샘플 "Basic Dialogue (uGUI)"를 가리킨다.
+4. **런타임 동작 메모:** 1.3.4의 시작 불가·진행 불가 정책과 `CanStartDialogue`
+5. 프로젝트 고유 액션은 `IActionHandler`로 등록한다. 등록하지 않은 액션이 실행되면 경고가 난다.
+6. 다시 export하면 덮어쓰고, 지운 NPC는 직접 삭제한다.
+7. `validation-report.json`에서 `NEEDS_REVIEW` NPC와 `import_losses`를 확인한다.
+
+**`.json`과 ScriptedImporter를 쓰는 이유(유지):** 서버에서 `.asset`(YAML)을 만들면 GUID를 관리해야 하고 Unity 버전마다 직렬화 형식도 다르다. 그래서 피한다.
 
 ### 3.2 어댑터
 
