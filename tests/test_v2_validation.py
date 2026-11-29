@@ -212,6 +212,9 @@ class RuleTests(unittest.TestCase):
         report = report_for(lambda data: data["profile"].update(initial_state="Guarded"))
 
         self.assertEqual(codes(report), ["root_never_opens"])
+        # design-v2 1.3.1: major, not critical, since a game may change state outside dialogue.
+        self.assertEqual(report["issue_details"][0]["severity"], "major")
+        self.assertEqual(report["production_readiness"], "NEEDS_REVIEW")
         self.assertEqual(report["simulation"][0]["path_count"], 0)
 
     def test_contradictory_conditions_are_reported(self):

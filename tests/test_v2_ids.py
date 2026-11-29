@@ -162,6 +162,28 @@ class CSharpNameTests(unittest.TestCase):
             self.assertLessEqual(len(identifier), 128)
 
 
+class DigitLeadingIdTests(unittest.TestCase):
+    """design-v2 1.3.1: ids may start with a digit; C# and Yarn names add a prefix."""
+
+    def test_digit_leading_ids_are_valid_and_prefixed_in_generated_names(self):
+        data = raw_document([node("1st", [option("2", "3_end")]), node("3_end", is_end=True)], "1st")
+        data["npc_id"] = "7guard"
+
+        assigned = ids.assign_ids(data)
+        document = ids.assign_loc_keys(NpcDocument.model_validate(assigned))
+
+        self.assertEqual(assigned, data, "valid ids are not rewritten")
+        self.assertEqual(document.nodes[0].loc_key, "npc.7guard.1st")
+        self.assertEqual(
+            ids.csharp_identifiers(["1st", "2", "3_end", "7guard"]),
+            {"1st": "_1st", "2": "_2", "3_end": "_3End", "7guard": "_7guard"},
+        )
+        titles = ids.yarn_node_titles([("7guard", "1st"), ("7guard", "3_end")])
+        self.assertEqual(titles[("7guard", "1st")], "npc_7guard_1st")
+        for title in titles.values():
+            self.assertRegex(title, r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
 class YarnNameTests(unittest.TestCase):
     def test_titles_are_unique_across_npcs(self):
         keys = [("guard", "root"), ("merchant", "root"), ("a_b", "c"), ("a", "b_c")]
