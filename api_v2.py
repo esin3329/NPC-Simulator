@@ -167,13 +167,23 @@ router = APIRouter(prefix="/api/v2", route_class=V2Route)
 
 BUNDLE_TYPE = "npcsim.project"
 _MB = 1024 * 1024
-IMPORT_BODY_BYTES = 10 * _MB
 LARGE_BODY_BYTES = 2 * _MB
+
+
+def _import_body_limit(scope) -> tuple[int, str | None]:
+    """As much as an owner may store, so a bundle downloaded from a server in the same mode
+    can always be uploaded again."""
+    store = scope["app"].state.v2_store
+    limit = store.policy.max_owner_bytes
+    note = f"(메모리 모드 한도 {limit / _MB:g}MB)" if store.mode == "memory" else None
+    return limit, note
+
+
 # (method, path pattern, limit). Other requests keep MAX_REQUEST_BODY_BYTES.
 BODY_LIMITS = (
     ("POST", r"/api/v2/validate/?", LARGE_BODY_BYTES),
     ("PUT", r"/api/v2/projects/[^/]+/world-spec/?", LARGE_BODY_BYTES),
-    ("POST", r"/api/v2/projects/[^/]+/imports/?", IMPORT_BODY_BYTES),
+    ("POST", r"/api/v2/projects/[^/]+/imports/?", _import_body_limit),
     # Edit operations are small; this holds even if the general limit is raised.
     ("POST", r"/api/v2/projects/[^/]+/npcs/[^/]+/edits/?", 64 * 1024),
 )
@@ -359,7 +369,7 @@ def _npc_detail(revision: Revision, world_spec: WorldSpec) -> dict:
 
 
 def _revalidate(store: DocumentStore, owner: str, project_id: str) -> list[dict]:
-    """Check every NPC against the current WorldSpec, after it changed."""
+    """Check every NPC against the current WorldSpec, after it changed or was restored."""
     world_spec = store.get_world_spec(owner, project_id).document
     results = []
     for revision in store.list_npcs(owner, project_id):
@@ -429,10 +439,20 @@ def get_project(project_id: str, request: Request, response: Response):
     return _project_detail(project)
 
 
-@router.delete("/projects/{project_id}", status_code=204)
+def _deleted(kind: str, identifier: str) -> dict:
+    return {
+        "deleted": {kind: identifier},
+        "irreversible": True,
+        "message": "모든 리비전을 삭제했습니다. 되돌릴 수 없습니다.",
+    }
+
+
+@router.delete("/projects/{project_id}", summary="프로젝트와 모든 NPC 삭제 (되돌릴 수 없음)")
 def delete_project(project_id: str, request: Request):
+    """되돌릴 수 없습니다. 먼저 GET .../bundle로 번들을 내려받으세요."""
     with _storage_errors():
         _store(request).delete_project(_owner(request), project_id)
+    return _deleted("project_id", project_id)
 
 
 @router.put("/projects/{project_id}/world-spec")
@@ -489,10 +509,12 @@ def get_npc(project_id: str, npc_id: str, request: Request, response: Response):
     return _npc_detail(revision, world_spec)
 
 
-@router.delete("/projects/{project_id}/npcs/{npc_id}", status_code=204)
+@router.delete("/projects/{project_id}/npcs/{npc_id}", summary="NPC와 모든 리비전 삭제 (되돌릴 수 없음)")
 def delete_npc(project_id: str, npc_id: str, request: Request):
+    """되돌릴 수 없습니다. 먼저 GET .../bundle로 번들을 내려받으세요."""
     with _storage_errors():
         _store(request).delete_npc(_owner(request), project_id, npc_id)
+    return _deleted("npc_id", npc_id)
 
 
 @router.get("/projects/{project_id}/npcs/{npc_id}/revisions")
@@ -534,10 +556,13 @@ def _restore_bundle(request: Request, project_id: str, body: dict) -> dict:
     project = store.restore_project(
         owner, spec, bundle.project_name, documents, losses, expected_revision=_if_match(request)
     )
+    npcs = _revalidate(store, owner, project_id)
     return {
         "restored": True,
         "project": _project_detail(project),
-        "npcs": _revalidate(store, owner, project_id),
+        "npcs": npcs,
+        "failed_npcs": [item["npc_id"] for item in npcs if item["production_readiness"] == "FAILED"],
+        "needs_attention_count": sum(item["production_readiness"] != "READY" for item in npcs),
     }
 
 

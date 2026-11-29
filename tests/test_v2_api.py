@@ -12,8 +12,16 @@ import httpx
 from fastapi.testclient import TestClient
 
 from api_limits import V2Limits
+from api_v2 import create_store
 from main import app
-from storage.documents import FILE_POLICY, MEMORY_POLICY, DocumentStore, MemoryBackend, StorageBusyError
+from storage.documents import (
+    FILE_POLICY,
+    MEMORY_POLICY,
+    DocumentStore,
+    MemoryBackend,
+    StorageBusyError,
+    StoragePolicy,
+)
 from tests.test_product_regression import SAMPLE_BLUEPRINT
 from tests.v2_fixtures import npc_data, world_spec_data
 
@@ -139,7 +147,10 @@ class V2ApiTests(V2ApiTestCase):
         bundle = self.client.get(f"/api/v2/projects/{pid}/bundle")
         self.assertEqual(bundle.status_code, 200)
         self.assertIn("attachment", bundle.headers["content-disposition"])
-        self.assertEqual(self.client.delete(f"/api/v2/projects/{pid}").status_code, 204)
+        deleted = self.client.delete(f"/api/v2/projects/{pid}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertTrue(deleted.json()["irreversible"])
+        self.assertIn("되돌릴 수 없습니다", deleted.json()["message"])
         restored = self.client.post(f"/api/v2/projects/{pid}/imports", json=bundle.json())
         self.assertEqual(restored.status_code, 201, restored.text)
         npc = self.client.get(f"/api/v2/projects/{pid}/npcs/{imported['npc_id']}").json()
@@ -250,6 +261,46 @@ class V2ApiTests(V2ApiTestCase):
             busy = self.client.delete(f"/api/v2/projects/{pid}")
         self.assertEqual((busy.status_code, busy.headers["retry-after"]), (503, "2"))
 
+    def test_the_import_limit_follows_the_owner_total_of_the_mode(self):
+        headers = {"Content-Type": "application/json"}
+        for backend, policy, note in (
+            (MemoryBackend(), replace(MEMORY_POLICY, max_owner_bytes=3 * 1024 * 1024), "메모리 모드 한도 3MB"),
+            (None, replace(FILE_POLICY, max_owner_bytes=4 * 1024 * 1024), None),
+        ):
+            with self.subTest(note=note), tempfile.TemporaryDirectory() as tmpdir:
+                self.use(DocumentStore(Path(tmpdir), policy=policy, backend=backend))
+                pid = self.create_project()
+                url = f"/api/v2/projects/{pid}/imports"
+                limit = policy.max_owner_bytes
+                within = self.client.post(url, content=b" " * limit, headers=headers)
+                over = self.client.post(url, content=b" " * (limit + 1), headers=headers)
+
+                self.assertNotEqual(within.status_code, 413)
+                self.assertEqual(over.status_code, 413)
+                self.assertEqual("메모리 모드" in over.json()["detail"], note is not None)
+                if note:
+                    self.assertIn(note, over.json()["detail"])
+
+    def test_restore_reports_each_npc_and_the_failed_ones(self):
+        pid, imported = self.imported()
+        bundle = self.client.get(f"/api/v2/projects/{pid}/bundle").json()
+        stale = json.loads(json.dumps(bundle["npcs"][0]))
+        stale["document"]["npc_id"] = "stale"
+        stale["document"]["nodes"][1]["state_context"] = "Removed"
+        bundle["npcs"].append(stale)
+
+        response = self.client.post("/api/v2/projects/prj_restored/imports", json=bundle)
+
+        self.assertEqual(response.status_code, 201, response.text)
+        body = response.json()
+        self.assertEqual(
+            {item["npc_id"]: item["production_readiness"] for item in body["npcs"]},
+            {imported["npc_id"]: "READY", "stale": "FAILED"},
+        )
+        self.assertEqual((body["failed_npcs"], body["needs_attention_count"]), (["stale"], 1))
+        report = self.client.get("/api/v2/projects/prj_restored/npcs/stale").json()["validation"]
+        self.assertEqual(report["production_readiness"], "FAILED")
+
     def test_bad_input_never_returns_500(self):
         ok = self.client.post("/api/v2/validate", json={"world_spec": {}, "npc_document": None})
         self.assertEqual(ok.status_code, 200)
@@ -266,6 +317,62 @@ class V2ApiTests(V2ApiTestCase):
             for body in bodies:
                 with self.subTest(path=path, body=body):
                     self.assertLess(self.client.post(path, content=body, headers=headers).status_code, 500)
+
+
+class V2ConfigurationTests(V2ApiTestCase):
+    """Memory expiry and the V2_* environment variables, through the API."""
+
+    def test_idle_memory_data_expires_and_use_keeps_it(self):
+        now = [1000.0]
+        self.use(DocumentStore(backend=MemoryBackend(ttl_seconds=100, clock=lambda: now[0])))
+        pid, imported = self.imported()
+        for _ in range(3):
+            now[0] += 99
+            self.assertEqual(self.client.get(f"/api/v2/projects/{pid}").status_code, 200)
+
+        now[0] += 100
+
+        for path in (f"/api/v2/projects/{pid}", f"/api/v2/projects/{pid}/npcs/{imported['npc_id']}",
+                     f"/api/v2/projects/{pid}/bundle"):
+            self.assertEqual(self.client.get(path).status_code, 404, path)
+        self.assertEqual(self.client.get("/api/v2/projects").json(), {"projects": []})
+
+    def test_storage_mode_follows_persistence_with_that_modes_defaults(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(DocumentStore, "cleanup_orphans", return_value=0):
+            self.assertEqual((create_store(True).mode, create_store(True).policy), ("file", FILE_POLICY))
+            memory = create_store(False)
+        self.assertEqual((memory.mode, memory.policy), ("memory", MEMORY_POLICY))
+        self.assertEqual((memory.backend.ttl_seconds, memory.backend.max_total_bytes), (86_400, 256 * 1024 * 1024))
+
+    def test_environment_variables_change_every_limit(self):
+        env = {
+            "V2_MAX_PROJECTS": "1", "V2_MAX_NPCS_PER_PROJECT": "2", "V2_MAX_REVISIONS": "3",
+            "V2_MAX_OWNER_BYTES": "200000", "V2_MAX_DOCUMENT_BYTES": "100000",
+            "V2_MEMORY_TTL_SECONDS": "600", "V2_MEMORY_TOTAL_BYTES": "300000",
+            "V2_VALIDATE_PER_MINUTE": "4", "V2_IMPORTS_PER_HOUR": "5", "V2_WORLD_SPEC_PER_MINUTE": "6",
+            "V2_MAX_CPU_TASKS": "7",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            store, limits = create_store(False), V2Limits.from_env()
+
+        self.assertEqual(store.policy, StoragePolicy(1, 2, 3, 200_000, 100_000))
+        self.assertEqual((store.backend.ttl_seconds, store.backend.max_total_bytes), (600, 300_000))
+        self.assertEqual([limits.rates[name].limit for name in ("validate", "imports", "world_spec")], [4, 5, 6])
+        self.assertEqual(limits.max_cpu_tasks, 7)
+        self.use(store)
+        self.create_project()
+        second = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": world_spec_data()})
+        self.assertEqual(second.status_code, 409)
+
+    def test_invalid_environment_values_keep_safe_values(self):
+        env = {"V2_MAX_PROJECTS": "many", "V2_MAX_REVISIONS": "0", "V2_MAX_CPU_TASKS": "-1",
+               "V2_MEMORY_TTL_SECONDS": "5", "V2_VALIDATE_PER_MINUTE": ""}
+        with patch.dict(os.environ, env, clear=True), self.assertLogs("npc_simulator", level="WARNING"):
+            store, limits = create_store(False), V2Limits.from_env()
+
+        self.assertEqual((store.policy.max_projects, store.policy.max_revisions), (5, 2))
+        self.assertEqual((limits.max_cpu_tasks, limits.rates["validate"].limit), (1, 30))
+        self.assertEqual(store.backend.ttl_seconds, 60)
 
 
 class V2LimitTests(V2ApiTestCase):
