@@ -6,9 +6,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from api_security import RequestBodyLimitMiddleware, SessionCookieMiddleware
+from gemini_client import GenerationDeadlineExceeded, deadline, get_sync_deadline_seconds
 from orchestrator import GENERATION_FAILED_MESSAGE, QUOTA_EXCEEDED_MESSAGE, Orchestrator, log_generation_failure, public_error_message
 from schemas import GenerateNpcRequest
 
+SYNC_DEADLINE_MESSAGE = (
+    "Synchronous generation exceeded the server time limit. Use POST /api/v1/generation-jobs for long generations."
+)
 app = FastAPI(title="XPRIZE NPC Multi-Agent Server")
 orchestrator = Orchestrator()
 BASE_DIR = Path(__file__).resolve().parent
@@ -83,7 +87,11 @@ def generate_npc_assets(body: GenerateNpcRequest, request: Request):
             ),
         })
     try:
-        return orchestrator.execute_pipeline(body, owner_id=owner_id)
+        with deadline(get_sync_deadline_seconds()):
+            return orchestrator.execute_pipeline(body, owner_id=owner_id)
+    except GenerationDeadlineExceeded as exc:
+        log_generation_failure("Synchronous generation exceeded its deadline", exc, body.client_api_key)
+        raise HTTPException(status_code=504, detail=SYNC_DEADLINE_MESSAGE)
     except Exception as exc:
         log_generation_failure("Synchronous generation failed", exc, body.client_api_key)
         message = public_error_message(exc)
