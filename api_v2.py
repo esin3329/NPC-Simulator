@@ -116,6 +116,14 @@ def _too_many_requests(wait: int) -> HTTPException:
     )
 
 
+def _busy() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail="The server is busy with other validation work. Retry shortly.",
+        headers={"Retry-After": str(CPU_RETRY_AFTER_SECONDS)},
+    )
+
+
 async def _run_limited(bucket: str, request: Request, handle) -> Response:
     limits = request.app.state.v2_limits
     limiter = limits.rates[bucket]
@@ -127,11 +135,7 @@ async def _run_limited(bucket: str, request: Request, handle) -> Response:
     # Parsing and the work itself happen while the slot is held.
     await request.body()
     if not limits.cpu.acquire(blocking=False):
-        raise HTTPException(
-            status_code=503,
-            detail="The server is busy with other validation work. Retry shortly.",
-            headers={"Retry-After": str(CPU_RETRY_AFTER_SECONDS)},
-        )
+        raise _busy()
     try:
         # Counted only now, so that a "busy" answer does not use up the session's quota.
         wait = limiter.take(session)
@@ -361,27 +365,46 @@ def _revision_metadata(revision: Revision) -> dict:
     }
 
 
-def _report(revision: Revision, world_spec: WorldSpec, **limits) -> dict:
-    """The report against the current WorldSpec, with the revision's unresolved import losses."""
-    return validate_npc(revision.document, world_spec, import_losses=revision.import_losses, **limits)
+@contextmanager
+def _cpu_slot(request: Request):
+    """One of the process-wide CPU slots, or 503 when all are taken."""
+    cpu = request.app.state.v2_limits.cpu
+    if not cpu.acquire(blocking=False):
+        raise _busy()
+    try:
+        yield
+    finally:
+        cpu.release()
 
 
-def _npc_detail(revision: Revision, world_spec: WorldSpec) -> dict:
+def _npc_detail(request: Request, project_id: str, revision: Revision, world_spec: Revision) -> dict:
+    """The revision with its report against the current WorldSpec. Reading costs CPU only
+    when the report is not cached yet."""
+    report = _store(request).report_for(
+        _owner(request), project_id, revision, world_spec, compute_slot=lambda: _cpu_slot(request)
+    )
     return {
         "npc_id": revision.document.npc_id,
         **_revision_metadata(revision),
         "document": revision.document.model_dump(mode="json"),
         "import_losses": [loss.model_dump(mode="json") for loss in revision.import_losses],
-        "validation": _report(revision, world_spec),
+        "validation": report,
     }
 
 
 def _revalidate(store: DocumentStore, owner: str, project_id: str) -> list[dict]:
     """Check every NPC against the current WorldSpec, after it changed or was restored."""
-    world_spec = store.get_world_spec(owner, project_id).document
+    world_spec = store.get_world_spec(owner, project_id)
     results = []
     for revision in store.list_npcs(owner, project_id):
-        report = _report(revision, world_spec, max_configurations=_QUICK_CONFIGURATIONS)
+        # Restored revisions were validated when written; after a WorldSpec change this is a
+        # quick check, and the full report is computed when the NPC is first read.
+        report = store.cached_report(owner, project_id, revision, world_spec) or validate_npc(
+            revision.document,
+            world_spec.document,
+            import_losses=revision.import_losses,
+            max_configurations=_QUICK_CONFIGURATIONS,
+        )
         results.append(
             {
                 "npc_id": revision.document.npc_id,
@@ -512,9 +535,9 @@ def get_npc(project_id: str, npc_id: str, request: Request, response: Response):
     with _storage_errors():
         store, owner = _store(request), _owner(request)
         revision = store.get_npc(owner, project_id, npc_id)
-        world_spec = store.get_world_spec(owner, project_id).document
+        detail = _npc_detail(request, project_id, revision, store.get_world_spec(owner, project_id))
     _etag(response, revision.revision_id)
-    return _npc_detail(revision, world_spec)
+    return detail
 
 
 @router.delete("/projects/{project_id}/npcs/{npc_id}", summary="NPC와 모든 리비전 삭제 (되돌릴 수 없음)")
@@ -537,8 +560,7 @@ def get_revision(project_id: str, npc_id: str, revision_id: str, request: Reques
     with _storage_errors():
         store, owner = _store(request), _owner(request)
         revision = store.get_npc(owner, project_id, npc_id, revision_id)
-        world_spec = store.get_world_spec(owner, project_id).document
-    return _npc_detail(revision, world_spec)
+        return _npc_detail(request, project_id, revision, store.get_world_spec(owner, project_id))
 
 
 # --- Validation, import and bundles ----------------------------------------------------

@@ -17,6 +17,8 @@ from validation.rules import (
 from validation.simulate import MAX_CONFIGURATIONS, MAX_TRANSITIONS, simulate
 
 
+# Raise this whenever a change can alter a report, so that cached reports are recomputed.
+VALIDATOR_VERSION = 1
 _SEVERITIES = ("critical", "major", "minor")
 _SCORE_PENALTY = {"critical": 35, "major": 15, "minor": 5}
 _MAX_SCHEMA_ERRORS = 100
@@ -46,6 +48,23 @@ def _parse(model, data: Any, source: str) -> tuple[Any, list[Finding]]:
         return model.model_validate(data), []
     except ValidationError as exc:
         return None, _schema_findings(exc, source)
+
+
+def apply_import_losses(report: dict, losses: list[ImportLoss], document: Any) -> dict:
+    """Return a copy of `report` with the losses that still apply to `document` listed, and
+    readiness capped at NEEDS_REVIEW while any remain. Cached reports are stored without
+    them, so resolving a loss needs no new validation."""
+    remaining = list(losses)
+    if remaining and isinstance(document, NpcDocument):
+        remaining = unresolved_losses(remaining, document)
+    result = dict(report)
+    if remaining and result["production_readiness"] == "READY":
+        result["production_readiness"] = "NEEDS_REVIEW"
+    result["warnings"] = list(result["warnings"]) + [
+        f"{loss.location}: lost in import: {loss.condition} ({loss.reason})" for loss in remaining
+    ]
+    result["import_losses"] = [loss.model_dump(mode="json") for loss in remaining]
+    return result
 
 
 def validate_npc(
@@ -112,22 +131,14 @@ def validate_npc(
     else:
         readiness = "READY"
 
-    losses = list(import_losses or [])
-    if losses and parsed is not None:
-        losses = unresolved_losses(losses, parsed)
-    if losses and readiness == "READY":
-        readiness = "NEEDS_REVIEW"
-
-    return {
+    report = {
         "agent": "validator",
         "attempt": attempt,
         "status": "PASSED" if not findings else "FAILED",
         "issue_count": len(findings),
         "issues": [_text(item) for item in findings],
         "issue_details": [item._asdict() for item in findings],
-        "warnings": [_text(item) for item in warnings]
-        + [f"{loss.location}: lost in import: {loss.condition} ({loss.reason})" for loss in losses],
-        "import_losses": [loss.model_dump(mode="json") for loss in losses],
+        "warnings": [_text(item) for item in warnings],
         "info": [_text(item) for item in notes or []],
         "info_details": [item._asdict() for item in notes or []],
         "overall_score": max(0, score),
@@ -138,3 +149,4 @@ def validate_npc(
         "validation_level": "DETERMINISTIC_DATA",
         "simulation": simulations,
     }
+    return apply_import_losses(report, import_losses or [], parsed)

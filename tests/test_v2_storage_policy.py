@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from npcdoc.losses import ImportLoss
 from storage import documents
+from validation import report as validation_report
 from storage.documents import (
     FILE_POLICY,
     MEMORY_POLICY,
@@ -380,6 +381,105 @@ class CrashSafetyTests(unittest.TestCase):
         self.assertEqual(len(self.store.list_projects(ALICE)), 1)
 
 
+class ReportCacheTests(unittest.TestCase):
+    """design-v2 2.5, validation report cache. Runs on files and in memory."""
+
+    def stores(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for backend in (documents.FileBackend(Path(tmpdir)), MemoryBackend()):
+                with self.subTest(mode=backend.mode):
+                    yield DocumentStore(policy=FILE_POLICY, backend=backend)
+
+    def counting(self):
+        return patch.object(
+            validation_report, "validate_npc", side_effect=validation_report.validate_npc
+        )
+
+    def read(self, store, revision_id=None):
+        revision = store.get_npc(ALICE, PROJECT, "guard_kim", revision_id)
+        return store.report_for(ALICE, PROJECT, revision, store.get_world_spec(ALICE, PROJECT))
+
+    def test_a_report_is_computed_when_written_and_then_only_read(self):
+        for store in self.stores():
+            store.create_project(ALICE, spec(), "p")
+            with self.counting() as validate:
+                store.create_npc(ALICE, PROJECT, npc())
+                reports = [self.read(store) for _ in range(5)]
+            self.assertEqual(validate.call_count, 1)
+            self.assertEqual(reports[0]["production_readiness"], "READY")
+            self.assertTrue(all(item == reports[0] for item in reports))
+
+    def test_a_new_world_spec_or_validator_version_recomputes_once(self):
+        for store in self.stores():
+            store.create_project(ALICE, spec(), "p")
+            store.create_npc(ALICE, PROJECT, npc())
+            store.save_world_spec(ALICE, PROJECT, spec(states=["Idle", "Guarded"]), "r1", "")
+            with self.counting() as validate:
+                changed = [self.read(store) for _ in range(3)]
+            self.assertEqual(validate.call_count, 1)
+            self.assertEqual(changed[0]["production_readiness"], "FAILED")
+            with patch.object(validation_report, "VALIDATOR_VERSION", 999), self.counting() as validate:
+                self.read(store)
+                self.read(store)
+            self.assertEqual(validate.call_count, 1)
+
+    def test_losses_are_added_when_read_not_cached(self):
+        for store in self.stores():
+            store.create_project(ALICE, spec(), "p")
+            store.create_npc(ALICE, PROJECT, npc(), import_losses=[loss()])
+            key = store._npc_key(documents._owner_name(ALICE), PROJECT, "guard_kim")
+            cached = json.loads(store.backend.read_report(key, 1))["report"]
+
+            self.assertEqual((cached["production_readiness"], cached["import_losses"]), ("READY", []))
+            report = self.read(store)
+            self.assertEqual((report["production_readiness"], len(report["import_losses"])), ("NEEDS_REVIEW", 1))
+
+    def test_the_cache_counts_toward_the_total_but_never_blocks_a_document(self):
+        for store in self.stores():
+            owner = (documents._owner_name(ALICE),)
+            store.create_project(ALICE, spec(), "p")
+            store.create_npc(ALICE, PROJECT, npc())
+            self.assertGreater(store.backend.report_usage(owner), 0)
+            documents_only = store.backend.usage(owner)
+            tight = DocumentStore(policy=replace(FILE_POLICY, max_owner_bytes=documents_only * 2),
+                                  backend=store.backend)
+
+            tight.create_npc(ALICE, PROJECT, npc("second"))
+
+            self.assertLessEqual(
+                store.backend.usage(owner) + store.backend.report_usage(owner), documents_only * 2
+            )
+            self.assertEqual(len(tight.list_npcs(ALICE, PROJECT)), 2)
+
+    def test_reports_go_with_their_revisions(self):
+        for store in self.stores():
+            owner = (documents._owner_name(ALICE),)
+            pruning = DocumentStore(policy=replace(FILE_POLICY, max_revisions=2), backend=store.backend)
+            pruning.create_project(ALICE, spec(), "p")
+            pruning.create_npc(ALICE, PROJECT, npc())
+            for number in range(1, 5):
+                pruning.save_npc(ALICE, PROJECT, npc(), f"r{number}", "")
+            key = pruning._npc_key(owner[0], PROJECT, "guard_kim")
+            self.assertEqual(
+                [number for number in range(1, 6) if store.backend.read_report(key, number)], [1, 5]
+            )
+
+            pruning.delete_project(ALICE, PROJECT)
+
+            self.assertEqual(store.backend.report_usage(owner), 0)
+            if store.mode == "memory":
+                self.assertEqual(store.backend._total, 0)
+
+    def test_a_damaged_cache_is_recomputed(self):
+        for store in self.stores():
+            store.create_project(ALICE, spec(), "p")
+            store.create_npc(ALICE, PROJECT, npc())
+            key = store._npc_key(documents._owner_name(ALICE), PROJECT, "guard_kim")
+            for damaged in (b"{broken", b"[]", b'{"report": 1}', b"\xff"):
+                store.backend.write_report(key, 1, damaged)
+                self.assertEqual(self.read(store)["production_readiness"], "READY")
+
+
 class FileContractTests(_Contract, unittest.TestCase):
     def new_backend(self):
         tmpdir = tempfile.TemporaryDirectory()
@@ -442,7 +542,8 @@ class MemoryModeTests(unittest.TestCase):
         self.assertEqual(len(self.backend._last_access), 1)
 
     def test_the_server_total_is_capped_and_expiry_makes_room(self):
-        self.backend.max_total_bytes = self.backend._total + 100
+        documents_only = self.backend._total - self.backend.report_usage((documents._owner_name(ALICE),))
+        self.backend.max_total_bytes = documents_only + 100
 
         with self.assertRaisesRegex(StorageFullError, "Download your project bundle"):
             self.store.create_project(BOB, spec(), "no room")

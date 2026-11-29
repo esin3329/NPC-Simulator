@@ -18,6 +18,7 @@ Like v1's job files, this assumes a single server process (phase 1: one instance
 below does not coordinate separate processes, and memory storage is not shared between them.
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -37,6 +38,7 @@ from pydantic import ValidationError
 
 from npcdoc.losses import ImportLoss, unresolved_losses
 from npcdoc.models import ID_PATTERN, NpcDocument, WorldSpec, parse_npc_document
+from validation import report as validation_report
 
 
 logger = logging.getLogger("npc_simulator")
@@ -48,6 +50,7 @@ _PLAIN_NAME_LENGTH = 40
 _OWNER_DIR_RE = re.compile(r"[0-9a-f]{32}")
 _PROJECT_DIR_RE = re.compile(r"[ih]-[a-z0-9_-]+")
 _REVISION_FILE_RE = re.compile(r"r([1-9][0-9]{0,8})\.json")
+_REPORT_FILE_RE = re.compile(r"r([1-9][0-9]{0,8})\.report\.json")
 
 # Shared by all stores, so two instances on the same directory still take turns.
 _write_lock = threading.RLock()
@@ -232,6 +235,46 @@ class FileBackend:
 
     def remove(self, key: Key, number: int) -> None:
         (self._path(key) / f"r{number}.json").unlink(missing_ok=True)
+        (self._path(key) / f"r{number}.report.json").unlink(missing_ok=True)
+
+    def read_report(self, key: Key, number: int) -> bytes | None:
+        try:
+            return (self._path(key) / f"r{number}.report.json").read_bytes()
+        except OSError:
+            return None
+
+    def write_report(self, key: Key, number: int, content: bytes) -> None:
+        """Replace the cached report. Failing is harmless: it is computed again later."""
+        directory = self._path(key)
+        temporary = directory / f".{uuid4().hex[:12]}.tmp"
+        try:
+            temporary.write_bytes(content)
+            os.replace(temporary, directory / f"r{number}.report.json")
+        except OSError:
+            logger.warning("Could not cache a validation report")
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _report_files(self, key: Key):
+        for directory, subdirectories, names in os.walk(self._path(key)):
+            subdirectories[:] = [name for name in subdirectories if not name.startswith(".")]
+            yield from (Path(directory) / name for name in names if _REPORT_FILE_RE.fullmatch(name))
+
+    def report_usage(self, key: Key) -> int:
+        total = 0
+        for path in self._report_files(key):
+            try:
+                total += path.stat().st_size
+            except FileNotFoundError:
+                pass
+        return total
+
+    def drop_reports(self, key: Key) -> None:
+        for path in list(self._report_files(key)):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove a cached validation report")
 
     def children(self, key: Key) -> list[str]:
         try:
@@ -315,11 +358,15 @@ class MemoryBackend:
         self._clock = clock
         self._lock = threading.RLock()
         self._owners: dict[str, dict[Key, dict[int, bytes]]] = {}
+        # Cached validation reports, also counted in _total.
+        self._reports: dict[str, dict[tuple[Key, int], bytes]] = {}
         self._last_access: dict[str, float] = {}
         self._total = 0
         self._next_sweep = 0.0
 
     def _drop_owner(self, owner: str) -> None:
+        for content in self._reports.pop(owner, {}).values():
+            self._total -= len(content)
         for revisions in self._owners.pop(owner, {}).values():
             self._total -= sum(len(content) for content in revisions.values())
         self._last_access.pop(owner, None)
@@ -374,6 +421,7 @@ class MemoryBackend:
             content = self._owners.get(key[0], {}).get(key, {}).pop(number, None)
             if content is not None:
                 self._total -= len(content)
+            self._total -= len(self._reports.get(key[0], {}).pop((key, number), b""))
 
     def _under(self, key: Key):
         return [
@@ -393,14 +441,46 @@ class MemoryBackend:
     def delete_tree(self, key: Key) -> None:
         with self._lock:
             owned = self._owners.get(key[0], {})
+            self.drop_reports(key)
             for stored, revisions in self._under(key):
                 self._total -= sum(len(content) for content in revisions.values())
                 del owned[stored]
             if not any(owned.values()):
                 self._drop_owner(key[0])
 
+    def read_report(self, key: Key, number: int) -> bytes | None:
+        with self._lock:
+            return self._reports.get(key[0], {}).get((key, number))
+
+    def write_report(self, key: Key, number: int, content: bytes) -> None:
+        with self._lock:
+            stored = self._reports.setdefault(key[0], {})
+            added = len(content) - len(stored.get((key, number), b""))
+            if self._total + added > self.max_total_bytes:
+                return  # a cache never takes room that work could need
+            stored[(key, number)] = content
+            self._total += added
+
+    def _reports_under(self, key: Key):
+        return [item for item in self._reports.get(key[0], {}) if item[0][: len(key)] == key]
+
+    def report_usage(self, key: Key) -> int:
+        with self._lock:
+            stored = self._reports.get(key[0], {})
+            return sum(len(stored[item]) for item in self._reports_under(key))
+
+    def drop_reports(self, key: Key) -> None:
+        with self._lock:
+            stored = self._reports.get(key[0], {})
+            for item in self._reports_under(key):
+                self._total -= len(stored.pop(item))
+
     def check_room(self, added_bytes: int) -> None:
         with self._lock:
+            if self._total + added_bytes > self.max_total_bytes:
+                # Cached reports can be recomputed, so they go first.
+                for owner in list(self._reports):
+                    self.drop_reports((owner,))
             if self._total + added_bytes > self.max_total_bytes:
                 raise StorageFullError(
                     "This server has no room for more unsaved work. Download your project bundle and try later."
@@ -567,6 +647,9 @@ class DocumentStore:
                 f"Your stored work would exceed {self.policy.max_owner_bytes} bytes. "
                 "Delete an NPC or a project you no longer need."
             )
+        # Cached reports count toward the owner total but give way to documents.
+        if self.backend.usage((owner,)) + added + self.backend.report_usage((owner,)) > self.policy.max_owner_bytes:
+            self.backend.drop_reports((owner,))
         self.backend.check_room(max(0, added))
         written = []
         try:
@@ -606,6 +689,82 @@ class DocumentStore:
                 f"A project holds at most {self.policy.max_npcs_per_project} NPCs. "
                 "Delete an NPC from this project or use another project."
             )
+
+    # --- cached validation reports -----------------------------------------------------
+
+    def _cached_report(self, key: Key, number: int, spec_revision_id: str) -> dict | None:
+        content = self.backend.read_report(key, number)
+        if content is None:
+            return None
+        try:
+            entry = json.loads(content.decode("utf-8"))
+            current = (spec_revision_id, validation_report.VALIDATOR_VERSION)
+            if (entry["world_spec_revision"], entry["validator_version"]) != current:
+                return None
+            report = entry["report"]
+            return report if isinstance(report, dict) and "production_readiness" in report else None
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, RecursionError):
+            return None  # a damaged cache is only a missing one
+
+    def _store_report(self, owner: str, key: Key, number: int, spec_revision_id: str, report: dict) -> None:
+        entry = {
+            "world_spec_revision": spec_revision_id,
+            "validator_version": validation_report.VALIDATOR_VERSION,
+            "report": report,
+        }
+        content = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        with _write_lock:
+            if number not in self.backend.numbers(key):
+                return  # deleted or pruned in the meantime
+            used = self.backend.usage((owner,)) + self.backend.report_usage((owner,))
+            if used - len(self.backend.read_report(key, number) or b"") + len(content) > self.policy.max_owner_bytes:
+                return
+            self.backend.write_report(key, number, content)
+
+    def report_for(
+        self,
+        owner_id: str,
+        project_id: str,
+        revision: Revision,
+        world_spec: Revision,
+        compute_slot: Callable[[], Any] = contextlib.nullcontext,
+    ) -> dict:
+        """The validation report of an NPC revision against a WorldSpec revision, with the
+        revision's unresolved import losses.
+
+        It comes from the cache when possible. Otherwise it is computed inside
+        `compute_slot()` (the API limits concurrent work there) and cached."""
+        owner = self._owner(owner_id)
+        key = self._npc_key(owner, project_id, revision.document.npc_id)
+        number = int(revision.revision_id[1:])
+        report = self._cached_report(key, number, world_spec.revision_id)
+        if report is None:
+            with compute_slot():
+                report = validation_report.validate_npc(revision.document, world_spec.document)
+                self._store_report(owner, key, number, world_spec.revision_id, report)
+        return validation_report.apply_import_losses(report, revision.import_losses, revision.document)
+
+    def cached_report(
+        self, owner_id: str, project_id: str, revision: Revision, world_spec: Revision
+    ) -> dict | None:
+        """The cached report with import losses, or None without computing anything."""
+        owner = self._owner(owner_id)
+        key = self._npc_key(owner, project_id, revision.document.npc_id)
+        report = self._cached_report(key, int(revision.revision_id[1:]), world_spec.revision_id)
+        if report is None:
+            return None
+        return validation_report.apply_import_losses(report, revision.import_losses, revision.document)
+
+    def _cache_new_revisions(
+        self, owner_id: str, project_id: str, revisions: list[Revision], world_spec: Revision
+    ) -> None:
+        """Validate what was just written. Called after the write lock is released, so that
+        validating does not hold up other owners. A failure only leaves the cache empty."""
+        for revision in revisions:
+            try:
+                self.report_for(owner_id, project_id, revision, world_spec)
+            except Exception:
+                logger.warning("Could not validate a new revision; it will be validated when read")
 
     # --- projects and world specs ------------------------------------------------------
 
@@ -790,7 +949,11 @@ class DocumentStore:
                 )
             )
             self._commit(owner, pending)
-            return self._get_project(owner, spec.project_id)
+            project = self._get_project(owner, spec.project_id)
+        self._cache_new_revisions(
+            owner_id, spec.project_id, [item.revision for item in pending[:-1]], project.world_spec
+        )
+        return project
 
     # --- NPC revisions -----------------------------------------------------------------
 
@@ -828,6 +991,8 @@ class DocumentStore:
             losses = unresolved_losses(import_losses or [], checked)
             pending.append(self._prepare(key, 1, checked, reason, validation, import_losses=losses))
             self._commit(owner, pending)
+            spec_revision = self._get_project(owner, project_id).world_spec
+        self._cache_new_revisions(owner_id, project_id, [pending[-1].revision], spec_revision)
         return pending[-1].revision
 
     def save_npc(
@@ -843,8 +1008,8 @@ class DocumentStore:
         reason = _check_text(reason, "reason", MAX_REASON_LENGTH, required=False)
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
-            spec = self._get_project(owner, project_id).world_spec.document
-            checked = parse_npc_document(document.model_dump(), spec)
+            spec_revision = self._get_project(owner, project_id).world_spec
+            checked = parse_npc_document(document.model_dump(), spec_revision.document)
             latest = self._get_npc(owner, project_id, checked.npc_id, None)
             if base_revision != latest.revision_id:
                 raise RevisionConflictError(latest.revision_id)
@@ -858,6 +1023,7 @@ class DocumentStore:
                 import_losses=unresolved_losses(latest.import_losses, checked),
             )
             self._commit(owner, [pending])
+        self._cache_new_revisions(owner_id, project_id, [pending.revision], spec_revision)
         return pending.revision
 
     def delete_npc(self, owner_id: str, project_id: str, npc_id: str) -> int:

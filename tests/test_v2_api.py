@@ -22,6 +22,7 @@ from storage.documents import (
     StorageBusyError,
     StoragePolicy,
 )
+from validation import report as validation_report
 from tests.test_product_regression import SAMPLE_BLUEPRINT
 from tests.v2_fixtures import npc_data, world_spec_data
 
@@ -315,6 +316,30 @@ class V2ApiTests(V2ApiTestCase):
         self.assertEqual((body["failed_npcs"], body["needs_attention_count"]), (["stale"], 1))
         report = self.client.get("/api/v2/projects/prj_restored/npcs/stale").json()["validation"]
         self.assertEqual(report["production_readiness"], "FAILED")
+
+    def test_cached_reads_need_no_cpu_and_misses_respect_the_cap(self):
+        pid, imported = self.imported()
+        url = f"/api/v2/projects/{pid}/npcs/{imported['npc_id']}"
+        busy = V2Limits(max_cpu_tasks=1)
+        self.assertTrue(busy.cpu.acquire(blocking=False))
+        with patch.object(app.state, "v2_limits", busy), patch.object(
+            validation_report, "validate_npc", side_effect=AssertionError("should come from the cache")
+        ):
+            self.assertEqual(self.client.get(url).status_code, 200)
+            self.assertEqual(self.client.get(f"{url}/revisions/r1").status_code, 200)
+
+        spec = self.client.get(f"/api/v2/projects/{pid}").json()
+        changed = self.client.put(f"/api/v2/projects/{pid}/world-spec", json=spec["world_spec"],
+                                  headers={"If-Match": spec["world_spec_revision"]})
+        self.assertEqual(changed.status_code, 200, changed.text)
+        with patch.object(app.state, "v2_limits", busy):
+            missed = self.client.get(url)
+        self.assertEqual((missed.status_code, missed.headers["retry-after"]), (503, "2"))
+
+        with patch.object(validation_report, "validate_npc", side_effect=validation_report.validate_npc) as validate:
+            for _ in range(5):
+                self.assertEqual(self.client.get(url).status_code, 200)
+        self.assertEqual(validate.call_count, 1)
 
     def test_bad_input_never_returns_500(self):
         ok = self.client.post("/api/v2/validate", json={"world_spec": {}, "npc_document": None})
