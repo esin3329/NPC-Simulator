@@ -1171,8 +1171,8 @@ class GeminiClientTests(unittest.TestCase):
         self.assertEqual([call["model"] for call in fake.calls], ["gemini-2.5-flash"] * 4)
         self.assertEqual([kwargs["api_key"] for kwargs in fake.client_kwargs], ["client-secret-key"] * 4)
         self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [120_000] * 4)
-        # SDK-level retries stay off so attempts are not multiplied.
-        self.assertTrue(all(kwargs["http_options"].retry_options is None for kwargs in fake.client_kwargs))
+        # SDK-level retries are switched off explicitly so attempts are not multiplied.
+        self.assertEqual([kwargs["http_options"].retry_options.attempts for kwargs in fake.client_kwargs], [1] * 4)
 
     def test_all_agents_follow_model_and_timeout_environment(self):
         os.environ.update({"GEMINI_MODEL": "gemini-test-model", "GEMINI_TIMEOUT_SECONDS": "45"})
@@ -1345,6 +1345,33 @@ class GeminiClientTests(unittest.TestCase):
             with patch.object(gemini_client.genai, "Client", slow_gemini(api_error(code))), gemini_client.deadline(60):
                 with self.assertRaises(expected):
                     gemini_client.generate_text("prompt", None)
+
+    def quota_error(self, retry_delay):
+        details = [
+            {"@type": "type.googleapis.com/google.rpc.QuotaFailure"},
+            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry_delay},
+        ]
+        return errors.APIError(429, {"error": {"code": 429, "message": "quota", "details": details}})
+
+    def test_429_asking_to_wait_past_the_budget_is_not_retried(self):
+        slow_gemini = self.fake_clock(seconds_per_call=1)
+        for retry_delay, expected_calls in (("90s", 1), ("5.5s", 3), ("soon", 3)):
+            error = self.quota_error(retry_delay)
+            fake = slow_gemini(error)
+            with patch.object(gemini_client.genai, "Client", fake), patch.object(
+                gemini_client.logger, "warning"
+            ), gemini_client.deadline(60):
+                with self.assertRaises(errors.APIError) as raised:
+                    gemini_client.generate_text("prompt", None)
+            self.assertIs(raised.exception, error)
+            self.assertEqual(len(fake.calls), expected_calls, retry_delay)
+
+        # Without a deadline there is no budget to compare against.
+        fake = slow_gemini(self.quota_error("90s"))
+        with patch.object(gemini_client.genai, "Client", fake), patch.object(gemini_client.logger, "warning"):
+            with self.assertRaises(errors.APIError):
+                gemini_client.generate_text("prompt", None)
+        self.assertEqual(len(fake.calls), 3)
 
     def run_job(self, orchestrator):
         job = create_generation_job(

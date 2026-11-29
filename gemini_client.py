@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -128,8 +129,26 @@ def is_transient_error(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS)
 
 
+def _requested_retry_delay(exc: BaseException) -> float | None:
+    """The wait a 429 response asks for (google.rpc.RetryInfo), in seconds."""
+    if not isinstance(exc, errors.APIError) or exc.code != 429 or not isinstance(exc.details, dict):
+        return None
+    error = exc.details.get("error", exc.details)
+    details = error.get("details") if isinstance(error, dict) else None
+    for detail in details if isinstance(details, list) else []:
+        if isinstance(detail, dict) and str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+            match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)s", str(detail.get("retryDelay", "")))
+            return float(match.group(1)) if match else None
+    return None
+
+
 def _http_options(timeout_seconds: float) -> types.HttpOptions:
-    options = {"timeout": int(timeout_seconds * 1000)}
+    options = {
+        "timeout": int(timeout_seconds * 1000),
+        # generate_text owns retries. SDK retries would multiply attempts, ignore the deadline
+        # and could retry statuses we treat as permanent.
+        "retry_options": types.HttpRetryOptions(attempts=1),
+    }
     # A version set in code overrides the SDK's own variable, so only set it when that is unset.
     if not os.getenv("GOOGLE_GENAI_API_VERSION", "").strip():
         options["api_version"] = DEFAULT_API_VERSION
@@ -183,6 +202,10 @@ def generate_text(
             remaining = _remaining_seconds()
             out_of_time = remaining is not None and remaining < MIN_TIMEOUT_SECONDS
             if retries >= max_retries and not out_of_time:
+                raise
+            requested = _requested_retry_delay(exc)
+            if remaining is not None and requested is not None and requested > remaining:
+                # The quota will not reset within the budget, so report the 429 now.
                 raise
             delay = _retry_delay(retries + 1)
             if out_of_time or (remaining is not None and remaining - delay < MIN_TIMEOUT_SECONDS):
