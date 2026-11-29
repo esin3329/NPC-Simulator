@@ -268,6 +268,10 @@
                 <i data-lucide="package-down" class="h-4 w-4"></i>
                 전체 저장
               </button>
+              <button id="downloadUnityZipButton" type="button" title="Unity에 넣을 C# 파일과 참고 자료를 zip으로 저장" class="inline-flex h-9 items-center gap-2 rounded-md border border-cyan/50 bg-cyan/10 px-3 text-xs font-semibold text-cyan transition hover:bg-cyan/15 disabled:cursor-not-allowed disabled:opacity-60">
+                <i data-lucide="file-archive" class="h-4 w-4"></i>
+                Unity ZIP
+              </button>
             </div>
           </div>
           <div class="min-h-0 flex-1 overflow-hidden p-5">
@@ -349,6 +353,7 @@
       const downloadTarget = $("downloadTarget");
       const downloadButton = $("downloadButton");
       const downloadBundleButton = $("downloadBundleButton");
+      const downloadUnityZipButton = $("downloadUnityZipButton");
       const npcName = $("npcName");
       const validationBadge = $("validationBadge");
       const factionName = $("factionName");
@@ -369,7 +374,8 @@
       const urls = {
         health: `${apiBaseUrl}/api/v1/health`,
         jobs: `${apiBaseUrl}/api/v1/generation-jobs`,
-        generations: `${apiBaseUrl}/api/v1/generations`
+        generations: `${apiBaseUrl}/api/v1/generations`,
+        exportZip: `${apiBaseUrl}/api/v1/export.zip`
       };
       const templates = {
         merchant: "플레이어에게 희귀 재료를 팔지만, 가격을 깎으려 하면 옛 전쟁 이야기를 꺼내는 떠돌이 상인 NPC",
@@ -759,6 +765,39 @@
         return currentPayload?.generation_id || `unsaved-${new Date().toISOString().replace(/[:.]/g, "-")}`;
       }
 
+      function reportExport(message) {
+        statusText.textContent = message;
+        jobText.textContent = message;
+      }
+
+      async function downloadUnityZip() {
+        if (!currentPayload?.code) {
+          reportExport("C# 코드가 있는 생성 결과를 먼저 열어 주세요.");
+          return;
+        }
+        const { code, blueprint, qa_report, bonus_assets } = currentPayload;
+        downloadUnityZipButton.disabled = true;
+        try {
+          const response = await fetch(urls.exportZip, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code, blueprint, qa_report, bonus_assets })
+          });
+          if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(typeof error.detail === "string" ? error.detail : `HTTP ${response.status}`);
+          }
+          const filename = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "")?.[1] || "npc_unity.zip";
+          downloadBlob(filename, await response.blob(), "application/zip");
+          reportExport(`${filename} 저장 완료`);
+          trackEvent("unity_zip_downloaded");
+        } catch (error) {
+          reportExport(`Unity ZIP 오류: ${error.message}`);
+        } finally {
+          downloadUnityZipButton.disabled = false;
+        }
+      }
+
       function downloadBlob(filename, content, mimeType) {
         const blob = new Blob([content], { type: mimeType });
         const url = URL.createObjectURL(blob);
@@ -861,6 +900,7 @@
       copyActiveButton.addEventListener("click", copyActiveOutput);
       downloadButton.addEventListener("click", downloadSelectedOutput);
       downloadBundleButton.addEventListener("click", downloadBundle);
+      downloadUnityZipButton.addEventListener("click", downloadUnityZip);
       uploadBundleButton.addEventListener("click", () => bundleUploadInput.click());
       bundleUploadInput.addEventListener("change", () => openBundleFile(bundleUploadInput.files[0]));
       $("refreshHistoryButton").addEventListener("click", loadHistory);

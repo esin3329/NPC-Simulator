@@ -15,6 +15,16 @@ class GenerateNpcRequest(BaseModel):
     client_api_key: str | None = Field(default=None, exclude=True, min_length=8)
 
 
+class ExportBundleRequest(BaseModel):
+    """The parts of a downloaded generation bundle needed for a Unity export. Other bundle
+    keys are ignored."""
+
+    code: str
+    blueprint: str | dict[str, Any]
+    qa_report: str | dict[str, Any] | None = None
+    bonus_assets: str | list[Any] | dict[str, Any] | None = None
+
+
 class DialogueOption(BaseModel):
     option_text: str
     next_node_id: str

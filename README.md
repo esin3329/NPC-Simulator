@@ -14,6 +14,7 @@ NPC 제작은 기획 문서, 대화 트리, 런타임 코드, QA 검증이 분�
 
 - Gemini 기반 NPC design agent (기본 모델 Gemini 2.5 Flash, 환경 변수로 변경 가능)
 - Gemini 호출 timeout과 일시 오류 자동 재시도
+- Unity 프로젝트에 옮겨 넣을 수 있는 zip export
 - Unity C# FSM controller를 생성하는 developer agent
 - schema, dialogue tree, Unity code를 확인하는 QA agent
 - self-healing loop를 통한 코드 재생성
@@ -150,6 +151,34 @@ curl http://127.0.0.1:8000/api/v1/generations
 ```bash
 curl http://127.0.0.1:8000/api/v1/generations/{generation_id}
 ```
+
+## Unity export
+
+대시보드의 **Unity ZIP** 버튼은 화면에 열려 있는 결과(새로 생성했거나 업로드한 bundle)를 zip으로 저장합니다. 서버 저장을 끈 환경에서도 동작합니다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `{ClassName}.cs` | NPC FSM 컨트롤러. 파일명은 `MonoBehaviour`를 상속한 클래스 이름을 따릅니다. |
+| `blueprint.json` | NPC 설계서 |
+| `bonus_dialogues.json` | 보너스 대사 |
+| `qa_report.json` | QA 결과 |
+| `README.txt` | Unity 적용 방법, QA 상태, 남은 이슈 |
+
+서버에 저장된 결과:
+
+```bash
+curl -OJ http://127.0.0.1:8000/api/v1/generations/{generation_id}/export.zip
+```
+
+서버에 저장하지 않은 결과는 내려받아 둔 bundle JSON을 그대로 보냅니다. 서버는 `code`, `blueprint`, `qa_report`, `bonus_assets`만 읽고 저장하지 않습니다.
+
+```bash
+curl -OJ -X POST http://127.0.0.1:8000/api/v1/export.zip \
+  -H "Content-Type: application/json" \
+  --data-binary @generation-bundle.json
+```
+
+C# 코드나 blueprint가 없는 결과(설계 단계 실패 등)는 `422`, 압축 전 내용이 2MB를 넘으면 `413`을 반환합니다. QA가 `NEEDS_REVIEW`인 결과도 export할 수 있으며 남은 이슈는 `README.txt`에 적힙니다. 자동 QA는 Unity 컴파일 검증이 아니므로 Unity Editor Console에서 직접 확인해야 합니다.
 
 ## Docker / Cloud Run 배포 개요
 

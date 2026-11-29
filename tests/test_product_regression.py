@@ -1,13 +1,16 @@
+import io
 import json
 import os
 import inspect
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from google.genai import errors
 
 import bulk_generator
@@ -15,7 +18,8 @@ import design_agent
 import developer_agent
 import gemini_client
 import orchestrator as orchestrator_module
-from main import create_generation_job, generate_npc_assets, get_generation_job
+import unity_export
+from main import app, create_generation_job, generate_npc_assets, get_generation_job
 from orchestrator import Orchestrator, load_env_file
 from qa_agent import run_qa_agent, run_self_healing_agent
 from schemas import GenerateNpcRequest, NPC_BLUEPRINT_RESPONSE_SCHEMA
@@ -747,13 +751,171 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("pip install -r requirements.txt", workflow)
         self.assertIn("python -m unittest discover -s tests", workflow)
 
-    def test_gemini_settings_are_documented(self):
+    def test_gemini_settings_and_export_are_documented(self):
         env_example = Path(".env.example").read_text(encoding="utf-8")
         readme = Path("README.md").read_text(encoding="utf-8")
 
         for name in ("GEMINI_MODEL", "GEMINI_TIMEOUT_SECONDS", "GEMINI_MAX_RETRIES"):
             self.assertIn(f"{name}=", env_example)
             self.assertIn(name, readme)
+        self.assertIn("/export.zip", readme)
+
+
+EXPORT_FILES = {
+    "ArchiveMemoryKeeperController.cs",
+    "blueprint.json",
+    "bonus_dialogues.json",
+    "qa_report.json",
+    "README.txt",
+}
+
+
+def sample_bundle(**overrides):
+    blueprint = json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False)
+    bundle = {
+        "generation_id": "sample",
+        "code": VALID_CODE,
+        "blueprint": blueprint,
+        "qa_report": run_qa_agent(blueprint, VALID_CODE),
+        "bonus_assets": ["기록은 아직 젖어 있습니다."],
+    }
+    bundle.update(overrides)
+    return bundle
+
+
+def unzip(content):
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return {name: archive.read(name).decode("utf-8") for name in archive.namelist()}
+
+
+class UnityExportTests(unittest.TestCase):
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory(dir=".")
+        self.addCleanup(tmpdir.cleanup)
+        self.orchestrator = Orchestrator(output_dir=Path(tmpdir.name))
+        self.orchestrator.persist_generations = True
+        orchestrator_patch = patch("main.orchestrator", self.orchestrator)
+        orchestrator_patch.start()
+        self.addCleanup(orchestrator_patch.stop)
+        self.client = TestClient(app)
+
+    def assert_unity_zip(self, response):
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "application/zip")
+        self.assertEqual(
+            response.headers["content-disposition"],
+            'attachment; filename="ArchiveMemoryKeeperController_unity.zip"',
+        )
+        files = unzip(response.content)
+        self.assertEqual(set(files), EXPORT_FILES)
+        return files
+
+    def test_saved_generation_exports_as_unity_zip(self):
+        self.orchestrator._save_generation("sample", {"input": {"user_prompt": "비공개 컨셉"}, **sample_bundle()})
+
+        files = self.assert_unity_zip(self.client.get("/api/v1/generations/sample/export.zip"))
+
+        code = files["ArchiveMemoryKeeperController.cs"]
+        self.assertTrue(code.startswith("using UnityEngine;"))
+        self.assertNotIn("```", code)
+        self.assertEqual(json.loads(files["blueprint.json"]), SAMPLE_BLUEPRINT)
+        self.assertEqual(json.loads(files["bonus_dialogues.json"]), ["기록은 아직 젖어 있습니다."])
+        self.assertEqual(json.loads(files["qa_report.json"])["status"], "PASSED")
+        self.assertIn("ArchiveMemoryKeeperController.cs", files["README.txt"])
+        self.assertIn("StartDialogue()", files["README.txt"])
+        self.assertNotIn("비공개 컨셉", "".join(files.values()))
+
+    def test_export_of_unknown_generation_returns_404(self):
+        response = self.client.get("/api/v1/generations/missing/export.zip")
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_posted_bundle_exports_without_server_storage(self):
+        self.orchestrator.persist_generations = False
+        bundle = sample_bundle(client_api_key="client-secret-key", input={"user_prompt": "비공개 컨셉"})
+
+        files = self.assert_unity_zip(self.client.post("/api/v1/export.zip", json=bundle))
+
+        everything = "".join(files.values())
+        self.assertNotIn("client-secret-key", everything)
+        self.assertNotIn("비공개 컨셉", everything)
+        self.assertEqual(list(self.orchestrator.output_dir.glob("*")), [])
+
+    def test_posted_bundle_values_cannot_choose_zip_entry_names(self):
+        blueprint = json.loads(json.dumps(SAMPLE_BLUEPRINT))
+        blueprint["npc_profile"]["system_name"] = "../../evil"
+        bundle = sample_bundle(
+            blueprint=blueprint,
+            code="using UnityEngine; // class ../../Evil",
+            unity_metadata={"recommended_filename": "../../evil.cs", "class_name": "../../evil"},
+        )
+
+        response = self.client.post("/api/v1/export.zip", json=bundle)
+
+        self.assertEqual(response.status_code, 200)
+        expected = (EXPORT_FILES - {"ArchiveMemoryKeeperController.cs"}) | {"EvilController.cs"}
+        self.assertEqual(set(unzip(response.content)), expected)
+
+    def test_raw_text_bonus_dialogues_stay_valid_json(self):
+        response = self.client.post("/api/v1/export.zip", json=sample_bundle(bonus_assets="대사 하나, 대사 둘"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            json.loads(unzip(response.content)["bonus_dialogues.json"]), {"raw_text": "대사 하나, 대사 둘"}
+        )
+
+    def test_export_readme_lists_unresolved_qa_issues(self):
+        report = run_qa_agent(
+            json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), "public class Broken : MonoBehaviour {}"
+        )
+
+        response = self.client.post("/api/v1/export.zip", json=sample_bundle(qa_report=report))
+
+        readme = unzip(response.content)["README.txt"]
+        self.assertIn("FAILED", readme)
+        self.assertIn("Missing UnityEngine import", readme)
+
+    def test_unexportable_bundles_are_rejected(self):
+        for overrides in ({"code": ""}, {"code": "```csharp\n```"}, {"blueprint": "{}"}, {"blueprint": "not json"}):
+            response = self.client.post("/api/v1/export.zip", json=sample_bundle(**overrides))
+            self.assertEqual(response.status_code, 422, overrides)
+
+        # A failed design stage saves exactly this shape.
+        self.orchestrator._save_generation("failed", {"code": "", "blueprint": "{}"})
+        self.assertEqual(self.client.get("/api/v1/generations/failed/export.zip").status_code, 422)
+
+        lone_surrogate = json.dumps(sample_bundle(code="class A {} // \ud800"))
+        response = self.client.post(
+            "/api/v1/export.zip", content=lone_surrogate, headers={"Content-Type": "application/json"}
+        )
+        self.assertIn(response.status_code, (400, 422))
+
+    def test_oversized_bundle_is_rejected(self):
+        with patch.object(unity_export, "MAX_EXPORT_BYTES", 100):
+            response = self.client.post("/api/v1/export.zip", json=sample_bundle())
+
+        self.assertEqual(response.status_code, 413)
+
+    def test_monobehaviour_class_names_the_file_even_after_helper_classes(self):
+        code = (
+            "using UnityEngine;\n"
+            "// class CommentedOut : MonoBehaviour\n"
+            '[System.Serializable] public class DialogueNode { public string text = "class Fake : MonoBehaviour"; }\n'
+            "public class KeeperController : UnityEngine.MonoBehaviour {}\n"
+        )
+
+        self.assertEqual(unity_export.resolve_class_name(code), "KeeperController")
+        metadata = self.orchestrator._build_unity_metadata("{}", code)
+        self.assertEqual(metadata["recommended_filename"], "KeeperController.cs")
+        self.assertEqual(unity_export.resolve_class_name("", "3rd_guard"), "Npc3rdGuardController")
+        self.assertEqual(unity_export.resolve_class_name("", None), "GeneratedNpcController")
+
+    def test_dashboard_offers_unity_zip_download(self):
+        html = Path("index.html").read_text(encoding="utf-8")
+
+        self.assertIn('id="downloadUnityZipButton"', html)
+        self.assertIn("/api/v1/export.zip", html)
+        self.assertIn('downloadUnityZipButton.addEventListener("click", downloadUnityZip)', html)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,10 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from orchestrator import GENERATION_FAILED_MESSAGE, ActiveJobLimitError, Orchestrator, public_error_message
-from schemas import GenerateNpcRequest
+from schemas import ExportBundleRequest, GenerateNpcRequest
+from unity_export import ExportError, ExportTooLargeError, build_unity_export
 
 logger = logging.getLogger("npc_simulator")
 app = FastAPI(title="XPRIZE NPC Multi-Agent Server")
@@ -24,6 +25,7 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 @app.get("/")
@@ -93,3 +95,31 @@ def get_generation(generation_id: str):
     if generation is None:
         raise HTTPException(status_code=404, detail="Generation not found")
     return generation
+
+
+def _unity_zip_response(bundle: dict) -> Response:
+    try:
+        filename, content = build_unity_export(bundle)
+    except ExportTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
+    except ExportError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return Response(
+        content=content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/v1/generations/{generation_id}/export.zip")
+def export_generation(generation_id: str):
+    generation = orchestrator.get_generation(generation_id)
+    if generation is None:
+        raise HTTPException(status_code=404, detail="Generation not found")
+    return _unity_zip_response(generation)
+
+
+@app.post("/api/v1/export.zip")
+def export_bundle(body: ExportBundleRequest):
+    """Export a bundle held by the client, for deployments that do not store generations."""
+    return _unity_zip_response(body.model_dump())

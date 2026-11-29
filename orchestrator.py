@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -16,6 +15,7 @@ from gemini_client import get_model_name
 from bulk_generator import run_bulk_generator
 from qa_agent import run_qa_agent, run_self_healing_agent, strip_code_fence
 from schemas import GenerateNpcRequest, NpcBlueprint
+from unity_export import resolve_class_name
 
 
 def load_env_file(env_path: Path | None = None) -> None:
@@ -162,11 +162,7 @@ class Orchestrator:
         except json.JSONDecodeError:
             parsed = {}
 
-        system_name = parsed.get("npc_profile", {}).get("system_name") or "generated_npc"
-        fallback_class = "".join(part.capitalize() for part in re.split(r"[^a-zA-Z0-9]+", system_name) if part)
-        fallback_class = f"{fallback_class or 'GeneratedNpc'}Controller"
-        match = re.search(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)", code or "")
-        class_name = match.group(1) if match else fallback_class
+        class_name = resolve_class_name(code or "", parsed.get("npc_profile", {}).get("system_name"))
         return {
             "class_name": class_name,
             "recommended_filename": f"{class_name}.cs",
