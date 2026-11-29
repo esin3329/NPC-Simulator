@@ -60,7 +60,12 @@ _EXPRESSION_KEYS = {"condition", "expression", "expr", "requires"}
 # comparison characters, grouping or a range. Reading such text literally would silently change
 # when the option opens, so it is reported as lost instead.
 _COMPOUND_RE = re.compile(r"[<>=!()~&|]|\b(?:and|or)\b", re.IGNORECASE)
-_COMPOUND_REASON = "compound or unsupported expression"
+# The check is deliberately strict (design-v2.md 1.3.3), so the message says how to tell a
+# false alarm from a real compound condition.
+COMPOUND_REASON = (
+    "compound or unsupported expression: 복합 조건인지 판단할 수 없음. "
+    "평범한 값이면 조건을 다시 넣거나 확인 처리하세요."
+)
 _BONUS_TEXT_KEYS = ("dialogue_text", "dialogue", "text", "line")
 
 
@@ -266,7 +271,7 @@ def _collect_conditions(nodes: dict, log: _Log) -> dict[tuple[str, int], list[tu
                     _COMPOUND_RE.search(name) or (kind == "string" and _COMPOUND_RE.search(text))
                     for name, _, kind, text in parsed
                 ):
-                    log.lose(node_id, position, original, _COMPOUND_REASON)
+                    log.lose(node_id, position, original, COMPOUND_REASON)
                     continue
                 for name, operator, kind, text in parsed:
                     collected.setdefault((node_id, position), []).append(

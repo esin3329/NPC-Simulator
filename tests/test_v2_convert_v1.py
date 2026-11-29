@@ -261,11 +261,17 @@ class ConditionConversionTests(unittest.TestCase):
                 expected = (
                     "its meaning could not be determined"
                     if raw == {"condition": "has_key and has_map == true"}
-                    else "compound or unsupported expression"
+                    else convert_v1_module.COMPOUND_REASON
                 )
                 self.assertEqual([loss.reason for loss in result.import_losses], [expected])
                 self.assertEqual(result.report["production_readiness"], "NEEDS_REVIEW")
                 self.assertEqual(result.world_spec.variables, [], "a lost condition declares nothing")
+
+    def test_a_compound_loss_says_what_to_do_about_a_false_alarm(self):
+        (loss,) = convert_v1(with_condition({"band": "rock and roll"})).import_losses
+
+        self.assertIn("compound or unsupported expression", loss.reason)
+        self.assertIn("평범한 값이면 조건을 다시 넣거나 확인 처리하세요", loss.reason)
 
     def test_words_that_merely_contain_and_or_are_ordinary_values(self):
         for raw in ({"sword": "android"}, {"has_key_and_map": True}, {"color": "orange"}, {"order": "bandit"}):

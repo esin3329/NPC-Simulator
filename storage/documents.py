@@ -702,12 +702,19 @@ class DocumentStore:
             self._commit(owner, [pending])
         return pending.revision
 
-    def delete_project(self, owner_id: str, project_id: str) -> None:
+    def delete_project(self, owner_id: str, project_id: str) -> int:
+        """Delete everything in the project. Returns how many revisions were removed."""
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
-            if not self.backend.numbers(self._spec_key(owner, project_id)):
+            spec_key = self._spec_key(owner, project_id)
+            if not self.backend.numbers(spec_key):
                 raise NotFoundError("not found")
+            base = (*self._project_key(owner, project_id), "npcs")
+            removed = len(self.backend.numbers(spec_key)) + sum(
+                len(self.backend.numbers((*base, name))) for name in self._npc_names(owner, project_id)
+            )
             self.backend.delete_tree(self._project_key(owner, project_id))
+        return removed
 
     def restore_project(
         self,
@@ -853,13 +860,16 @@ class DocumentStore:
             self._commit(owner, [pending])
         return pending.revision
 
-    def delete_npc(self, owner_id: str, project_id: str, npc_id: str) -> None:
+    def delete_npc(self, owner_id: str, project_id: str, npc_id: str) -> int:
+        """Delete every revision of an NPC. Returns how many were removed."""
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
             key = self._npc_key(owner, project_id, npc_id)
-            if not self.backend.numbers(key):
+            removed = len(self.backend.numbers(key))
+            if not removed:
                 raise NotFoundError("not found")
             self.backend.delete_tree(key)
+        return removed
 
     def _get_npc(self, owner: str, project_id: str, npc_id: str, revision_id: str | None) -> Revision:
         revision, _ = self._read_selected(

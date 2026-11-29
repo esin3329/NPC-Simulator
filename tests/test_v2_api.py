@@ -104,6 +104,21 @@ class V2ApiTests(V2ApiTestCase):
         self.assertEqual(current.status_code, 200, current.text)
         self.assertEqual(len(current.json()["npcs"]), 2)
 
+    def test_delete_responses_name_what_was_removed(self):
+        pid, imported = self.imported()
+        npc_id = imported["npc_id"]
+
+        npc_deleted = self.client.delete(f"/api/v2/projects/{pid}/npcs/{npc_id}").json()
+        self.client.post(f"/api/v2/projects/{pid}/imports", json=v1_bundle())
+        project_deleted = self.client.delete(f"/api/v2/projects/{pid}").json()
+
+        self.assertEqual(npc_deleted["deleted"], {"project_id": pid, "npc_id": npc_id, "revisions": 1})
+        # The WorldSpec was revised once by the first import, plus one NPC revision.
+        self.assertEqual(project_deleted["deleted"], {"project_id": pid, "revisions": 3})
+        for body in (npc_deleted, project_deleted):
+            self.assertEqual(set(body), {"deleted", "irreversible", "message"})
+            self.assertTrue(body["irreversible"])
+
     def test_if_match_uses_strong_comparison_lists_and_wildcard(self):
         pid = self.create_project()
         url = f"/api/v2/projects/{pid}/world-spec"

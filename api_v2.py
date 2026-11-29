@@ -447,9 +447,9 @@ def get_project(project_id: str, request: Request, response: Response):
     return _project_detail(project)
 
 
-def _deleted(kind: str, identifier: str) -> dict:
+def _deleted(revisions: int, **identifiers: str) -> dict:
     return {
-        "deleted": {kind: identifier},
+        "deleted": {**identifiers, "revisions": revisions},
         "irreversible": True,
         "message": "모든 리비전을 삭제했습니다. 되돌릴 수 없습니다.",
     }
@@ -459,8 +459,8 @@ def _deleted(kind: str, identifier: str) -> dict:
 def delete_project(project_id: str, request: Request):
     """되돌릴 수 없습니다. 먼저 GET .../bundle로 번들을 내려받으세요."""
     with _storage_errors():
-        _store(request).delete_project(_owner(request), project_id)
-    return _deleted("project_id", project_id)
+        revisions = _store(request).delete_project(_owner(request), project_id)
+    return _deleted(revisions, project_id=project_id)
 
 
 @router.put("/projects/{project_id}/world-spec")
@@ -521,8 +521,8 @@ def get_npc(project_id: str, npc_id: str, request: Request, response: Response):
 def delete_npc(project_id: str, npc_id: str, request: Request):
     """되돌릴 수 없습니다. 먼저 GET .../bundle로 번들을 내려받으세요."""
     with _storage_errors():
-        _store(request).delete_npc(_owner(request), project_id, npc_id)
-    return _deleted("npc_id", npc_id)
+        revisions = _store(request).delete_npc(_owner(request), project_id, npc_id)
+    return _deleted(revisions, project_id=project_id, npc_id=npc_id)
 
 
 @router.get("/projects/{project_id}/npcs/{npc_id}/revisions")
