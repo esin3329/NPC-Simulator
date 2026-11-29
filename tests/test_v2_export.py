@@ -454,6 +454,27 @@ class ExportApiTests(unittest.TestCase):
         self.assertEqual(unavailable.status_code, 501)
         self.assertNotIn(str(self.tmp), unavailable.text)
 
+    def test_the_default_directory_bundles_the_repository_runtime_package(self):
+        environment = {key: value for key, value in os.environ.items() if key != "NPCSIM_RUNTIME_PACKAGE_DIR"}
+        with patch.dict(os.environ, environment, clear=True):
+            response = self.client.get(self.url, params={"include_runtime": "true"})
+
+        self.assertEqual(response.status_code, 200, response.text if response.status_code != 200 else "")
+        files = unzip(response.content)
+        manifest = json.loads(files[f"Assets/NpcSim/{self.pid}/npcsim-manifest.json"])
+        version = json.loads(Path("unity/com.npcsim.runtime/package.json").read_text(encoding="utf-8"))["version"]
+        name = f"Packages/com.npcsim.runtime-{version}.tgz"
+        self.assertEqual(manifest["runtime"]["bundled_tgz"], name)
+        # The export promises at least this version of the runtime.
+        self.assertEqual(version, manifest["runtime"]["min_version"])
+        with tarfile.open(fileobj=io.BytesIO(files[name]), mode="r:gz") as archive:
+            members = set(archive.getnames())
+        for required in ("package/package.json", "package/Runtime/NpcController.cs",
+                         "package/Runtime/NpcController.cs.meta", "package/Editor/NpcJsonImporter.cs"):
+            self.assertIn(required, members)
+        self.assertTrue(all(member.startswith("package/") for member in members))
+        self.assertFalse(any(member.endswith(".py") for member in members))
+
     def test_colliding_ids_answer_409(self):
         with patch("api_v2.build_unity_export", side_effect=ExportNameError("rename one of them")):
             response = self.client.get(self.url)
