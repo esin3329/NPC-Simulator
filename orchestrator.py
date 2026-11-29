@@ -73,6 +73,18 @@ def public_error_message(exc: BaseException) -> str:
     return GENERATION_FAILED_MESSAGE
 
 
+def interruption_reason(exc: BaseException) -> str | None:
+    """Why a step after code generation may be abandoned without losing the result:
+    "deadline", "error" (a transient error that outlasted its retries), or None when the
+    failure is permanent and the user needs to see it."""
+    if isinstance(exc, GenerationDeadlineExceeded):
+        return "deadline"
+    return "error" if is_transient_error(exc) else None
+
+
+_REASON_TEXT = {"deadline": "time limit reached", "error": "temporary model error"}
+
+
 def job_deadline_message(seconds: float) -> str:
     limit = f"{seconds / 60:.0f}-minute" if seconds % 60 == 0 else f"{seconds:.0f}-second"
     return f"Generation exceeded the {limit} limit. Please retry."
@@ -686,7 +698,7 @@ class Orchestrator:
         logs.append(f"QA Agent static validation attempt 1: {qa_report['status']}.")
 
         healing_reports = [qa_report]
-        out_of_time = False
+        healing_interrupted = None
         for attempt in range(1, self.max_healing_attempts + 1):
             if qa_report["status"] == "PASSED":
                 break
@@ -701,12 +713,16 @@ class Orchestrator:
                 progress_callback("self-healing", f"Self-healing iteration {attempt} is repairing C# issues.")
             try:
                 repaired = run_self_healing_agent(blueprint, code, qa_report, api_key=api_key)
-            except GenerationDeadlineExceeded as exc:
+            except Exception as exc:
+                healing_interrupted = interruption_reason(exc)
+                if healing_interrupted is None:
+                    raise
                 # Keep the code and QA report we already have instead of failing the run.
-                log_generation_failure("Self-healing stopped at the deadline", exc, api_key)
-                logs.append("Self-healing stopped: time limit reached. Keeping the last code.")
+                log_generation_failure("Self-healing interrupted", exc, api_key)
+                logs.append(
+                    f"Self-healing stopped: {_REASON_TEXT[healing_interrupted]}. Keeping the last code."
+                )
                 model_calls += 1
-                out_of_time = True
                 break
             code = strip_code_fence(repaired)
             model_calls += 1
@@ -721,11 +737,12 @@ class Orchestrator:
             logs.append(f"QA Agent static validation attempt {attempt + 1}: {qa_report['status']}.")
 
         bulk_dialogues = []
-        bonus_skipped = None
+        # After interrupted healing, the optional step is skipped for the same reason.
+        bonus_skipped = healing_interrupted
         remaining = remaining_seconds()
-        if out_of_time or (remaining is not None and remaining < self.BONUS_MIN_BUDGET_SECONDS):
+        if not bonus_skipped and remaining is not None and remaining < self.BONUS_MIN_BUDGET_SECONDS:
             bonus_skipped = "deadline"
-        else:
+        if not bonus_skipped:
             if progress_callback:
                 progress_callback("bonus-assets", "Bonus ambient dialogue batch is being generated.")
             model_calls += 1
@@ -735,16 +752,12 @@ class Orchestrator:
             except Exception as exc:
                 # The code and QA report are the product; losing optional lines must not discard
                 # them. Permanent errors (bad key, bad request) still fail the run.
-                if isinstance(exc, GenerationDeadlineExceeded):
-                    bonus_skipped = "deadline"
-                elif is_transient_error(exc):
-                    bonus_skipped = "error"
-                else:
+                bonus_skipped = interruption_reason(exc)
+                if bonus_skipped is None:
                     raise
                 log_generation_failure("Bonus dialogue batch skipped", exc, api_key)
         if bonus_skipped:
-            reason = "time limit reached" if bonus_skipped == "deadline" else "temporary model error"
-            logs.append(f"Bonus ambient dialogues skipped: {reason}.")
+            logs.append(f"Bonus ambient dialogues skipped: {_REASON_TEXT[bonus_skipped]}.")
 
         final_status = "SUCCESS" if qa_report["status"] == "PASSED" else "NEEDS_REVIEW"
         metrics = self._build_metrics(started_at, healing_attempts, model_calls, final_status)
@@ -762,6 +775,8 @@ class Orchestrator:
         }
         if bonus_skipped:
             payload["bonus_assets_skipped"] = bonus_skipped
+        if healing_interrupted:
+            payload["healing_interrupted"] = healing_interrupted
         payload["unity_metadata"] = self._build_unity_metadata(blueprint, code)
         payload["summary"] = self._build_result_summary(payload)
         bundle = {"input": self._safe_request_dump(request), **payload}

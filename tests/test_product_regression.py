@@ -1462,6 +1462,7 @@ class GeminiClientTests(unittest.TestCase):
 
         self.assertEqual(saved["bonus_assets"], ["대사"])
         self.assertNotIn("bonus_assets_skipped", saved)
+        self.assertNotIn("healing_interrupted", saved)
 
     def test_deadline_during_self_healing_returns_the_last_code_for_review(self):
         broken_code = "using UnityEngine;\npublic class Broken : MonoBehaviour {}"
@@ -1473,6 +1474,32 @@ class GeminiClientTests(unittest.TestCase):
         self.assertEqual(job["result"]["qa_report"]["status"], "FAILED")
         self.assertEqual(job["result"]["metrics"]["healing_attempts"], 0)
         self.assertEqual(len(fake.calls), 3)  # design, code, one healing attempt; no bonus call
+        self.assertEqual(saved["healing_interrupted"], "deadline")
+
+    def test_exhausted_transient_error_during_self_healing_returns_the_last_code(self):
+        broken_code = "using UnityEngine;\npublic class Broken : MonoBehaviour {}"
+        for code in (429, 503):
+            with self.subTest(code=code):
+                job, saved, fake = self.run_pipeline_job(1, broken_code, api_error(code))
+
+                self.assert_bonus_skipped(job, saved, "error")
+                self.assertEqual(saved["healing_interrupted"], "error")
+                self.assertEqual(job["result"]["status"], "NEEDS_REVIEW")
+                self.assertEqual(job["result"]["code"], broken_code)
+                self.assertEqual(job["result"]["qa_report"]["status"], "FAILED")
+                self.assertEqual(job["result"]["metrics"]["model_calls"], 3)
+                # design, code, then three attempts at healing; no bonus call
+                self.assertEqual(len(fake.calls), 5)
+                self.assertTrue(any("Self-healing stopped" in line for line in job["result"]["logs"]))
+
+    def test_permanent_error_during_self_healing_still_fails_the_job(self):
+        broken_code = "using UnityEngine;\npublic class Broken : MonoBehaviour {}"
+        job, saved, fake = self.run_pipeline_job(1, broken_code, api_error(403))
+
+        self.assertEqual(job["status"], "FAILED")
+        self.assertIn("403", job["error"])
+        self.assertIsNone(saved)
+        self.assertEqual(len(fake.calls), 3)
 
     def test_synchronous_route_returns_the_partial_result_instead_of_504(self):
         fake = self.fake_clock(100)(
