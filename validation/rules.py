@@ -4,6 +4,7 @@ import math
 
 from npcdoc.models import (
     BUILTIN_ACTIONS,
+    END_NODE_TEXT,
     REQUIRED_EFFECT_FIELDS,
     Condition,
     Node,
@@ -171,7 +172,8 @@ def check_openable(document: NpcDocument, world_spec: WorldSpec) -> tuple[list[F
 
 
 def check_lint(document: NpcDocument, max_line_length: int = DEFAULT_MAX_LINE_LENGTH) -> list[Finding]:
-    """Long lines and duplicate loc keys. Empty text is already rejected by the model."""
+    """Long lines, placeholder text and duplicate loc keys. Empty text is already rejected by
+    the model."""
     entries = []  # (location, text, loc_key)
     for node in document.nodes:
         entries.append((f"nodes.{node.id}", node.text, node.loc_key))
@@ -180,7 +182,11 @@ def check_lint(document: NpcDocument, max_line_length: int = DEFAULT_MAX_LINE_LE
         )
     entries.extend((f"ambient_lines.{line.id}", line.text, line.loc_key) for line in document.ambient_lines)
 
-    findings = []
+    findings = [
+        Finding("minor", "placeholder_line", f"nodes.{node.id}", f"still has the placeholder text '{END_NODE_TEXT}'")
+        for node in document.nodes
+        if node.text == END_NODE_TEXT
+    ]
     first_use: dict[str, str] = {}
     for location, text, loc_key in entries:
         if len(text) > max_line_length:

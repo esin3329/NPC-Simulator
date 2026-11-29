@@ -30,6 +30,8 @@ from pydantic import (
 
 SCHEMA_VERSION = "2.0"
 MAX_EFFECTS = 20
+# Line of the end nodes the v1 converter adds. Players would see it, so lint keeps reporting it.
+END_NODE_TEXT = "(대화 종료)"
 
 # Ids end up in loc keys, file names, C# constants and Yarn titles, so they stay ASCII and
 # dot-free ("." separates the parts of a loc_key).

@@ -4,6 +4,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from npcdoc.losses import ImportLoss, unresolved_losses
 from npcdoc.models import NpcDocument, WorldSpec
 from validation.graph import Finding, check_graph
 from validation.rules import (
@@ -58,6 +59,7 @@ def validate_npc(
     attempt: int = 1,
     max_configurations: int = MAX_CONFIGURATIONS,
     max_transitions: int = MAX_TRANSITIONS,
+    import_losses: list[ImportLoss] | None = None,
 ) -> dict:
     """Validate raw data (or models) and always return a report. `scenarios` are optional
     variable presets, {"name": str, "variables": {key: str}}, simulated after the defaults.
@@ -67,6 +69,9 @@ def validate_npc(
 
     `max_configurations` and `max_transitions` limit each simulation; lower them where the
     answer must be quick. Schema, reference, graph and rule checks are always complete.
+
+    `import_losses` are the losses stored with the revision. Those that still apply are
+    listed under "import_losses", and while any remain, readiness is at best NEEDS_REVIEW.
 
     Reference checks run apart from parsing, so one report lists reference and graph
     problems together."""
@@ -107,6 +112,12 @@ def validate_npc(
     else:
         readiness = "READY"
 
+    losses = list(import_losses or [])
+    if losses and parsed is not None:
+        losses = unresolved_losses(losses, parsed)
+    if losses and readiness == "READY":
+        readiness = "NEEDS_REVIEW"
+
     return {
         "agent": "validator",
         "attempt": attempt,
@@ -114,7 +125,9 @@ def validate_npc(
         "issue_count": len(findings),
         "issues": [_text(item) for item in findings],
         "issue_details": [item._asdict() for item in findings],
-        "warnings": [_text(item) for item in warnings],
+        "warnings": [_text(item) for item in warnings]
+        + [f"{loss.location}: lost in import: {loss.condition} ({loss.reason})" for loss in losses],
+        "import_losses": [loss.model_dump(mode="json") for loss in losses],
         "info": [_text(item) for item in notes or []],
         "info_details": [item._asdict() for item in notes or []],
         "overall_score": max(0, score),

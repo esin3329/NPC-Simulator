@@ -6,11 +6,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import orchestrator as orchestrator_module
-from npcdoc.convert_v1 import END_NODE_TEXT, ConversionError, convert_v1, convert_v1_file
-from npcdoc.models import NpcDocument, WorldSpec
+from npcdoc.convert_v1 import ConversionError, convert_v1, convert_v1_file
+from npcdoc.models import END_NODE_TEXT, Condition, NpcDocument, WorldSpec
 from orchestrator import Orchestrator
 from schemas import GenerateNpcRequest
-from storage.documents import DocumentStore
+from storage.documents import CorruptDocumentError, DocumentStore
 from tests.test_product_regression import SAMPLE_BLUEPRINT, VALID_CODE
 from validation import validate_npc
 
@@ -279,6 +279,110 @@ class ConditionConversionTests(unittest.TestCase):
         self.assertEqual(len(result.world_spec.variables), 20, "dropped conditions declare nothing")
 
 
+class ImportLossTests(unittest.TestCase):
+    """design-v2 1.3.3: a lost condition keeps the NPC at NEEDS_REVIEW until it is resolved."""
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.root = Path(tmpdir.name)
+        self.result = convert_v1(with_condition({"items": ["key"], "rep": 1}))
+        self.store = DocumentStore(self.root)
+        self.store.create_project("owner", self.result.world_spec, "imported")
+        self.pid = self.result.world_spec.project_id
+        self.npc_id = self.result.document.npc_id
+        self.store.create_npc(
+            "owner", self.pid, self.result.document, "v1 import", import_losses=self.result.import_losses
+        )
+
+    def latest(self):
+        return DocumentStore(self.root).get_npc("owner", self.pid, self.npc_id)
+
+    def revalidate(self, revision) -> dict:
+        return validate_npc(revision.document, self.result.world_spec, import_losses=revision.import_losses)
+
+    def save(self, change):
+        current = self.latest()
+        document = current.document.model_copy(deep=True)
+        change(document)
+        return self.store.save_npc("owner", self.pid, document, current.revision_id, "edit")
+
+    def test_losses_name_the_option_the_original_condition_and_the_reason(self):
+        (loss,) = self.result.import_losses
+
+        self.assertEqual((loss.node_id, loss.option_id, loss.location), ("root", "opt_1", "nodes.root.options.opt_1"))
+        self.assertEqual(loss.condition, '{"items": ["key"]}')
+        self.assertTrue(loss.reason)
+        self.assertEqual([item.var for item in loss.kept_conditions], ["rep"])
+        self.assertEqual(self.result.report["import_losses"], [loss.model_dump(mode="json")])
+
+    def test_a_later_revision_stays_needs_review_when_validated_again(self):
+        self.assertEqual(self.revalidate(self.latest())["production_readiness"], "NEEDS_REVIEW")
+
+        self.save(lambda document: setattr(document.nodes[1], "text", "새 대사"))
+        report = self.revalidate(self.latest())
+
+        self.assertEqual(self.latest().revision_id, "r2")
+        self.assertEqual(report["issues"], [], "the document alone looks fine")
+        self.assertEqual(report["production_readiness"], "NEEDS_REVIEW")
+        self.assertEqual(len(report["import_losses"]), 1)
+        self.assertTrue(any("lost in import" in warning for warning in report["warnings"]))
+
+    def test_adding_a_condition_to_the_option_resolves_the_loss_for_good(self):
+        self.save(lambda document: document.nodes[0].options[0].conditions.append(
+            Condition(var="rep", op=">", value="0")))
+
+        self.assertEqual(self.latest().import_losses, [])
+        self.assertEqual(self.revalidate(self.latest())["production_readiness"], "READY")
+        # Taking the new condition out again does not bring the old loss back.
+        self.save(lambda document: document.nodes[0].options[0].conditions.pop())
+        self.assertEqual(self.latest().import_losses, [])
+        # The imported revision itself still records what was lost.
+        self.assertEqual(len(self.store.get_npc("owner", self.pid, self.npc_id, "r1").import_losses), 1)
+
+    def test_removing_the_option_resolves_the_loss(self):
+        def remove(document):
+            document.nodes[0].options.clear()
+            document.nodes[0].is_end = True
+            del document.nodes[1]
+
+        self.save(remove)
+
+        self.assertEqual(self.latest().import_losses, [])
+        self.assertEqual(self.revalidate(self.latest())["production_readiness"], "READY")
+
+    def test_only_removing_a_kept_condition_does_not_resolve_it(self):
+        self.save(lambda document: document.nodes[0].options[0].conditions.clear())
+
+        self.assertEqual(len(self.latest().import_losses), 1)
+
+    def test_validation_alone_applies_resolution(self):
+        edited = self.result.document.model_copy(deep=True)
+        edited.nodes[0].options[0].conditions = [Condition(var="rep", op="==", value="2")]
+
+        report = validate_npc(edited, self.result.world_spec, import_losses=self.result.import_losses)
+
+        self.assertEqual(report["import_losses"], [])
+        self.assertEqual(report["production_readiness"], "READY")
+
+    def test_a_damaged_loss_list_is_an_error_not_an_empty_list(self):
+        path = next(self.root.rglob("npcs/*/r1.json"))
+        for damaged in ("none", [{"location": "x"}], 5):
+            with self.subTest(damaged=damaged):
+                record = json.loads(path.read_text(encoding="utf-8"))
+                record["import_losses"] = damaged
+                path.write_text(json.dumps(record), encoding="utf-8")
+                with self.assertRaises(CorruptDocumentError):
+                    self.latest()
+
+    def test_many_losses_on_one_option_are_summarized_and_still_block_ready(self):
+        result = convert_v1(with_condition({f"v{i}": [i] for i in range(60)}))
+
+        self.assertEqual(len(result.import_losses), 20)
+        self.assertEqual(result.import_losses[-1].condition, "41 more conditions")
+        self.assertEqual(result.report["production_readiness"], "NEEDS_REVIEW")
+
+
 class OldFormatTests(unittest.TestCase):
     def test_empty_next_node_id_becomes_one_end_node_per_state(self):
         blueprint = sample()
@@ -293,7 +397,13 @@ class OldFormatTests(unittest.TestCase):
             [("v1_end", "Idle", True), ("v1_end_2", "Trusting", True)],
         )
         self.assertEqual(result.report["conversion"]["added_end_nodes"], 2)
-        self.assertEqual(result.report["issues"], [])
+        self.assertEqual(codes(result), ["placeholder_line"] * 2)
+        self.assertEqual(result.report["production_readiness"], "NEEDS_REVIEW")
+        # The lint stays until the line is rewritten, unlike the one-off conversion warning.
+        edited = result.document.model_copy(deep=True)
+        edited.nodes[-1].text = "그럼 이만."
+        again = validate_npc(edited, result.world_spec)
+        self.assertEqual([item["code"] for item in again["issue_details"]], ["placeholder_line"])
 
     def test_added_end_node_id_avoids_existing_ids_and_depth_allows_for_it(self):
         blueprint = sample()
@@ -435,6 +545,22 @@ class IntoExistingProjectTests(unittest.TestCase):
 
 
 class BadInputTests(unittest.TestCase):
+    def test_unpaired_surrogates_never_reach_messages(self):
+        surrogate = chr(0xD800)
+        for bundle in (
+            {"blueprint": with_condition({"quest": surrogate, "x" + surrogate: [1]})},
+            {"blueprint": with_condition(surrogate)},
+            {"blueprint": {**sample(), "extra" + surrogate: 1}},
+            {"blueprint": sample(), "bonus_assets": [{"a": surrogate, "b": "y"}]},
+        ):
+            result = convert_v1(bundle)
+            json.dumps(result.report, ensure_ascii=False).encode("utf-8")
+        broken = sample()
+        broken["dialogue_system"]["nodes"] = {surrogate: []}
+        with self.assertRaises(ConversionError) as raised:
+            convert_v1(broken)
+        str(raised.exception).encode("utf-8")
+
     def test_unconvertible_input_raises_conversion_error_with_a_reason(self):
         too_long = sample()
         too_long["npc_profile"]["display_name"] = "a" * 201
@@ -495,13 +621,16 @@ class BadInputTests(unittest.TestCase):
                     target[key] = json.loads(json.dumps(randomizer.choice(junk)))
             try:
                 result = convert_v1(bundle)
-            except ConversionError:
+            except ConversionError as exc:
+                str(exc).encode("utf-8")
                 continue
             except Exception as exc:
                 self.fail(f"round {round_number}: {type(exc).__name__}: {exc} for {bundle}")
             converted += 1
             NpcDocument.model_validate(result.document.model_dump())
-            json.dumps(result.report)
+            # What an API response or a stored file needs.
+            json.dumps(result.report, ensure_ascii=False).encode("utf-8")
+            result.document.model_dump_json().encode("utf-8")
         self.assertGreater(converted, 100, "the damage should leave some bundles convertible")
 
 

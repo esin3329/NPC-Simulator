@@ -20,7 +20,9 @@ from typing import Any
 from pydantic import ValidationError
 
 from npcdoc.ids import assign_ids, assign_loc_keys, normalize_id
+from npcdoc.losses import ImportLoss
 from npcdoc.models import (
+    END_NODE_TEXT,
     MAX_EFFECTS,
     ORDERING_OPERATORS,
     VARIABLE_KEY_PATTERN,
@@ -34,9 +36,9 @@ from validation.report import validate_npc
 
 
 DEFAULT_PROJECT_ID = "prj_v1_import"
-END_NODE_TEXT = "(대화 종료)"
 
 _MAX_CONDITIONS = 20
+_MAX_LOSSES_PER_OPTION = 20
 _MAX_VARIABLES = 200
 _MAX_AMBIENT_LINES = 100
 _MAX_AMBIENT_TEXT = 500
@@ -55,8 +57,17 @@ _EXPRESSION_KEYS = {"condition", "expression", "expr", "requires"}
 _BONUS_TEXT_KEYS = ("dialogue_text", "dialogue", "text", "line")
 
 
+def _encodable(text: str) -> str:
+    """JSON input can carry unpaired surrogates, which cannot be encoded in a response or a
+    file. Messages that quote the input go through this."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 class ConversionError(ValueError):
     """The input holds no v1 blueprint that can be turned into a v2 document."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(_encodable(message))
 
 
 @dataclass(frozen=True)
@@ -66,25 +77,29 @@ class Conversion:
     world_spec: WorldSpec
     # validate_npc report, with a "conversion" section describing what changed or was lost.
     report: dict
+    # Store these with the NPC revision; see npcdoc/losses.py.
+    import_losses: list[ImportLoss]
 
 
 class _Log:
     def __init__(self) -> None:
         self.warnings: list[str] = []
         self.dropped: list[str] = []
-        self.lost_logic = False
+        # (v1 node id, option position) -> [(original condition, reason)]
+        self.losses: dict[tuple[str, int], list[tuple[str, str]]] = {}
 
     def warn(self, message: str) -> None:
-        self.warnings.append(message)
+        self.warnings.append(_encodable(message))
 
-    def lose(self, message: str) -> None:
-        """Something that changes how the dialogue plays could not be carried over."""
-        self.lost_logic = True
-        self.warnings.append(message)
+    def lose(self, node_id: str, position: int, original: str, reason: str) -> None:
+        """A condition could not be carried over, so the option now opens more often."""
+        reason = _encodable(reason)[:500]
+        self.losses.setdefault((node_id, position), []).append((original, reason))
+        self.warn(f"nodes.{node_id}.options.{position}: dropped condition {original}: {reason}")
 
 
 def _show(value: Any) -> str:
-    text = json.dumps(value, ensure_ascii=False, default=str)
+    text = _encodable(json.dumps(value, ensure_ascii=False, default=str))
     return text if len(text) <= 200 else f"{text[:200]}..."
 
 
@@ -142,6 +157,8 @@ def _typed(value: Any) -> tuple[str, str] | None:
             return None
         return kind, text
     if isinstance(value, str):
+        if value != _encodable(value):
+            return None  # an unpaired surrogate cannot be stored, so this one condition is lost
         text = value.strip()
         if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
             quoted = text[1:-1]
@@ -230,13 +247,13 @@ def _collect_conditions(nodes: dict, log: _Log) -> dict[tuple[str, int], list[tu
             if raw is None or raw == {}:
                 continue
             if not isinstance(raw, dict):
-                log.lose(f"{where}: dropped conditions that are not an object: {_show(raw)}; the option is now open")
+                log.lose(node_id, position, _show(raw), "required_conditions is not an object")
                 continue
             for key, value in raw.items():
                 parsed = _parse_entry(str(key), value, log, where)
                 original = _show({key: value})
                 if parsed is None:
-                    log.lose(f"{where}: could not convert condition {original}; it was dropped")
+                    log.lose(node_id, position, original, "its meaning could not be determined")
                     continue
                 for name, operator, kind, text in parsed:
                     collected.setdefault((node_id, position), []).append(
@@ -289,7 +306,7 @@ def _apply_conditions(nodes: list[dict], order: list[str], collected: dict, type
             if problem is None and len(option["conditions"]) >= _MAX_CONDITIONS:
                 problem = f"an option can hold {_MAX_CONDITIONS} conditions"
             if problem:
-                log.lose(f"{where}: dropped condition {original}: {problem}")
+                log.lose(node_id, position, original, problem[:500])
                 dropped += 1
                 continue
             option["conditions"].append({"var": name, "op": operator, "value": text})
@@ -452,6 +469,29 @@ def _build_world_spec(
     return WorldSpec.model_validate(data), added
 
 
+def _import_losses(document: NpcDocument, order: list[str], log: _Log) -> list[ImportLoss]:
+    losses = []
+    for (node_id, position), entries in log.losses.items():
+        node = document.nodes[order.index(node_id)]
+        option = node.options[position]
+        if len(entries) > _MAX_LOSSES_PER_OPTION:
+            hidden = len(entries) - _MAX_LOSSES_PER_OPTION + 1
+            entries = entries[: _MAX_LOSSES_PER_OPTION - 1]
+            entries.append((f"{hidden} more conditions", "see the conversion warnings"))
+        losses.extend(
+            ImportLoss(
+                location=f"nodes.{node.id}.options.{option.id}",
+                node_id=node.id,
+                option_id=option.id,
+                condition=original,
+                reason=reason,
+                kept_conditions=option.conditions,
+            )
+            for original, reason in entries
+        )
+    return losses
+
+
 # --- Conversion ------------------------------------------------------------------------
 
 
@@ -510,7 +550,7 @@ def convert_v1(
 
     normalized = normalize_state_transitions(document)
 
-    dropped_fields = sorted(set(blueprint) - {"npc_profile", "dialogue_system"})
+    dropped_fields = sorted(_encodable(str(name)) for name in set(blueprint) - {"npc_profile", "dialogue_system"})
     if bundle.get("code"):
         dropped_fields.append("code")
         log.warn("the v1 C# code was not converted; v2 uses the fixed Unity runtime")
@@ -522,7 +562,10 @@ def convert_v1(
     # An added end node is one level the v1 request did not count.
     max_depth = depth + (1 if added_end_nodes else 0) if isinstance(depth, int) and depth > 0 else None
 
-    report = validate_npc(normalized.document, spec, max_depth=max_depth, notes=notes + normalized.notes)
+    losses = _import_losses(normalized.document, order, log)
+    report = validate_npc(
+        normalized.document, spec, max_depth=max_depth, notes=notes + normalized.notes, import_losses=losses
+    )
 
     node_map = normalized.document.node_map()
     unfixed = []
@@ -535,14 +578,11 @@ def convert_v1(
         unfixed.append({"location": item["location"], "reason": reason})
 
     report["warnings"] = report["warnings"] + log.warnings
-    if log.lost_logic and report["production_readiness"] == "READY":
-        # The document is valid, but it no longer plays like the v1 one.
-        report["production_readiness"] = "NEEDS_REVIEW"
     report["conversion"] = {
         "source": "bundle" if bundle else "blueprint",
         "warnings": log.warnings,
         "dropped": log.dropped,
-        "lost_game_logic": log.lost_logic,
+        "lost_game_logic": bool(losses),
         "auto_set_state": len(normalized.notes),
         "conditions_converted": converted,
         "conditions_dropped": dropped,
@@ -550,7 +590,7 @@ def convert_v1(
         "unfixed_state_mismatches": unfixed,
         "added_to_world_spec": added,
     }
-    return Conversion(normalized.document, spec, report)
+    return Conversion(normalized.document, spec, report, losses)
 
 
 def convert_v1_file(path: Path, **options: Any) -> Conversion:
