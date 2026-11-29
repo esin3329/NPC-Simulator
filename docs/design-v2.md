@@ -117,6 +117,23 @@ v1 `NpcBlueprint`에서 바뀌는 점:
 7. **`runtime_simulation_sandbox`는 제거한다.** LLM이 지어낸 대화 로그 대신, 서버가 그래프를 직접 실행하는 결정적 시뮬레이션(2.4)으로 바꾼다.
 8. **`schema_version`을 모든 문서에 둔다.** 런타임 임포터는 지원하지 않는 버전을 명시적으로 거부한다.
 
+#### 1.3.1 확정 계약 (T1 구현 `npcdoc/models.py`, `claude/v2-phase1` `dfffd7c` 기준)
+
+구현 과정에서 정한 해석을 설계가 확인하고 확정한다. **필드 이름과 구조는 `npcdoc/models.py`를 기준으로 한다**(이 문서의 이전 예시와 다르면 모델이 맞다).
+
+- **문서 구조:** `NpcDocument = {schema_version: "2.0", npc_id, profile, root_node, nodes[], ambient_lines[]}`. `root_node`와 `nodes`는 최상위에 두고 `dialogue{}`로 감싸지 않는다. LLM 스키마의 중첩도 한 단계 줄어든다.
+- **내장 액션:** `set_variable`과 `set_state`는 항상 쓸 수 있다. 그 밖의 액션(`give_item`, `start_quest`, 프로젝트 고유 액션)은 `WorldSpec.actions`에 선언해야 한다. 런타임(T10)은 내장 액션 2개만 직접 구현하고, 나머지는 사용자의 `IActionHandler`가 처리한다.
+- **액션별 필수 필드:** `set_variable(key, value)`, `set_state(state)`, `give_item(item_id)`, `start_quest(key)`. 프로젝트 고유 액션은 필수 필드가 없다.
+- **`profile.initial_state`(선택):** 없으면 root 노드의 `state_context`를 쓴다. `state_context`는 진입 조건이므로 시뮬레이션과 런타임에 시작 상태가 필요하다.
+  - 추가 규칙(T3): `initial_state`가 root의 `state_context`와 다르면 `StartDialogue()` 직후 root에 들어갈 수 없다. 이 경우 검증기는 **major**로 보고한다(대화 밖에서 상태를 바꾸는 게임도 있으므로 critical은 아님).
+- **팩션:** `WorldSpec.factions`가 비어 있지 않으면 `profile.faction`은 그중 하나여야 한다.
+- **식별자:**
+  - 노드, 옵션, 앰비언트 대사, `npc_id`, `project_id`의 id는 `^[A-Za-z0-9_]{1,128}$`이다(점 없는 ASCII). 점은 `loc_key`의 구분자로 쓴다.
+  - 변수 키는 점으로 네임스페이스를 둔 식별자다(`player.reputation`).
+  - 변수 타입은 `int`, `float`, `bool`, `string`이다.
+  - 숫자로 시작하는 id는 허용한다. C# 상수와 Yarn 노드 제목으로 바꿀 때 T4가 접두어를 붙인다(Yarn은 `npc_{id}`).
+- **끊긴 링크:** 모델 단계에서는 허용하고 검증기(T3)가 보고한다. `remove_node` 편집(2.2)을 한 다음에도 문서를 저장하고 고칠 수 있어야 하기 때문이다. 단, id 중복과 World Spec 참조 오류는 모델 단계에서 거부한다.
+
 ### 1.4 C# 코드가 생기는 곳 (전부 결정적)
 
 | 산출물 | 생성 주체 | 컴파일 검증 |
