@@ -1,21 +1,46 @@
+import asyncio
 import json
 import os
-import inspect
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from fastapi import HTTPException
+from starlette.requests import Request
 
 import bulk_generator
 import design_agent
 import orchestrator as orchestrator_module
-from main import create_generation_job, generate_npc_assets, get_generation_job
+from api_security import RequestBodyLimitMiddleware, SessionCookieMiddleware
+from main import MAX_REQUEST_BODY_BYTES, app, create_generation_job, generate_npc_assets, get_generation_job
 from orchestrator import Orchestrator, load_env_file
 from qa_agent import run_qa_agent
-from schemas import GenerateNpcRequest, NPC_BLUEPRINT_RESPONSE_SCHEMA
+from schemas import GenerateNpcRequest
+
+
+def api_request(owner_id: str = "test-owner") -> Request:
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/",
+            "raw_path": b"/",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("127.0.0.1", 1234),
+            "server": ("testserver", 80),
+        }
+    )
+    request.state.owner_id = owner_id
+    return request
 
 
 SAMPLE_BLUEPRINT = {
@@ -50,7 +75,7 @@ SAMPLE_BLUEPRINT = {
         },
     },
     "runtime_simulation_sandbox": {
-        "validation_status": "READY",
+        "validation_status": "EXAMPLE_ONLY",
         "agent_conversations": [
             {"turn": 1, "player_action": "인사", "npc_response": "쉿."},
             {"turn": 2, "player_action": "질문", "npc_response": "기록을 보세요."},
@@ -63,11 +88,16 @@ VALID_CODE = """```csharp
 using UnityEngine;
 public class ArchiveMemoryKeeperController : MonoBehaviour {
     enum State { Idle, Trusting }
-    public void StartDialogue() {}
-    public void ChooseOption(int index) {}
-    bool CheckCondition(string key) { return true; }
+    private string currentNodeId;
+    public void StartDialogue() { currentNodeId = "root"; }
+    public void ChooseOption(int index) { currentNodeId = nodes[index].nextNodeId; }
+    private NodeData[] nodes;
+    bool CheckCondition(string key) { return key == "trust"; }
 }
 ```"""
+
+START_DIALOGUE_LINE = 'public void StartDialogue() { currentNodeId = "root"; }'
+CHOOSE_OPTION_LINE = "public void ChooseOption(int index) { currentNodeId = nodes[index].nextNodeId; }"
 
 
 class ProductRegressionTests(unittest.TestCase):
@@ -96,10 +126,35 @@ class ProductRegressionTests(unittest.TestCase):
 
         with patch("main.orchestrator.has_model_api_key", return_value=False):
             with self.assertRaises(HTTPException) as raised:
-                generate_npc_assets(request)
+                generate_npc_assets(request, api_request())
 
         self.assertEqual(raised.exception.status_code, 503)
         self.assertIn("client_api_key", raised.exception.detail)
+
+    def test_sync_generation_error_redacts_client_key(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            secret = "client-secret-key"
+            request = GenerateNpcRequest(user_prompt="테스트 NPC", client_api_key=secret)
+            with patch("main.orchestrator", orchestrator), patch.object(
+                orchestrator,
+                "has_model_api_key",
+                return_value=True,
+            ), patch.object(
+                orchestrator,
+                "try_acquire_generation",
+                return_value=None,
+            ), patch.object(
+                orchestrator,
+                "execute_pipeline",
+                side_effect=RuntimeError(f"provider rejected key {secret}"),
+            ), patch.object(orchestrator, "release_generation_slot"):
+                with self.assertRaises(HTTPException) as raised:
+                    generate_npc_assets(request, api_request())
+
+        self.assertEqual(raised.exception.status_code, 500)
+        self.assertEqual(raised.exception.detail, orchestrator_module.GENERATION_FAILED_MESSAGE)
+        self.assertNotIn(secret, raised.exception.detail)
 
     def test_mocked_pipeline_saves_successful_generation(self):
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
@@ -124,6 +179,8 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertEqual(result["status"], "SUCCESS")
         self.assertEqual(result["qa_report"]["status"], "PASSED")
         self.assertEqual(result["qa_report"]["issue_count"], 0)
+        self.assertEqual(result["qa_report"]["production_readiness"], "NEEDS_UNITY_COMPILE")
+        self.assertFalse(result["qa_report"]["unity_compile_validated"])
         self.assertEqual(result["summary"]["display_name"], "기억 수집가")
         self.assertEqual(result["summary"]["state_count"], 2)
         self.assertEqual(result["summary"]["dialogue_count"], 3)
@@ -152,9 +209,10 @@ class ProductRegressionTests(unittest.TestCase):
                 "run_bulk_generator",
                 return_value=["기록은 아직 젖어 있습니다."],
             ):
-                job = create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"))
+                owner_request = api_request()
+                job = create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"), owner_request)
                 for _ in range(50):
-                    current = get_generation_job(job["job_id"])
+                    current = get_generation_job(job["job_id"], owner_request)
                     if current["status"] == "COMPLETED":
                         break
                     time.sleep(0.02)
@@ -163,6 +221,177 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertEqual(current["stage"], "saved")
         self.assertEqual(current["result"]["status"], "SUCCESS")
         self.assertIsNotNone(current["generation_id"])
+
+    def test_completed_job_state_is_recovered_after_restart_without_client_key(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            output_dir = Path(tmpdir)
+            settings = {
+                "PERSIST_GENERATIONS": "true",
+                "PERSIST_GENERATION_JOBS": "true",
+                "MAX_ACTIVE_JOBS": "2",
+                "MAX_GENERATIONS_PER_HOUR": "10",
+                "GEMINI_API_KEY": "",
+                "GOOGLE_API_KEY": "",
+            }
+            with patch.dict(os.environ, settings, clear=False):
+                orchestrator = Orchestrator(output_dir=output_dir)
+                request = GenerateNpcRequest(
+                    user_prompt="테스트 NPC",
+                    client_api_key="client-secret-key",
+                )
+                with patch.object(
+                    orchestrator_module,
+                    "run_design_agent",
+                    return_value=json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False),
+                ), patch.object(
+                    orchestrator_module,
+                    "run_developer_agent",
+                    return_value=VALID_CODE,
+                ), patch.object(
+                    orchestrator_module,
+                    "run_bulk_generator",
+                    return_value=["기록은 아직 젖어 있습니다."],
+                ):
+                    job = orchestrator.create_generation_job(request, owner_id="owner-hash")
+                    for _ in range(100):
+                        current = orchestrator.get_generation_job(job["job_id"], owner_id="owner-hash")
+                        if current and current["status"] == "COMPLETED":
+                            break
+                        time.sleep(0.02)
+
+                state_path = orchestrator._job_state_path(job["job_id"])
+                state_text = state_path.read_text(encoding="utf-8")
+                restored_orchestrator = Orchestrator(output_dir=output_dir)
+                restored = restored_orchestrator.get_generation_job(job["job_id"], owner_id="owner-hash")
+                other_owner = restored_orchestrator.get_generation_job(job["job_id"], owner_id="another-owner")
+
+        self.assertEqual(current["status"], "COMPLETED")
+        self.assertEqual(restored["status"], "COMPLETED")
+        self.assertEqual(restored["result"]["status"], "SUCCESS")
+        self.assertNotIn("input", restored["result"])
+        self.assertIsNone(other_owner)
+        self.assertNotIn("client-secret-key", state_text)
+        self.assertNotIn('"result"', state_text)
+        self.assertNotIn("_owner_id", json.dumps(restored))
+
+    def test_running_job_is_failed_after_restart(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            output_dir = Path(tmpdir)
+            settings = {
+                "PERSIST_GENERATIONS": "true",
+                "PERSIST_GENERATION_JOBS": "true",
+                "MAX_ACTIVE_JOBS": "2",
+                "GEMINI_API_KEY": "",
+                "GOOGLE_API_KEY": "",
+            }
+            with patch.dict(os.environ, settings, clear=False):
+                orchestrator = Orchestrator(output_dir=output_dir)
+                started = threading.Event()
+                allow_finish = threading.Event()
+
+                def pause_pipeline(request, progress_callback=None, owner_id=None):
+                    progress_callback("design", "Design Agent is building the NPC blueprint.")
+                    started.set()
+                    allow_finish.wait(10)
+                    return {"generation_id": "interrupted-job-result", "status": "SUCCESS"}
+
+                with patch.object(orchestrator, "execute_pipeline", side_effect=pause_pipeline):
+                    job = orchestrator.create_generation_job(
+                        GenerateNpcRequest(user_prompt="테스트 NPC"),
+                        owner_id="owner-hash",
+                    )
+                    started_ok = started.wait(2)
+                    try:
+                        if started_ok:
+                            restored_orchestrator = Orchestrator(output_dir=output_dir)
+                            restored = restored_orchestrator.get_generation_job(
+                                job["job_id"],
+                                owner_id="owner-hash",
+                            )
+                    finally:
+                        allow_finish.set()
+
+                    for _ in range(500):
+                        current = orchestrator.get_generation_job(job["job_id"], owner_id="owner-hash")
+                        if current and current["status"] in {"COMPLETED", "FAILED"}:
+                            break
+                        time.sleep(0.02)
+
+        self.assertTrue(started_ok)
+
+        self.assertEqual(restored["status"], "FAILED")
+        self.assertIn("worker stopped", restored["error"])
+        self.assertEqual(current["status"], "COMPLETED")
+
+    def test_finished_job_expires_from_memory_and_disk(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            with patch.dict(
+                os.environ,
+                {
+                    "PERSIST_GENERATIONS": "false",
+                    "PERSIST_GENERATION_JOBS": "true",
+                    "MAX_ACTIVE_JOBS": "2",
+                    "GEMINI_API_KEY": "",
+                    "GOOGLE_API_KEY": "",
+                },
+                clear=False,
+            ):
+                orchestrator = Orchestrator(output_dir=Path(tmpdir))
+                orchestrator.job_retention_seconds = 0
+                with patch.object(
+                    orchestrator,
+                    "execute_pipeline",
+                    return_value={"generation_id": "expired-job-result", "status": "SUCCESS"},
+                ):
+                    job = orchestrator.create_generation_job(
+                        GenerateNpcRequest(user_prompt="테스트 NPC"),
+                        owner_id="owner-hash",
+                    )
+                    state_path = orchestrator._job_state_path(job["job_id"])
+                    for _ in range(100):
+                        current = orchestrator.get_generation_job(job["job_id"], owner_id="owner-hash")
+                        if current is None and not state_path.exists():
+                            break
+                        time.sleep(0.02)
+
+        self.assertIsNone(current)
+        self.assertFalse(state_path.exists())
+
+    def test_failed_job_state_redacts_client_key(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            with patch.dict(
+                os.environ,
+                {
+                    "PERSIST_GENERATIONS": "true",
+                    "PERSIST_GENERATION_JOBS": "true",
+                    "MAX_ACTIVE_JOBS": "2",
+                    "GEMINI_API_KEY": "",
+                    "GOOGLE_API_KEY": "",
+                },
+                clear=False,
+            ):
+                orchestrator = Orchestrator(output_dir=Path(tmpdir))
+                secret = "client-secret-key"
+                with patch.object(
+                    orchestrator,
+                    "execute_pipeline",
+                    side_effect=RuntimeError(f"provider rejected key {secret}"),
+                ):
+                    job = orchestrator.create_generation_job(
+                        GenerateNpcRequest(user_prompt="테스트 NPC", client_api_key=secret),
+                        owner_id="owner-hash",
+                    )
+                    for _ in range(100):
+                        current = orchestrator.get_generation_job(job["job_id"], owner_id="owner-hash")
+                        if current and current["status"] == "FAILED":
+                            break
+                        time.sleep(0.02)
+                    state_text = orchestrator._job_state_path(job["job_id"]).read_text(encoding="utf-8")
+
+        self.assertEqual(current["status"], "FAILED")
+        self.assertEqual(current["error"], orchestrator_module.GENERATION_FAILED_MESSAGE)
+        self.assertNotIn(secret, current["error"])
+        self.assertNotIn(secret, state_text)
 
     def test_client_api_key_is_used_but_not_saved(self):
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
@@ -197,14 +426,14 @@ class ProductRegressionTests(unittest.TestCase):
     def test_active_job_limit_returns_429(self):
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
             test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
-            test_orchestrator.max_active_jobs = 0
+            test_orchestrator.max_active_generations = 0
             with patch("main.orchestrator", test_orchestrator), patch.dict(
                 os.environ,
                 {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""},
                 clear=False,
             ):
                 with self.assertRaises(HTTPException) as raised:
-                    create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"))
+                    create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
 
         self.assertEqual(raised.exception.status_code, 429)
 
@@ -245,6 +474,118 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertFalse(report["dialogue_tree_valid"])
         self.assertFalse(report["unity_code_valid"])
 
+    def test_qa_rejects_empty_methods_obvious_syntax_errors_and_constant_conditions(self):
+        empty_method_code = VALID_CODE.replace(
+            'public void StartDialogue() { currentNodeId = "root"; }',
+            "public void StartDialogue() {}",
+        )
+        empty_report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT), empty_method_code)
+        self.assertEqual(empty_report["status"], "FAILED")
+        self.assertTrue(any("StartDialogue method has an empty body" in issue for issue in empty_report["issues"]))
+
+        invalid_code = VALID_CODE.replace('currentNodeId = "root";', "currentNodeId = ;")
+        invalid_report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT), invalid_code)
+        self.assertTrue(any("no right-hand expression" in issue for issue in invalid_report["issues"]))
+
+        constant_condition_code = VALID_CODE.replace('return key == "trust";', "return true;")
+        condition_report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT), constant_condition_code)
+        self.assertTrue(any("returns a constant" in issue for issue in condition_report["issues"]))
+
+    def test_qa_ignores_delimiters_inside_strings_and_reports_compile_boundary(self):
+        code_with_brace_in_string = VALID_CODE.replace('"root"', '"{ root"')
+        report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT), code_with_brace_in_string)
+
+        self.assertEqual(report["status"], "PASSED")
+        self.assertEqual(report["production_readiness"], "NEEDS_UNITY_COMPILE")
+        self.assertEqual(report["validation_level"], "STATIC_STRUCTURE_ONLY")
+        self.assertFalse(report["unity_compile_validated"])
+        self.assertTrue(any("not been validated" in warning for warning in report["warnings"]))
+
+    def test_blueprint_semantics_reject_invalid_states_links_cycles_or_depth(self):
+        orchestrator = Orchestrator()
+        cases = [
+            ("unknown state", lambda data: data["dialogue_system"]["nodes"]["root"].update(state_context="Unknown")),
+            ("empty target", lambda data: data["dialogue_system"]["nodes"]["root"]["options"][0].update(next_node_id="")),
+            ("depth overflow", lambda data: data, 1),
+            (
+                "unreachable node",
+                lambda data: data["dialogue_system"]["nodes"].update(
+                    {
+                        "orphan": {
+                            "speaker": "npc",
+                            "state_context": "Idle",
+                            "dialogue_text": "고립된 대사",
+                            "options": [],
+                        }
+                    }
+                ),
+            ),
+            (
+                "cycle",
+                lambda data: data["dialogue_system"]["nodes"]["trust"].update(
+                    options=[{"option_text": "돌아간다", "next_node_id": "root", "required_conditions": {}}]
+                ),
+            ),
+        ]
+
+        for case in cases:
+            label, mutate, *depth = case
+            with self.subTest(label=label):
+                blueprint = json.loads(json.dumps(SAMPLE_BLUEPRINT))
+                mutate(blueprint)
+                parsed, error = orchestrator._validate_blueprint(
+                    json.dumps(blueprint),
+                    max_dialogue_depth=depth[0] if depth else 3,
+                )
+                self.assertIsNone(parsed)
+                self.assertIsNotNone(error)
+
+    def test_invalid_blueprint_never_reaches_code_or_code_healing(self):
+        invalid_blueprint = json.loads(json.dumps(SAMPLE_BLUEPRINT))
+        invalid_blueprint["dialogue_system"]["nodes"]["root"]["state_context"] = "Unregistered"
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            with patch.object(
+                orchestrator_module,
+                "run_design_agent",
+                return_value=json.dumps(invalid_blueprint),
+            ), patch.object(orchestrator_module, "run_developer_agent") as developer, patch.object(
+                orchestrator_module,
+                "run_self_healing_agent",
+            ) as healer:
+                result = orchestrator.execute_pipeline(GenerateNpcRequest(user_prompt="잘못된 blueprint"))
+
+        self.assertEqual(result["status"], "NEEDS_REVIEW")
+        self.assertFalse(developer.called)
+        self.assertFalse(healer.called)
+        self.assertTrue(any("state_context" in issue for issue in result["qa_report"]["issues"]))
+
+    def test_design_retry_includes_previous_validation_feedback(self):
+        class Response:
+            text = "{}"
+
+        class Models:
+            request = None
+
+            def generate_content(self, **kwargs):
+                self.request = kwargs
+                return Response()
+
+        class Client:
+            def __init__(self):
+                self.models = Models()
+
+        client = Client()
+        with patch.object(design_agent.genai, "Client", return_value=client):
+            result = design_agent.run_design_agent(
+                "concept",
+                validation_errors=["dialogue_system exceeds max_dialogue_depth (2)"],
+            )
+
+        self.assertEqual(result, "{}")
+        self.assertIn("dialogue_system exceeds max_dialogue_depth (2)", client.models.request["contents"])
+        self.assertEqual(client.models.request["config"].response_mime_type, "application/json")
+
     def test_bulk_generator_parses_json_list_response(self):
         class Response:
             text = '["첫 번째 대사", "두 번째 대사"]'
@@ -282,17 +623,11 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertIn(".env", dockerignore)
         self.assertIn(".venv", dockerignore)
         self.assertIn("outputs", dockerignore)
+        self.assertIn("SESSION_SECRET=", env_example)
+        self.assertIn("MAX_GENERATIONS_PER_HOUR=", env_example)
+        self.assertIn("MAX_REQUEST_BODY_BYTES=", env_example)
+        self.assertIn("npc-cookies.txt", gitignore)
 
-    def test_gemini_response_schema_avoids_unsupported_additional_properties(self):
-        serialized_schema = json.dumps(NPC_BLUEPRINT_RESPONSE_SCHEMA)
-
-        self.assertNotIn("additionalProperties", serialized_schema)
-
-    def test_design_agent_uses_prompt_contract_for_dynamic_dialogue_nodes(self):
-        source = inspect.getsource(design_agent.run_design_agent)
-
-        self.assertNotIn("response_schema=", source)
-        self.assertIn("dialogue_system.nodes must be a non-empty object", source)
 
     def test_env_file_loader_reads_model_key_without_overriding_existing_env(self):
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
@@ -333,6 +668,8 @@ class ProductRegressionTests(unittest.TestCase):
             self.assertIsNone(orchestrator.get_generation("nested\\valid-generation"))
             self.assertIsNone(orchestrator.get_generation("broken-generation"))
             self.assertEqual(orchestrator.get_generation("valid-generation")["status"], "SUCCESS")
+            self.assertIsNone(orchestrator.get_generation("valid-generation", owner_id="new-owner"))
+            self.assertEqual(orchestrator.list_generations(owner_id="new-owner"), [])
             self.assertEqual(
                 [item["generation_id"] for item in orchestrator.list_generations()],
                 ["valid-generation"],
@@ -349,16 +686,16 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertEqual(report["status"], "PASSED")
 
     def test_qa_still_flags_placeholder_comments_and_real_imbalance(self):
-        todo_code = VALID_CODE.replace("public void StartDialogue() {}", "public void StartDialogue() { // TODO\n }")
+        todo_code = VALID_CODE.replace(START_DIALOGUE_LINE, START_DIALOGUE_LINE[:-1] + "// TODO\n }")
         report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), todo_code)
         self.assertIn("Generated C# code contains placeholder text.", report["issues"])
 
-        broken_code = VALID_CODE.replace("public void ChooseOption(int index) {}", "public void ChooseOption(int index) {")
+        broken_code = VALID_CODE.replace(CHOOSE_OPTION_LINE, CHOOSE_OPTION_LINE[:-1])
         report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), broken_code)
-        self.assertTrue(any(issue.startswith("Unbalanced delimiters") for issue in report["issues"]))
+        self.assertTrue(any("unclosed" in issue or "mismatched" in issue for issue in report["issues"]), report)
 
     def test_qa_handles_nested_strings_inside_interpolation_holes(self):
-        from qa_agent import _strip_literals
+        from qa_agent import _mask_csharp_non_code
 
         snippets = [
             'var s = $"{name}: {(ok ? "그건..." : "")}";',
@@ -366,12 +703,14 @@ class ProductRegressionTests(unittest.TestCase):
             'var u = $@"C:\\{dir}\\{(a ? "x)" : "y")}";',
             'var v = $"{{literal}} {value:0.00}";',
             'var w = @"say ""hi..."" (";',
-            "char c = '\"'; char d = '(';",
+            "char c = '\"'; char d = '('; char e = '\\u0041';",
         ]
         for snippet in snippets:
-            stripped = _strip_literals(snippet, keep_comments=False)
-            self.assertNotIn("...", stripped, snippet)
-            self.assertEqual(stripped.count("("), stripped.count(")"), f"{snippet} -> {stripped}")
+            masked, unterminated = _mask_csharp_non_code(snippet)
+            self.assertEqual(unterminated, [], snippet)
+            self.assertNotIn("...", masked, snippet)
+            self.assertEqual(masked.count("("), masked.count(")"), f"{snippet} -> {masked}")
+            self.assertEqual(len(masked), len(snippet))
 
         code = VALID_CODE.replace(
             "enum State { Idle, Trusting }",
@@ -380,17 +719,18 @@ class ProductRegressionTests(unittest.TestCase):
         report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), code)
         self.assertEqual(report["issues"], [])
 
-    def test_qa_allows_doc_comments_with_ellipsis_but_flags_bare_ellipsis_comment(self):
+    def test_qa_allows_doc_comments_with_ellipsis_but_flags_elided_code_comments(self):
         documented = VALID_CODE.replace(
-            "public void StartDialogue() {}",
-            "/// <summary>Waits for player...</summary>\n    public void StartDialogue() {}",
+            START_DIALOGUE_LINE,
+            "/// <summary>Waits for player...</summary>\n    " + START_DIALOGUE_LINE,
         )
         report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), documented)
         self.assertEqual(report["issues"], [])
 
-        stubbed = VALID_CODE.replace("public void StartDialogue() {}", "public void StartDialogue() {\n        // ...\n    }")
-        report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), stubbed)
-        self.assertIn("Generated C# code contains placeholder text.", report["issues"])
+        for elided in ("// ...", "// ... existing code ...", "/* ... */"):
+            stubbed = VALID_CODE.replace(START_DIALOGUE_LINE, START_DIALOGUE_LINE[:-1] + elided + "\n }")
+            report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), stubbed)
+            self.assertIn("Generated C# code contains placeholder text.", report["issues"], elided)
 
     def test_strip_code_fence_prefers_unity_controller_block(self):
         from qa_agent import strip_code_fence
@@ -400,11 +740,21 @@ class ProductRegressionTests(unittest.TestCase):
 
         self.assertTrue(cleaned.startswith("using UnityEngine;"))
 
+    def test_strip_code_fence_drops_prose_around_fenced_block(self):
+        from qa_agent import strip_code_fence
+
+        wrapped = f"Here is the controller:\n{VALID_CODE}\nHope this helps!"
+        cleaned = strip_code_fence(wrapped)
+
+        self.assertTrue(cleaned.startswith("using UnityEngine;"))
+        self.assertNotIn("```", cleaned)
+        self.assertNotIn("Hope this helps", cleaned)
+
     def test_quota_and_key_errors_get_specific_safe_messages(self):
         from google.genai import errors as genai_errors
 
         from orchestrator import (
-            API_KEY_REJECTED_MESSAGE,
+            API_REQUEST_REJECTED_MESSAGE,
             GENERATION_FAILED_MESSAGE,
             QUOTA_EXCEEDED_MESSAGE,
             public_error_message,
@@ -415,8 +765,8 @@ class ProductRegressionTests(unittest.TestCase):
         server = genai_errors.ServerError(500, {"error": {"message": "secret server detail"}})
 
         self.assertEqual(public_error_message(quota), QUOTA_EXCEEDED_MESSAGE)
-        self.assertIn("429", public_error_message(quota))  # dashboard shows its quota hint on "429"
-        self.assertEqual(public_error_message(rejected), API_KEY_REJECTED_MESSAGE.format(code=403))
+        self.assertIn("429", public_error_message(quota))
+        self.assertEqual(public_error_message(rejected), API_REQUEST_REJECTED_MESSAGE.format(code=403))
         self.assertEqual(public_error_message(server), GENERATION_FAILED_MESSAGE)
         self.assertEqual(public_error_message(RuntimeError("boom")), GENERATION_FAILED_MESSAGE)
 
@@ -428,41 +778,48 @@ class ProductRegressionTests(unittest.TestCase):
                 "npc_simulator", level="ERROR"
             ):
                 with self.assertRaises(HTTPException) as raised:
-                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"))
+                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
 
-        self.assertEqual(raised.exception.status_code, 502)
+        self.assertEqual(raised.exception.status_code, 429)
         self.assertEqual(raised.exception.detail, QUOTA_EXCEEDED_MESSAGE)
         self.assertNotIn("secret", raised.exception.detail)
+        self.assertEqual(test_orchestrator._active_generations, 0)
+
+    def test_sync_generate_hides_internal_error_details(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            with patch("main.orchestrator", test_orchestrator), patch.dict(
+                os.environ, {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""}, clear=False
+            ), patch.object(
+                orchestrator_module, "run_design_agent", side_effect=RuntimeError("secret upstream detail")
+            ), self.assertLogs("npc_simulator", level="ERROR"):
+                with self.assertRaises(HTTPException) as raised:
+                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
+
+        self.assertEqual(raised.exception.status_code, 500)
+        self.assertNotIn("secret upstream detail", raised.exception.detail)
+        self.assertEqual(test_orchestrator._active_generations, 0)
 
     def test_job_message_reflects_persistence_setting(self):
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
             orchestrator = Orchestrator(output_dir=Path(tmpdir))
             orchestrator.persist_generations = False
+            orchestrator.persist_job_state = False
             with patch.object(
                 orchestrator_module, "run_design_agent", return_value=json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False)
             ), patch.object(orchestrator_module, "run_developer_agent", return_value=VALID_CODE), patch.object(
                 orchestrator_module, "run_bulk_generator", return_value=[]
             ):
                 job = orchestrator.create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"))
-                for _ in range(50):
+                for _ in range(100):
                     current = orchestrator.get_generation_job(job["job_id"])
-                    if current["status"] == "COMPLETED":
+                    if current["status"] in {"COMPLETED", "FAILED"}:
                         break
                     time.sleep(0.02)
 
         self.assertEqual(current["status"], "COMPLETED")
         self.assertEqual(current["stage"], "saved")
         self.assertNotIn("saved", current["message"].lower())
-
-    def test_strip_code_fence_drops_prose_around_fenced_block(self):
-        from qa_agent import strip_code_fence
-
-        wrapped = f"Here is the controller:\n{VALID_CODE}\nHope this helps!"
-        cleaned = strip_code_fence(wrapped)
-
-        self.assertTrue(cleaned.startswith("using UnityEngine;"))
-        self.assertNotIn("```", cleaned)
-        self.assertNotIn("Hope this helps", cleaned)
 
     def test_blueprint_with_unknown_state_context_is_retried_with_feedback(self):
         bad_blueprint = json.loads(json.dumps(SAMPLE_BLUEPRINT))
@@ -478,13 +835,14 @@ class ProductRegressionTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "SUCCESS")
         self.assertEqual(design.call_count, 2)
-        self.assertIsNone(design.call_args_list[0].kwargs["previous_error"])
-        self.assertIn("Angry", design.call_args_list[1].kwargs["previous_error"])
+        feedback = design.call_args_list[1].kwargs["validation_errors"]
+        self.assertTrue(any("state_context" in error for error in feedback), feedback)
 
     def test_self_healing_is_skipped_when_only_blueprint_issues_remain(self):
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
             orchestrator = Orchestrator(output_dir=Path(tmpdir))
             blueprint_only_failure = run_qa_agent("{}", VALID_CODE)
+            self.assertTrue(blueprint_only_failure["unity_code_valid"])
             with patch.object(
                 orchestrator_module, "run_design_agent", return_value=json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False)
             ), patch.object(orchestrator_module, "run_developer_agent", return_value=VALID_CODE), patch.object(
@@ -498,55 +856,6 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertEqual(result["status"], "NEEDS_REVIEW")
         self.assertEqual(result["metrics"]["healing_attempts"], 0)
 
-    def test_sync_generate_shares_active_job_limit(self):
-        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
-            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
-            test_orchestrator.max_active_jobs = 0
-            with patch("main.orchestrator", test_orchestrator), patch.dict(
-                os.environ, {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""}, clear=False
-            ), patch.object(orchestrator_module, "run_design_agent") as design:
-                with self.assertRaises(HTTPException) as raised:
-                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"))
-
-        self.assertEqual(raised.exception.status_code, 429)
-        design.assert_not_called()
-        self.assertEqual(test_orchestrator._active_sync_runs, 0)
-
-    def test_sync_generate_hides_internal_error_details(self):
-        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
-            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
-            with patch("main.orchestrator", test_orchestrator), patch.dict(
-                os.environ, {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""}, clear=False
-            ), patch.object(
-                orchestrator_module, "run_design_agent", side_effect=RuntimeError("secret upstream detail")
-            ), self.assertLogs("npc_simulator", level="ERROR"):
-                with self.assertRaises(HTTPException) as raised:
-                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"))
-
-        self.assertEqual(raised.exception.status_code, 500)
-        self.assertNotIn("secret upstream detail", raised.exception.detail)
-        self.assertEqual(test_orchestrator._active_sync_runs, 0)
-
-    def test_finished_jobs_are_pruned(self):
-        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
-            orchestrator = Orchestrator(output_dir=Path(tmpdir))
-        orchestrator.max_finished_jobs = 2
-        for index in range(5):
-            job_id = f"job-{index}"
-            orchestrator._jobs[job_id] = {"job_id": job_id, "status": "RUNNING"}
-            orchestrator._set_job(job_id, status="COMPLETED", result={"large": "payload"})
-        orchestrator._jobs["running"] = {"job_id": "running", "status": "RUNNING"}
-
-        with orchestrator._jobs_lock:
-            orchestrator._prune_jobs_locked()
-
-        self.assertEqual(sorted(orchestrator._jobs), ["job-3", "job-4", "running"])
-
-        orchestrator.job_ttl_seconds = -1
-        with orchestrator._jobs_lock:
-            orchestrator._prune_jobs_locked()
-        self.assertEqual(list(orchestrator._jobs), ["running"])
-
     def test_persistence_defaults_off_on_cloud_run(self):
         env = {key: value for key, value in os.environ.items() if key != "PERSIST_GENERATIONS"}
         with patch.dict(os.environ, {**env, "K_SERVICE": "npc-simulator"}, clear=True):
@@ -556,6 +865,202 @@ class ProductRegressionTests(unittest.TestCase):
         env.pop("K_SERVICE", None)
         with patch.dict(os.environ, env, clear=True):
             self.assertTrue(Orchestrator(output_dir=Path("unused")).persist_generations)
+
+class ApiSecurityRegressionTests(unittest.IsolatedAsyncioTestCase):
+    def _client(self, base_url: str = "http://testserver"):
+        return httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url=base_url,
+        )
+
+    async def test_session_cookie_is_signed_http_only_lax_and_secure_over_https(self):
+        async with self._client("https://testserver") as client:
+            response = await client.get("/api/v1/health")
+
+        cookie = response.headers["set-cookie"].lower()
+        self.assertIn("npcsim_session=", cookie)
+        self.assertIn("httponly", cookie)
+        self.assertIn("samesite=lax", cookie)
+        self.assertIn("secure", cookie)
+        self.assertNotIn("owner_id", response.text)
+
+    def test_short_configured_session_secret_is_rejected(self):
+        with patch.dict(os.environ, {"SESSION_SECRET": "short"}, clear=False):
+            with self.assertRaisesRegex(ValueError, "at least 32 bytes"):
+                SessionCookieMiddleware(lambda scope, receive, send: None)
+
+    async def test_declared_oversized_request_body_returns_413(self):
+        async with self._client() as client:
+            response = await client.post(
+                "/api/v1/generate",
+                content=b"x" * (MAX_REQUEST_BODY_BYTES + 1),
+                headers={"Content-Type": "application/json"},
+            )
+
+        self.assertEqual(response.status_code, 413)
+        self.assertIn("limit", response.json()["detail"])
+
+    async def test_streamed_request_body_is_limited_without_content_length(self):
+        messages = [
+            {"type": "http.request", "body": b"1234", "more_body": True},
+            {"type": "http.request", "body": b"5678", "more_body": False},
+        ]
+        sent = []
+        downstream_called = False
+
+        async def receive():
+            return messages.pop(0)
+
+        async def send(message):
+            sent.append(message)
+
+        async def downstream(scope, limited_receive, downstream_send):
+            nonlocal downstream_called
+            downstream_called = True
+            while (await limited_receive()).get("more_body", False):
+                pass
+
+        middleware = RequestBodyLimitMiddleware(downstream, max_bytes=6)
+        await middleware(
+            {"type": "http", "method": "POST", "headers": []},
+            receive,
+            send,
+        )
+
+        response_start = next(message for message in sent if message["type"] == "http.response.start")
+        self.assertTrue(downstream_called)
+        self.assertEqual(response_start["status"], 413)
+
+    async def test_job_and_saved_generation_are_private_to_the_issuing_session(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            test_orchestrator.persist_generations = True
+            with patch("main.orchestrator", test_orchestrator), patch.dict(
+                os.environ,
+                {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""},
+                clear=False,
+            ), patch.object(
+                orchestrator_module,
+                "run_design_agent",
+                return_value=json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False),
+            ), patch.object(
+                orchestrator_module,
+                "run_developer_agent",
+                return_value=VALID_CODE,
+            ), patch.object(
+                orchestrator_module,
+                "run_bulk_generator",
+                return_value=["기록은 아직 젖어 있습니다."],
+            ):
+                async with self._client() as owner_client, self._client() as other_client:
+                    await owner_client.get("/api/v1/health")
+                    await other_client.get("/api/v1/health")
+                    created = await owner_client.post(
+                        "/api/v1/generation-jobs",
+                        json={"user_prompt": "테스트 NPC"},
+                    )
+                    self.assertEqual(created.status_code, 202)
+                    job_id = created.json()["job_id"]
+                    for _ in range(100):
+                        owner_job = await owner_client.get(f"/api/v1/generation-jobs/{job_id}")
+                        if owner_job.json()["status"] in {"COMPLETED", "FAILED"}:
+                            break
+                        await asyncio.sleep(0.01)
+
+                    result_id = owner_job.json()["generation_id"]
+                    other_job = await other_client.get(f"/api/v1/generation-jobs/{job_id}")
+                    owner_result = await owner_client.get(f"/api/v1/generations/{result_id}")
+                    other_result = await other_client.get(f"/api/v1/generations/{result_id}")
+                    owner_history = await owner_client.get("/api/v1/generations")
+                    other_history = await other_client.get("/api/v1/generations")
+
+        self.assertEqual(owner_job.status_code, 200)
+        self.assertEqual(owner_job.json()["status"], "COMPLETED")
+        self.assertNotIn("_owner_id", owner_job.json())
+        self.assertEqual(other_job.status_code, 404)
+        self.assertEqual(owner_result.status_code, 200)
+        self.assertNotIn("_owner_id", owner_result.json())
+        self.assertEqual(other_result.status_code, 404)
+        self.assertIn("no-store", owner_history.headers["cache-control"])
+        self.assertEqual(
+            [item["generation_id"] for item in owner_history.json()["generations"]],
+            [result_id],
+        )
+        self.assertEqual(other_history.json()["generations"], [])
+
+    async def test_sync_and_async_routes_share_the_active_generation_limit(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            test_orchestrator.max_active_generations = 1
+            started = threading.Event()
+            release = threading.Event()
+
+            def blocked_pipeline(*args, **kwargs):
+                started.set()
+                if not release.wait(timeout=3):
+                    raise TimeoutError("test generation was not released")
+                return {"generation_id": "blocked", "status": "SUCCESS"}
+
+            with patch("main.orchestrator", test_orchestrator), patch.dict(
+                os.environ,
+                {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""},
+                clear=False,
+            ), patch.object(test_orchestrator, "execute_pipeline", side_effect=blocked_pipeline):
+                async with self._client() as client:
+                    sync_request = asyncio.create_task(
+                        client.post("/api/v1/generate", json={"user_prompt": "blocking NPC"})
+                    )
+                    self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                    rejected = await client.post(
+                        "/api/v1/generation-jobs",
+                        json={"user_prompt": "second NPC"},
+                    )
+                    release.set()
+                    sync_response = await sync_request
+
+        self.assertEqual(rejected.status_code, 429)
+        self.assertEqual(rejected.headers["retry-after"], "2")
+        self.assertEqual(sync_response.status_code, 200)
+
+    async def test_hourly_limit_is_shared_across_routes_and_scoped_to_session(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            test_orchestrator.max_generations_per_hour = 1
+            with patch("main.orchestrator", test_orchestrator), patch.dict(
+                os.environ,
+                {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""},
+                clear=False,
+            ), patch.object(
+                test_orchestrator,
+                "execute_pipeline",
+                return_value={"generation_id": "rate-smoke", "status": "SUCCESS"},
+            ):
+                async with self._client() as first_client, self._client() as second_client:
+                    first = await first_client.post(
+                        "/api/v1/generate",
+                        json={"user_prompt": "first NPC"},
+                    )
+                    limited = await first_client.post(
+                        "/api/v1/generation-jobs",
+                        json={"user_prompt": "same session"},
+                    )
+                    separate_session = await second_client.post(
+                        "/api/v1/generation-jobs",
+                        json={"user_prompt": "different session"},
+                    )
+                    separate_job_id = separate_session.json()["job_id"]
+                    for _ in range(100):
+                        separate_job = await second_client.get(f"/api/v1/generation-jobs/{separate_job_id}")
+                        if separate_job.json()["status"] in {"COMPLETED", "FAILED"}:
+                            break
+                        await asyncio.sleep(0.01)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(limited.status_code, 429)
+        self.assertGreater(int(limited.headers["retry-after"]), 0)
+        self.assertLessEqual(int(limited.headers["retry-after"]), 3600)
+        self.assertEqual(separate_session.status_code, 202)
+        self.assertEqual(separate_job.json()["status"], "COMPLETED")
 
 
 if __name__ == "__main__":
