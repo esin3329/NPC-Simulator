@@ -136,17 +136,19 @@ v1 `NpcBlueprint`에서 바뀌는 점:
 
 #### 1.3.2 확정 규칙 (T3/T4 구현, `claude/v2-phase1` `ae3b489` 기준)
 
-- **상태 전이 규칙(`state_mismatch`):** 노드 N에 있을 때 NPC 상태는 항상 `N.state_context`다(진입 조건이므로). 선택지를 고른 뒤의 상태는 마지막 `set_state` 값이고, `set_state`가 없으면 `N.state_context` 그대로다(`validation.rules.state_after`). 이 상태가 다음 노드의 `state_context`와 다르면 그 선택지는 열릴 수 없으므로 **major**로 본다. 선택지에 프로젝트 고유 액션이 있으면 게임 코드가 상태를 바꿀 수 있으므로 경고(`state_depends_on_action`, minor)만 한다.
+- **상태 전이 규칙(`state_mismatch`):** 노드 N에 있을 때 NPC 상태는 항상 `N.state_context`다(진입 조건이므로). 선택지를 고른 뒤의 상태는 마지막 `set_state` 값이고, `set_state`가 없으면 `N.state_context` 그대로다(`validation.rules.state_after`). 이 상태가 다음 노드의 `state_context`와 다르면 그 선택지는 열릴 수 없으므로 **major**로 본다. 선택지에 프로젝트 고유 액션이 있으면 게임 코드가 상태를 바꿀 수 있으므로 경고(`state_depends_on_action`)만 한다. 경고는 감점이 없다. `give_item`과 `start_quest`는 프로젝트 고유 액션으로 치지 않는다(이름이 알려진 액션이라 상태를 바꾸지 않는다고 본다).
 - **상태 전이 자동 보정(설계 추가):** 이 규칙을 LLM 출력 품질에만 맡기지 않는다.
   - 결정적 함수 `normalize_state_transitions(document)`를 둔다. 프로젝트 고유 액션이 없는 선택지 중 `state_after ≠ target.state_context`인 경우, 효과 맨 끝에 `set_state(target.state_context)`를 붙인다.
   - 붙인 위치는 info 항목(`auto_set_state`)으로 리포트에 남긴다.
+  - 예외: 효과가 이미 모델 상한(20개)인 선택지에는 붙이지 않고 `state_mismatch`(major)로 남긴다. 실제로는 거의 없는 경우라 상한을 늘리지 않는다.
   - **적용하는 곳:** T2 생성 직후(검증 전), T5 v1 변환. v1은 노드에 들어가면 그 노드의 상태가 된다는 암묵적 전이였으므로, 이 보정이 v1 의미를 그대로 보존한다.
   - **적용하지 않는 곳:** 사용자 편집(`/edits`, 2단계). 사람이 고친 문서는 의도를 알 수 없으므로 major로 보고하고, 대시보드는 "set_state 추가" 빠른 수정 버튼을 제공한다.
   - T2 프롬프트는 여전히 "상태가 바뀌는 선택지에는 `set_state`를 넣어라"라고 지시한다. 보정은 안전망이고, 보정 건수는 프롬프트 품질 지표로 metrics에 기록한다.
 - **심각도 등급** (점수 산식은 v1과 같음):
   - critical: 스키마, 참조, 끊긴 링크, 도달 불가, 순환, 깊이 초과
   - major: `is_end`가 아닌 막다른 노드, `is_end`인데 선택지가 있음, `root_never_opens`, `state_mismatch`, 모순되는 조건, `loc_key` 중복
-  - minor: 긴 대사(기본 300자, 설정 가능), `state_depends_on_action`
+  - minor: 긴 대사(기본 300자, 설정 가능)
+  - 경고(warnings, 점수와 readiness에 영향 없음): `state_depends_on_action`
   - info(점수에 영향 없음): `auto_set_state`
 - **ID·키 규칙:**
   - 노드와 옵션의 `loc_key`는 `npc.{npc_id}.{node_id}[.{option_id}]`이다.
@@ -158,7 +160,17 @@ v1 `NpcBlueprint`에서 바뀌는 점:
   - 조건에서 읽는 변수만 상태로 구분한다(상태 공간 축소).
   - `path_count`는 2^53−1에서 멈추고 `path_count_capped`를 표시한다.
   - 탐색 상한 10,000 상태, 선택지 평가 상한 100,000을 넘으면 `truncated: true`, `path_count: null`이다.
-  - 최악의 경우(노드 500 × 선택지 100) 약 6초가 걸린다. 1단계(생성 job, `/validate`)에는 시간 상한(240/300초) 안이라 문제없다. 2단계 `/edits`의 "1초 안에 재검증" 목표를 위해, 동기 편집 경로는 그래프와 규칙 검사만 전부 돌리고 시뮬레이션은 낮은 상한(예: 1,000 상태)으로 돌린다. 전체 시뮬레이션은 export할 때와 백그라운드에서 한다.
+  - 실측(`d286739`, `WorldSpec.variable()` 색인 적용 후, 파싱과 전체 검사 포함):
+
+    | 문서 | 크기 | 전체 상한 | 시뮬레이션 상한 1,000 |
+    |---|---|---|---|
+    | 노드 500 × 선택지 20 | 1.8MB | 0.4초 | 0.2초 |
+    | 노드 500 × 선택지 100 | 약 12MB | 2.6초 | — |
+
+    병목은 시뮬레이션이 아니라 변수 조회(선형 탐색)였다. 색인을 넣기 전에는 각각 1.2초, 8.7초였다.
+  - 1단계(생성 job, `/validate`)는 시간 상한(240/300초) 안이라 문제없다.
+  - 2단계 `/edits`의 "1초 안에 재검증" 목표: 동기 편집 경로는 그래프와 규칙 검사만 전부 돌리고, 시뮬레이션은 상한 1,000으로 돌린다. 전체 시뮬레이션은 export할 때와 백그라운드에서 한다.
+  - **문서 크기 상한 2MB**(T8 저장 정책과 같음)를 두면 최악의 경우도 1.8MB급(0.2~0.4초)에 머물러 목표를 지킨다. 노드 500 × 선택지 100짜리 12MB 문서는 실제 NPC 대화에서 나올 일이 없는 크기라서 413으로 거부한다. 2단계 완료 기준의 "1초"는 "2MB 이하 문서"로 한정한다.
 
 ### 1.4 C# 코드가 생기는 곳 (전부 결정적)
 
@@ -257,15 +269,15 @@ PUT    /api/v2/projects/{project_id}/world-spec          (리비전 생성, 영�
 # NPC
 POST   /api/v2/projects/{pid}/npcs                        {concept, options} → 202 {job_id}
 GET    /api/v2/projects/{pid}/npcs
-GET    /api/v2/npcs/{npc_id}                              (최신 리비전 + 검증 리포트)
-GET    /api/v2/npcs/{npc_id}/revisions
-GET    /api/v2/npcs/{npc_id}/revisions/{rev_id}
-GET    /api/v2/npcs/{npc_id}/diff?from=r1&to=r3
+GET    /api/v2/projects/{pid}/npcs/{npc_id}               (최신 리비전 + 검증 리포트)
+GET    /api/v2/projects/{pid}/npcs/{npc_id}/revisions
+GET    /api/v2/projects/{pid}/npcs/{npc_id}/revisions/{rev_id}
+GET    /api/v2/projects/{pid}/npcs/{npc_id}/diff?from=r1&to=r3
 
 # 편집
-POST   /api/v2/npcs/{npc_id}/edits                        {base_revision, ops[]} → 200 {revision, validation}  (동기, LLM 없음)
-POST   /api/v2/npcs/{npc_id}/regenerations                {base_revision, scope, target, instruction} → 202 {job_id}
-POST   /api/v2/npcs/{npc_id}/revisions/{rev_id}:revert
+POST   /api/v2/projects/{pid}/npcs/{npc_id}/edits         {base_revision, ops[]} → 200 {revision, validation}  (동기, LLM 없음)
+POST   /api/v2/projects/{pid}/npcs/{npc_id}/regenerations {base_revision, scope, target, instruction} → 202 {job_id}
+POST   /api/v2/projects/{pid}/npcs/{npc_id}/revisions/{rev_id}:revert
 
 # 검증
 POST   /api/v2/validate                                   {world_spec, npc_document} → 리포트 (저장 없이 검사. CI나 에디터 플러그인용)
@@ -278,8 +290,34 @@ GET    /api/v2/exports/{export_id}/download                (서명된 URL로 리
 GET    /api/v2/jobs/{job_id}                              {status, stage, result_ref, error}
 
 # 가져오기
-POST   /api/v2/projects/{pid}/imports                     (v1 full bundle JSON → v2 문서 변환)
+POST   /api/v2/projects/{pid}/imports                     (v1 full bundle JSON → v2 문서 변환, 또는 v2 프로젝트 번들 복원)
+GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번들 다운로드: World Spec + NPC 최신 리비전들)
 ```
+
+**경로 결정(T8 전):** NPC는 항상 `/projects/{pid}/npcs/{npc_id}` 아래에 둔다. `npc_id`는 프로젝트 안에서만 유일하다.
+- 이유 1: 저장소와 export가 프로젝트 단위다.
+- 이유 2: `npc_id`는 `guard_kim`처럼 사람이 읽는 이름이고, `loc_key`, Yarn 제목, 파일 이름에 그대로 들어간다. 프로젝트마다 같은 이름을 쓸 수 있어야 한다.
+- 이유 3: owner 전체에서 유일하게 만들면 프로젝트를 복사하거나 가져올 때 이름을 바꿔야 한다.
+
+**T8 저장 정책 기본값** (환경 변수로 조정):
+
+| 항목 | 영속 모드 (`PERSIST_GENERATIONS=true`, 로컬·자체 서버) | 메모리 모드 (`false`, Cloud Run 기본) |
+|---|---|---|
+| 저장 위치 | owner별 파일(T7) | 프로세스 메모리. 마지막 접근 후 24시간 TTL이 지나면 삭제 |
+| owner당 프로젝트 | 20 | 5 |
+| 프로젝트당 NPC | 100 | 20 |
+| NPC당 리비전 | 50(넘으면 가장 오래된 것부터 삭제, 첫 리비전과 최신 리비전은 유지) | 10 |
+| owner당 저장 총량 | 50MB | 10MB |
+| 문서 1개(NPC) 크기 | 2MB | 2MB |
+
+- 한도를 넘는 생성이나 저장은 409(개수)나 413(크기)로 막고, 무엇을 지우면 되는지 메시지에 담는다.
+- 메모리 모드의 주 경로는 **프로젝트 번들 다운로드·업로드 복원**이다. v1의 "저장 꺼짐" UX를 그대로 이어받는다. 대시보드는 "이 서버는 작업을 보관하지 않습니다. 번들을 내려받으세요"라는 배너를 띄운다. health에 `v2_storage: "file" | "memory"`를 표시한다.
+- **단일 프로세스 전제:** 1단계 배포는 Cloud Run `--max-instances=1`로 고정한다(파일 모드와 메모리 모드 모두). 인스턴스가 여러 개면 세션의 데이터가 다른 인스턴스에 있을 수 있다. 여러 인스턴스는 3단계(Postgres)에서 지원한다.
+
+**요청 본문 한도:** 기준 코드의 기본 64KB를 유지하고, 라우트별로 올린다.
+- `/edits`: 64KB(연산 목록만 받음)
+- `/validate`, `PUT world-spec`: 2MB
+- `/imports`: 10MB(프로젝트 번들)
 
 v1 엔드포인트(`/api/v1/*`)는 1단계 동안 유지하고 이후 deprecated로 표시한다.
 
@@ -415,7 +453,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 완료 기준:
 - [ ] 샘플 NPC 20개의 `.yarn` export가 ysc에서 오류 0건이고, Unity 2022.3 + Yarn Spinner 3.2 샘플 씬에서 대화를 끝까지 진행할 수 있다
 - [ ] 같은 NPC를 다시 export해도 `#line` 태그가 바뀌지 않는다(번역 연결 유지)
-- [ ] 노드 텍스트 수정이 LLM 호출 없이 1초 안에 리비전을 만들고 재검증한다
+- [ ] (2MB 이하 문서에서) 노드 텍스트 수정이 LLM 호출 없이 1초 안에 리비전을 만들고 재검증한다
 - [ ] `subtree` 재생성이 잠긴 영역을 바꾼 비율이 0%다(서버 거부로 보장, 100회 테스트)
 - [ ] World Spec에서 상태 이름을 바꾸면 프로젝트의 모든 NPC에 전파되고 검증이 통과한다
 - [ ] 테스터 과제("기존 NPC에 퀘스트 분기 추가 후 Unity 반영")를 전체 재생성 없이 끝낸다
@@ -488,7 +526,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다. 생성 직후 `normalize_state_transitions`(1.3.2)를 적용하고 보정 건수를 metrics에 기록한다 |
 | **T3** | 결정적 검증기 | ★`validation/graph.py`, ★`validation/rules.py`, ★`validation/simulate.py`, ★`validation/report.py` | T1 | 기준 `schemas.NpcBlueprint.validate_semantics`의 도달성·순환·깊이 규칙을 이식한다. 조건 변수와 타입, 효과, 막다른 노드(`is_end`), BFS 시뮬레이션(경로 수, 최장 깊이, 상태 전이 표)을 추가한다. 리포트는 v1 형식(`production_readiness`, `issues_by_severity`, `overall_score`)과 호환된다. v1 의미 검증 테스트를 v2 형식으로 모두 이식해 통과 |
 | **T4** | ID·loc_key·C# 식별자 정규화 | ★`npcdoc/ids.py` | T1 | 노드·옵션 ID를 결정적으로 부여한다. `loc_key = npc.{npc_id}.{node_id}`. C# 식별자 변환(키워드, 숫자 시작, 한글, 중복)과 Yarn 노드·`#line` 문자 규칙을 지킨다. 같은 입력이면 같은 출력임을 테스트 |
-| **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. v1의 암묵적 상태 전이는 `normalize_state_transitions`로 `set_state`를 붙여 보존한다(변환 후 `state_mismatch` 0건). 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
+| **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. v1의 암묵적 상태 전이는 `normalize_state_transitions`로 `set_state`를 붙여 보존한다(변환 후 `state_mismatch` 0건. 단, 효과가 20개로 꽉 찬 선택지는 예외로 major가 남는다). 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
 | **T6** | v2 파이프라인 | ★`pipeline_v2.py` (기존 `orchestrator`의 job·owner·한도 로직 재사용) | T2, T3 | 생성 → 검증 → (실패 시 재시도) → 저장. developer_agent와 self-healing을 호출하지 않는다. metrics에 LLM 호출 수와 입력·출력 토큰을 기록한다. mock 기준 생성 1회당 LLM 호출 평균 2회 이하. 시간 상한(job 300초, 동기 240초)을 넘기면 `timeout`으로 끝나는 것을 테스트 |
 | **T7** | v2 저장소 (owner 단위 파일) | ★`storage/documents.py` | T1 | 프로젝트, World Spec, NPC 리비전(부모 리비전 ID 포함)을 owner별 디렉터리에 원자적으로 쓴다. 다른 owner의 문서에 접근할 수 없음을 테스트 |
 | **T8** | v2 API (최소) | `main.py` (라우터 추가), ★`api_v2.py` | T6, T7, T9 | 2.5절 중 `POST/GET projects`, `PUT world-spec`, `POST npcs`(job), `GET npcs/{id}`, `POST validate`, `POST exports` + 다운로드, `GET jobs/{id}`, `POST imports`를 구현한다. 세션 owner 격리, 413, 시간당 한도가 v2 라우트에도 적용됨을 테스트. v1 테스트 43개 회귀 없음 |
