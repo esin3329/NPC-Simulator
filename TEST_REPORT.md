@@ -1,5 +1,61 @@
 # NPC Simulator Test Report
 
+## Dashboard v2 tab (design-v2 T12) — 2026-11-29
+
+Run on Windows with Python 3.11 (`-c constraints.txt`) against a local Uvicorn server in the desktop app's built-in Chromium browser. No Gemini key was set and no live model call was made. The tab uses the v2 API plus the existing `/api/v1/health`; no server code changed. In `index.html` the only change to the v1 markup is `id="v1App"` on its `<main>`.
+
+- `python -m unittest discover -s tests`: 365 tests passed.
+- `node --check` passed for all 3 inline scripts. The v2 script has no `innerHTML`, `eval`, or similar sink.
+
+### Scenario: memory and file mode (30/30 checks in each, on the final code)
+
+A script run inside the page clicked the real buttons. It put files into the file inputs with `DataTransfer` and caught download links, so nothing was saved to disk.
+
+| Step | Checked | memory | file |
+| --- | --- | --- | --- |
+| Banner | Shown in memory mode only; v1 screen hidden while v2 is open | Passed | Passed |
+| Create project | Reserved name and 49 characters flagged while typing and not sent; a chosen `project_id` is used | Passed | Passed |
+| v1 import | One lost condition with its original text; conversion warnings and dropped fields | Passed | Passed |
+| NPC detail and list | Issues by severity with location; warnings, info, simulation, document JSON; readiness badges and loss counts | Passed | Passed |
+| Export | Skipped FAILED NPC previewed; zip keeps the server's file name; `include_runtime` adds the runtime tarball | Passed | Passed |
+| Bundle | Holds both NPCs and the import loss | Passed | Passed |
+| World Spec | `If-Match` conflict keeps the edit and says to reload; saving after reload re-validates both NPCs; a 422 is shown as a sentence | Passed | Passed |
+| Delete project | Dialog warns it cannot be undone and focuses Cancel; Cancel deletes nothing; bundle download inside the dialog; deleted revision count shown | Passed | Passed |
+| Restore | "2개 NPC 확인 필요" with links; restoring onto an existing project is refused and the earlier result stays | Passed | Passed |
+| After restore | Unity zip downloads | Passed | Passed |
+| Safety | A name containing markup stays text; no password or API key input; switching back shows v1 | Passed | Passed |
+
+In file mode the projects were still listed after a server restart.
+
+### Other checks
+
+| Check | How | Result |
+| --- | --- | --- |
+| Delete one NPC | Real server, memory mode: dialog names the NPC, revision count shown, NPC returns 404, project stays | Passed |
+| List row | `npc_id`, display name, badge, loss count, revision and update time | Passed |
+| `truncated` simulation | Detail response altered in the page | Passed |
+| Duplicate NPC on import | Real 409; the message says to enter another `npc_id` and that nothing changed | Passed |
+| 429 | Real v2 import limit (10 per hour) with its `Retry-After`. The minute wording for waits of 120 seconds or more, added after that run, was checked with `fetch` replaced | Passed |
+| 409 count limit, 413, owner quota, 422 list, 503, server unreachable | `fetch` replaced in the page | Passed |
+| Keyboard only | Real key presses: open v2, Tab through the project links to the new project form and submit it with Enter, reach delete with Tab; the dialog focuses Cancel; Esc and Cancel delete nothing; Tab then Enter on confirm sends exactly one DELETE | Passed |
+| Console | Errors are only the HTTP responses the checks provoked. The `package-down` icon warning predates this change | Passed |
+
+The first browser run found one defect, now fixed and covered by the scenario: a refused second restore erased the earlier restore result and showed the server's English message.
+
+### Not verified
+
+- Keyboard-only operation was checked on the flow above, not on every screen. File selection uses the browser's native picker and was not exercised.
+- Errors, banners, and status lines carry `role="alert"` or `role="status"`; no screen reader was run.
+- The 501 message (runtime package missing on the server) was not triggered.
+- The downloaded zip was not imported into a Unity project. Browsers other than Chromium were not tried.
+
+### Server gaps found (not changed here)
+
+1. `POST /api/v2/projects` replaces a client-supplied `project_id` with its own, while the design says a chosen id must not be rewritten. The tab creates a chosen id by restoring an empty bundle into it, which counts against the import limit of 10 per hour.
+2. The NPC list route has no readiness, so the tab reads each NPC's detail one after another.
+
+## Earlier reports
+
 Date: 2026-10-09
 
 ## Latest implementation verification
