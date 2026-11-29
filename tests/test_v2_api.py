@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from fastapi.testclient import TestClient
 
 from api_limits import V2Limits
 from main import app
-from storage.documents import MEMORY_POLICY, DocumentStore, MemoryBackend
+from storage.documents import FILE_POLICY, MEMORY_POLICY, DocumentStore, MemoryBackend, StorageBusyError
 from tests.test_product_regression import SAMPLE_BLUEPRINT
 from tests.v2_fixtures import npc_data, world_spec_data
 
@@ -236,6 +237,18 @@ class V2ApiTests(V2ApiTestCase):
 
         self.assertEqual(response.status_code, 500)
         self.assertEqual(response.json(), {"detail": "Stored data could not be read or written."})
+
+    def test_owner_quota_and_busy_files_are_distinguishable(self):
+        pid = self.create_project()
+        self.use(DocumentStore(policy=replace(FILE_POLICY, max_owner_bytes=1024), backend=MemoryBackend()))
+        response = self.client.post("/api/v2/projects", json={"name": "x" * 200, "world_spec": {
+            **world_spec_data(), "states": ["Idle"] + [f"state_{i}" for i in range(49)]}})
+        self.assertEqual(response.status_code, 413, response.text)
+        self.assertEqual(response.json()["detail"]["reason"], "owner_quota")
+        self.assertIn("저장 한도 초과(요청 본문이 아니라 계정 총량)", response.json()["detail"]["message"])
+        with patch.object(app.state.v2_store, "delete_project", side_effect=StorageBusyError("in use")):
+            busy = self.client.delete(f"/api/v2/projects/{pid}")
+        self.assertEqual((busy.status_code, busy.headers["retry-after"]), (503, "2"))
 
     def test_bad_input_never_returns_500(self):
         ok = self.client.post("/api/v2/validate", json={"world_spec": {}, "npc_document": None})

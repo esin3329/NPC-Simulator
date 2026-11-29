@@ -37,11 +37,13 @@ from storage.documents import (
     InvalidRequestError,
     MemoryBackend,
     NotFoundError,
+    OwnerQuotaError,
     PreconditionRequiredError,
     Project,
     QuotaExceededError,
     Revision,
     RevisionConflictError,
+    StorageBusyError,
     StorageFullError,
     StoragePolicy,
 )
@@ -193,7 +195,15 @@ def create_store(persist: bool) -> DocumentStore:
         max_document_bytes=env_int("V2_MAX_DOCUMENT_BYTES", base.max_document_bytes, 1024),
     )
     if persist:
-        return DocumentStore(policy=policy)
+        store = DocumentStore(policy=policy)
+        try:
+            removed = store.cleanup_orphans()
+        except OSError as exc:
+            log_failure("v2 storage cleanup failed", exc)
+        else:
+            if removed:
+                logger.warning("Removed %s unfinished v2 project director(ies).", removed)
+        return store
     backend = MemoryBackend(
         ttl_seconds=env_int("V2_MEMORY_TTL_SECONDS", MEMORY_TTL_SECONDS, 60),
         max_total_bytes=env_int("V2_MEMORY_TOTAL_BYTES", MEMORY_TOTAL_BYTES, 1024),
@@ -243,6 +253,12 @@ def _storage_errors():
         ) from None
     except (AlreadyExistsError, QuotaExceededError) as exc:
         raise HTTPException(status_code=409, detail=_encodable(str(exc))) from None
+    except OwnerQuotaError as exc:
+        raise HTTPException(status_code=413, detail={"reason": "owner_quota", "message": str(exc)}) from None
+    except StorageBusyError as exc:
+        raise HTTPException(
+            status_code=503, detail=str(exc), headers={"Retry-After": str(CPU_RETRY_AFTER_SECONDS)}
+        ) from None
     except DocumentTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from None
     except StorageFullError as exc:

@@ -45,6 +45,8 @@ DEFAULT_ROOT = Path(__file__).resolve().parent.parent / "outputs" / "v2"
 MAX_NAME_LENGTH = 200
 MAX_REASON_LENGTH = 500
 _PLAIN_NAME_LENGTH = 40
+_OWNER_DIR_RE = re.compile(r"[0-9a-f]{32}")
+_PROJECT_DIR_RE = re.compile(r"[ih]-[a-z0-9_-]+")
 _REVISION_FILE_RE = re.compile(r"r([1-9][0-9]{0,8})\.json")
 
 # Shared by all stores, so two instances on the same directory still take turns.
@@ -90,6 +92,14 @@ class QuotaExceededError(StorageError):
 
 class DocumentTooLargeError(StorageError):
     """A size limit was exceeded. The message says what to do."""
+
+
+class OwnerQuotaError(DocumentTooLargeError):
+    """The owner's stored total would be exceeded. It is not about the size of one request."""
+
+
+class StorageBusyError(StorageError):
+    """The files are in use for a moment; the same request can be retried."""
 
 
 class StorageFullError(StorageError):
@@ -247,8 +257,41 @@ class FileBackend:
             return
         # Renaming hides everything at once; a half-finished delete is never visible.
         trash = directory.with_name(f".deleted-{uuid4().hex[:12]}")
-        os.replace(directory, trash)
+        try:
+            os.replace(directory, trash)
+        except PermissionError as exc:
+            # Windows refuses while something (an editor, a virus scanner) has a file open.
+            raise StorageBusyError("The files are in use. Nothing was deleted; retry in a moment.") from exc
         shutil.rmtree(trash, ignore_errors=True)
+
+    def cleanup_orphans(self) -> int:
+        """Remove what an interrupted process left behind: projects without any WorldSpec
+        revision (it is written last) and half-finished deletes. Only directories named the
+        way this store names them are touched. Returns how many were removed."""
+        removed = 0
+        for owner in self.children(()):
+            if not _OWNER_DIR_RE.fullmatch(owner):
+                continue
+            projects = self._path((owner, "projects"))
+            try:
+                names = os.listdir(projects)
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    if name.startswith(".deleted-"):
+                        shutil.rmtree(projects / name)
+                    elif _PROJECT_DIR_RE.fullmatch(name) and (projects / name).is_dir():
+                        # An unreadable directory raises here and is left alone.
+                        if self.numbers((owner, "projects", name, "world-spec")):
+                            continue
+                        shutil.rmtree(projects / name)
+                    else:
+                        continue
+                    removed += 1
+                except OSError:
+                    logger.warning("Could not clean up %s", name)
+        return removed
 
     def check_room(self, added_bytes: int) -> None:
         pass
@@ -389,6 +432,14 @@ class DocumentStore:
     def mode(self) -> str:
         return self.backend.mode
 
+    def cleanup_orphans(self) -> int:
+        """Call once at startup. Memory storage has nothing left over from earlier runs."""
+        cleanup = getattr(self.backend, "cleanup_orphans", None)
+        if cleanup is None:
+            return 0
+        with _write_lock:
+            return cleanup()
+
     # --- keys and reading --------------------------------------------------------------
 
     def _owner(self, owner_id: str, writing: bool = False) -> str:
@@ -481,6 +532,9 @@ class DocumentStore:
                 f"This {what} is {size} bytes; the limit is {self.policy.max_document_bytes}. "
                 "Remove nodes, options or long text."
             )
+        extra = dict(extra or {})
+        if "project_created_at" in extra and extra["project_created_at"] is None:
+            extra["project_created_at"] = revision.created_at
         record = {
             "revision_id": revision.revision_id,
             "parent_revision_id": revision.parent_revision_id,
@@ -490,7 +544,7 @@ class DocumentStore:
             "validation": validation,
             **({"import_losses": [loss.model_dump(mode="json") for loss in revision.import_losses]}
                if revision.import_losses else {}),
-            **(extra or {}),
+            **extra,
         }
         return _Pending(key, number, revision, json.dumps(record, **compact).encode("utf-8"))
 
@@ -508,7 +562,8 @@ class DocumentStore:
             self.backend.size(key, number) for key, number in pruned
         )
         if self.backend.usage((owner,)) + added > self.policy.max_owner_bytes:
-            raise DocumentTooLargeError(
+            raise OwnerQuotaError(
+                "저장 한도 초과(요청 본문이 아니라 계정 총량). "
                 f"Your stored work would exceed {self.policy.max_owner_bytes} bytes. "
                 "Delete an NPC or a project you no longer need."
             )
@@ -562,8 +617,12 @@ class DocumentStore:
             key = self._spec_key(owner, spec.project_id)
             if self.backend.numbers(key):
                 raise AlreadyExistsError(f"project '{spec.project_id}' already exists")
+            # Files an interrupted restore left here must not become this project's NPCs.
+            self.backend.delete_tree(self._project_key(owner, spec.project_id))
             self._require_project_room(owner)
-            pending = self._prepare(key, 1, spec, "created", None, {"project_name": name})
+            pending = self._prepare(
+                key, 1, spec, "created", None, {"project_name": name, "project_created_at": None}
+            )
             self._commit(owner, [pending])
         return Project(spec.project_id, name, pending.revision.created_at, pending.revision)
 
@@ -574,11 +633,15 @@ class DocumentStore:
             return spec.project_id == project_id
 
         latest, record = self._read_selected(key, None, WorldSpec, belongs)
-        first, _ = self._read_selected(key, "r1", WorldSpec, belongs)
         name = record.get("project_name")
         if not isinstance(name, str):
             raise CorruptDocumentError("the project name is missing")
-        return Project(project_id, name, first.created_at, latest)
+        created_at = record.get("project_created_at")
+        if not isinstance(created_at, str):
+            # Revisions written before the field existed: the first one has the time. Newer
+            # records carry it, so that a damaged r1 does not take the whole project down.
+            created_at = self._read_selected(key, "r1", WorldSpec, belongs)[0].created_at
+        return Project(project_id, name, created_at, latest)
 
     def get_project(self, owner_id: str, project_id: str) -> Project:
         return self._get_project(self._owner(owner_id), project_id)
@@ -625,7 +688,7 @@ class DocumentStore:
             spec,
             reason,
             None,
-            {"project_name": project.name},
+            {"project_name": project.name, "project_created_at": project.created_at},
         )
 
     def save_world_spec(
@@ -673,39 +736,52 @@ class DocumentStore:
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
             spec_key = self._spec_key(owner, spec.project_id)
-            if self.backend.numbers(spec_key):
+            existing = bool(self.backend.numbers(spec_key))
+            if existing:
                 if self._npc_names(owner, spec.project_id):
                     raise AlreadyExistsError(
                         "the project already has NPCs; delete it or restore into a new project id"
                     )
-                latest = self._get_project(owner, spec.project_id).world_spec.revision_id
+                current = self._get_project(owner, spec.project_id)
+                latest = current.world_spec.revision_id
                 if expected_revision is None:
                     raise PreconditionRequiredError(
                         "restoring into an existing project replaces its name and WorldSpec"
                     )
                 if not _matches(expected_revision, latest):
                     raise RevisionConflictError(latest)
-                spec_pending = self._prepare(
-                    spec_key, int(latest[1:]) + 1, spec, "restored from a bundle", None, {"project_name": name}
-                )
+                number, created_at = int(latest[1:]) + 1, current.created_at
             else:
+                self.backend.delete_tree(self._project_key(owner, spec.project_id))
                 self._require_project_room(owner)
-                spec_pending = self._prepare(
-                    spec_key, 1, spec, "restored from a bundle", None, {"project_name": name}
-                )
+                number, created_at = 1, None
             if len(checked) > self.policy.max_npcs_per_project:
                 self._require_npc_room(owner, spec.project_id, len(checked))
-            pending = [spec_pending] + [
+            # "restore" is no longer than the reasons it replaces, so a bundle taken near the
+            # owner limit still fits when it is restored.
+            pending = [
                 self._prepare(
                     self._npc_key(owner, spec.project_id, document.npc_id),
                     1,
                     document,
-                    "restored from a bundle",
+                    "restore",
                     None,
                     import_losses=unresolved_losses((import_losses or {}).get(document.npc_id, []), document),
                 )
                 for document in checked
             ]
+            # Last on purpose: a project exists once it has a WorldSpec revision, so a
+            # process stopped part way leaves only files that cleanup removes.
+            pending.append(
+                self._prepare(
+                    spec_key,
+                    number,
+                    spec,
+                    "restore",
+                    None,
+                    {"project_name": name, "project_created_at": created_at},
+                )
+            )
             self._commit(owner, pending)
             return self._get_project(owner, spec.project_id)
 

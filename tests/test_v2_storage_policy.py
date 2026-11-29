@@ -1,5 +1,6 @@
 """Quotas, pruning, deletion and restore. The same contract runs on files and in memory."""
 
+import json
 import tempfile
 import threading
 import unittest
@@ -176,6 +177,22 @@ class _Contract:
         self.assertEqual(tight.save_npc(ALICE, PROJECT, npc(), "r2", "").revision_id, "r3")
         tight.create_project(BOB, spec(), "totals are per owner")
 
+    def test_a_bundle_taken_at_the_owner_limit_can_be_restored(self):
+        store = self.store()
+        store.create_project(ALICE, spec(), "p")
+        for npc_id in ("a", "b", "c"):
+            store.create_npc(ALICE, PROJECT, npc(npc_id))
+        used = self.backend.usage((documents._owner_name(ALICE),))
+        project, revisions = store.export_project(ALICE, PROJECT)
+        store.delete_project(ALICE, PROJECT)
+
+        # Only the small, fixed-size creation time field can differ between the two.
+        self.store(max_owner_bytes=used).restore_project(
+            ALICE, project.world_spec.document, project.name, [item.document for item in revisions]
+        )
+
+        self.assertEqual(len(store.list_npcs(ALICE, PROJECT)), 3)
+
     def test_create_npc_with_a_new_world_spec_is_all_or_nothing(self):
         store = self.seeded()
         extended = spec(states=["Idle", "Guarded", "Trusting", "Angry"])
@@ -268,6 +285,99 @@ class _Contract:
         self.assertEqual(second.import_losses, [loss()])
         self.assertEqual(third.import_losses, [])
         self.assertEqual(store.get_npc(ALICE, PROJECT, "guard_kim", "r2").import_losses, [loss()])
+
+
+class CrashSafetyTests(unittest.TestCase):
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.root = Path(tmpdir.name)
+        self.store = DocumentStore(self.root)
+
+    def files(self):
+        return sorted(path.relative_to(self.root).as_posix() for path in self.root.rglob("*.json"))
+
+    def leave_orphan(self) -> Path:
+        """What a process killed during a restore leaves: NPCs but no WorldSpec revision."""
+        self.store.restore_project(ALICE, spec(), "half", [npc("leftover")])
+        owner = self.root / documents._owner_name(ALICE)
+        spec_file = owner / "projects" / documents._safe_name(PROJECT) / "world-spec" / "r1.json"
+        spec_file.unlink()
+        return spec_file.parent.parent
+
+    def test_restore_writes_the_world_spec_last(self):
+        written = []
+        create = self.store.backend.create
+        with patch.object(
+            self.store.backend, "create", side_effect=lambda key, *rest: (written.append(key[-1]), create(key, *rest))
+        ):
+            self.store.restore_project(ALICE, spec(), "x", [npc(), npc("b")])
+
+        self.assertEqual(written[-1], "world-spec")
+        self.assertEqual(len(written), 3)
+
+    def test_startup_cleanup_removes_only_unfinished_work(self):
+        self.store.create_project(BOB, spec("keep"), "keep")
+        self.store.create_npc(BOB, "keep", npc())
+        orphan = self.leave_orphan()
+        trash = orphan.with_name(".deleted-abc")
+        trash.mkdir()
+        stranger = self.root / "not-an-owner" / "projects" / "i-thing"
+        stranger.mkdir(parents=True)
+
+        self.assertEqual(self.store.cleanup_orphans(), 2)
+
+        self.assertFalse(orphan.exists())
+        self.assertFalse(trash.exists())
+        self.assertTrue(stranger.exists())
+        self.assertEqual(len(self.store.list_npcs(BOB, "keep")), 1)
+        self.assertEqual(DocumentStore(backend=MemoryBackend()).cleanup_orphans(), 0)
+
+    def test_a_damaged_project_is_not_mistaken_for_an_orphan(self):
+        self.store.create_project(ALICE, spec(), "p")
+        next(self.root.rglob("world-spec/r1.json")).write_text("{broken", encoding="utf-8")
+
+        self.assertEqual(self.store.cleanup_orphans(), 0)
+        self.assertEqual(len(self.files()), 1)
+
+    def test_a_new_project_never_adopts_leftover_npcs(self):
+        for create in (
+            lambda: self.store.create_project(ALICE, spec(), "new"),
+            lambda: self.store.restore_project(ALICE, spec(), "new", []),
+        ):
+            with self.subTest():
+                self.leave_orphan()
+                create()
+                self.assertEqual(self.store.list_npcs(ALICE, PROJECT), [])
+                self.store.delete_project(ALICE, PROJECT)
+
+    def test_a_damaged_first_revision_does_not_take_the_project_down(self):
+        created = self.store.create_project(ALICE, spec(), "p")
+        self.store.save_world_spec(ALICE, PROJECT, spec(), "r1", "")
+        next(self.root.rglob("world-spec/r1.json")).write_text("{broken", encoding="utf-8")
+
+        project = self.store.get_project(ALICE, PROJECT)
+
+        self.assertEqual((project.created_at, project.world_spec.revision_id), (created.created_at, "r2"))
+        self.store.save_world_spec(ALICE, PROJECT, spec(), "r2", "")
+
+    def test_records_without_the_creation_time_fall_back_to_the_first_revision(self):
+        created = self.store.create_project(ALICE, spec(), "p")
+        path = next(self.root.rglob("world-spec/r1.json"))
+        record = json.loads(path.read_text(encoding="utf-8"))
+        del record["project_created_at"]
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+        self.assertEqual(self.store.get_project(ALICE, PROJECT).created_at, created.created_at)
+
+    def test_files_in_use_make_delete_a_retryable_error(self):
+        self.store.create_project(ALICE, spec(), "p")
+
+        with patch.object(documents.os, "replace", side_effect=PermissionError("in use")):
+            with self.assertRaises(documents.StorageBusyError):
+                self.store.delete_project(ALICE, PROJECT)
+
+        self.assertEqual(len(self.store.list_projects(ALICE)), 1)
 
 
 class FileContractTests(_Contract, unittest.TestCase):
