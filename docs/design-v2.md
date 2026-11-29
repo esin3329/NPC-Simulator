@@ -283,12 +283,14 @@ LLM이 만든 C#은 v2에 존재하지 않는다. 그래서 self-healing 루프(
 # 프로젝트 / World Spec
 POST   /api/v2/projects
 GET    /api/v2/projects/{project_id}
+DELETE /api/v2/projects/{project_id}                    (프로젝트와 NPC 전체 삭제, 되돌릴 수 없음)
 PUT    /api/v2/projects/{project_id}/world-spec          (리비전 생성, 영향받는 NPC 재검증)
 
 # NPC
 POST   /api/v2/projects/{pid}/npcs                        {concept, options} → 202 {job_id}
 GET    /api/v2/projects/{pid}/npcs
 GET    /api/v2/projects/{pid}/npcs/{npc_id}               (최신 리비전 + 검증 리포트)
+DELETE /api/v2/projects/{pid}/npcs/{npc_id}               (모든 리비전 삭제, 되돌릴 수 없음)
 GET    /api/v2/projects/{pid}/npcs/{npc_id}/revisions
 GET    /api/v2/projects/{pid}/npcs/{npc_id}/revisions/{rev_id}
 GET    /api/v2/projects/{pid}/npcs/{npc_id}/diff?from=r1&to=r3
@@ -336,7 +338,31 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 **요청 본문 한도:** 기준 코드의 기본 64KB를 유지하고, 라우트별로 올린다.
 - `/edits`: 64KB(연산 목록만 받음)
 - `/validate`, `PUT world-spec`: 2MB
-- `/imports`: 10MB(프로젝트 번들)
+- `/imports`: 해당 모드의 **owner 저장 총량과 같게** 둔다(파일 모드 50MB, 메모리 모드 10MB, `V2_MAX_OWNER_BYTES`를 따른다). 번들은 최신 리비전만 담으므로 저장 총량보다 클 수 없다. 그래서 같은 모드의 서버에서 받은 번들은 항상 복원할 수 있다. 파일 모드 서버에서 받은 큰 번들을 메모리 모드 서버에 올리면 413이 나며, 메시지에 "메모리 모드 한도 10MB"를 밝힌다. 압축(gzip) 업로드는 2단계 최적화로 미룬다(압축 해제 크기 상한을 함께 구현해야 함).
+
+**T8 구현 중 추가된 것 (사후 승인, `ab65240`)**
+- **메모리 모드 서버 전체 총량 256MB:** 넘으면 503과 `Retry-After`를 낸다. 승인. 환경 변수로 조정할 수 있어야 하고(`V2_MEMORY_TOTAL_BYTES`), Cloud Run 메모리는 1GiB 이상으로 배포한다(README 배포 절에 명시).
+- **`DELETE /projects/{pid}`, `DELETE /projects/{pid}/npcs/{npc_id}`:** 승인. 409 한도에서 빠져나오는 유일한 방법이다. 모든 리비전을 지우며 되돌릴 수 없다. 대시보드는 확인 대화상자를 띄우고 "먼저 번들을 내려받으세요"라고 안내한다. 2.5 API 목록에 포함한다.
+- **번들에 `import_losses` 포함:** 승인. 1.3.3의 손실 기록 유지와 같은 이유다(번들을 내려받았다가 복원해도 손실 기록이 남아야 함).
+
+**번들 복원 정책 (확정)**
+- 복원은 **새 프로젝트이거나 NPC가 없는 프로젝트에만** 한다. 전부 쓰거나 전부 쓰지 않는다(기존 구현 유지). 기존 NPC를 덮어쓰는 복원은 1단계에 없다.
+- 각 문서의 스키마 검증과 id 중복 검사는 그대로 하고, World Spec과의 **참조 오류는 막지 않고 받아들인다**. 번들의 최신 리비전이 마지막 World Spec 변경보다 오래되었을 수 있고, 복원 때문에 작업을 잃으면 안 되기 때문이다.
+- 대신 복원 직후 모든 NPC를 다시 검증한다. 응답에 NPC별 readiness와 실패한 NPC 목록을 담고, 각 NPC의 최신 리비전 리포트에서도 확인할 수 있게 한다. 대시보드는 "복원됨, N개 NPC 확인 필요"를 표시한다.
+
+**CPU를 쓰는 엔드포인트의 호출 한도 (세션 단위, 환경 변수로 조정)**
+
+| 라우트 | 기본 한도 | 비고 |
+|---|---|---|
+| `POST /validate` | 분당 30회 | 2MB 문서는 약 0.4초 |
+| `POST /imports` | 시간당 10회 | 변환·복원과 다른 NPC 재검증 포함 |
+| `PUT world-spec` | 분당 10회 | 프로젝트의 모든 NPC를 다시 검증함 |
+| `POST /exports` (T9) | 시간당 30회 | |
+| `POST /edits` (2단계) | 분당 60회 | |
+| GET 조회 | 한도 없음 | 본문 한도와 owner 격리만 적용 |
+
+- 한도를 넘으면 429와 `Retry-After`를 낸다. 기존 `MAX_GENERATIONS_PER_HOUR`(생성 job)와 같은 세션 키로 센다. 인증은 1단계 전체와 같이 서명 세션 쿠키로 한다.
+- **프로세스 전체 동시 실행 상한:** CPU를 쓰는 검증·변환·export 작업은 동시에 2개까지만 실행한다(`V2_MAX_CPU_TASKS`, Cloud Run 1 vCPU 기준). 넘으면 바로 503과 `Retry-After: 2`를 낸다. 세션 쿠키를 새로 받으면 세션 한도를 우회할 수 있으므로, 이 전역 상한이 실제 방어선이다.
 
 v1 엔드포인트(`/api/v1/*`)는 1단계 동안 유지하고 이후 deprecated로 표시한다.
 
