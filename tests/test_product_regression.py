@@ -589,6 +589,25 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertIn("dialogue_system exceeds max_dialogue_depth (2)", client.models.request["contents"])
         self.assertEqual(client.models.request["config"].response_mime_type, "application/json")
 
+    def test_unity_filename_follows_the_monobehaviour_class_not_the_first_class(self):
+        code = (
+            "using UnityEngine;\n"
+            "// class CommentedOut : MonoBehaviour\n"
+            '[System.Serializable] public class DialogueNode { public string text = "class Fake : MonoBehaviour"; }\n'
+            "public class KeeperController : UnityEngine.MonoBehaviour {}\n"
+        )
+        orchestrator = Orchestrator(output_dir=Path("unused"))
+        blueprint = json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False)
+
+        for source in (code, f"```csharp\n{code}```"):
+            metadata = orchestrator._build_unity_metadata(blueprint, source)
+            self.assertEqual(metadata["recommended_filename"], "KeeperController.cs")
+        # Without a MonoBehaviour the first real class is still reported, as before.
+        plain = orchestrator._build_unity_metadata(blueprint, "// class Ignored\npublic class Plain {}")
+        self.assertEqual(plain["class_name"], "Plain")
+        empty = orchestrator._build_unity_metadata(blueprint, "")
+        self.assertEqual(empty["class_name"], "ArchiveMemoryKeeperController")
+
     def test_bulk_generator_parses_json_list_response(self):
         class Response:
             text = '["첫 번째 대사", "두 번째 대사"]'

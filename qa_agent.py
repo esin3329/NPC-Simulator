@@ -166,6 +166,17 @@ def _mask_csharp_non_code(code: str, keep_comments: bool = False) -> tuple[str, 
     return "".join(masked), list(dict.fromkeys(issues))
 
 
+def find_unity_class_name(code: str) -> str | None:
+    """Return the class the .cs file should be named after. Unity only attaches a script whose
+    file name matches its MonoBehaviour class, so that class wins over helper classes declared
+    earlier in the file. Falls back to the first class, or None when there is none."""
+    masked, _ = _mask_csharp_non_code(strip_code_fence(code))
+    match = re.search(
+        r"\bclass\s+([A-Za-z_]\w*)\s*:\s*(?:UnityEngine\s*\.\s*)?MonoBehaviour\b", masked
+    ) or re.search(r"\bclass\s+([A-Za-z_]\w*)", masked)
+    return match.group(1) if match else None
+
+
 def _balanced_delimiters(code: str) -> list[str]:
     masked, issues = _mask_csharp_non_code(code)
     pairs = {")": "(", "]": "[", "}": "{"}
