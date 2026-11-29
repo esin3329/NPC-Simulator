@@ -1381,9 +1381,9 @@ class GeminiClientTests(unittest.TestCase):
         return orchestrator.get_generation_job(job["job_id"], owner_id="test-owner")
 
     def test_job_over_its_total_budget_fails_with_fixed_message_and_frees_the_slot(self):
-        # Each step answers, but together they pass 300 seconds: design 200s, then code 200s.
+        # Design answers after 200s; the code request is still unanswered when 300s have passed.
         slow_gemini = self.fake_clock(seconds_per_call=200)
-        fake = slow_gemini(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), VALID_CODE)
+        fake = slow_gemini(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), gemini_client.httpx2.ReadTimeout("slow"))
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
             orchestrator = Orchestrator(output_dir=Path(tmpdir))
             orchestrator.max_active_generations = 1
@@ -1402,12 +1402,99 @@ class GeminiClientTests(unittest.TestCase):
         self.assertIsNone(orchestrator.try_acquire_generation("test-owner"))
         self.assertNotIn("client-secret-key", "\n".join(logs.output))
 
+    def run_pipeline_job(self, seconds_per_call, *outcomes):
+        fake = self.fake_clock(seconds_per_call)(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), *outcomes)
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            orchestrator.persist_generations = True
+            with patch("main.orchestrator", orchestrator), patch.object(
+                gemini_client.genai, "Client", fake
+            ), patch.object(orchestrator_module.logger, "error") as error_log, patch.object(
+                gemini_client.logger, "warning"
+            ):
+                job = self.run_job(orchestrator)
+                saved = orchestrator.get_generation(job["generation_id"]) if job["generation_id"] else None
+        self.assertEqual(orchestrator._active_generations, 0)
+        self.assertNotIn("client-secret-key", str(error_log.call_args_list))
+        return job, saved, fake
+
+    def assert_bonus_skipped(self, job, saved, reason):
+        self.assertEqual(job["status"], "COMPLETED", job.get("error"))
+        for result in (job["result"], saved):
+            self.assertEqual(result["bonus_assets"], [])
+            self.assertEqual(result["bonus_assets_skipped"], reason)
+            self.assertTrue(result["code"])
+        self.assertTrue(any("Bonus ambient dialogues skipped" in line for line in job["result"]["logs"]))
+
+    def test_bonus_is_not_started_when_little_time_is_left(self):
+        # Design 140s + code 140s leaves 20s, under the 30s needed to start the optional step.
+        job, saved, fake = self.run_pipeline_job(140, VALID_CODE)
+
+        self.assert_bonus_skipped(job, saved, "deadline")
+        self.assertEqual(job["result"]["status"], "SUCCESS")
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(job["result"]["metrics"]["model_calls"], 2)
+
+    def test_deadline_during_bonus_keeps_the_generated_result(self):
+        job, saved, fake = self.run_pipeline_job(100, VALID_CODE, gemini_client.httpx2.ReadTimeout("slow"))
+
+        self.assert_bonus_skipped(job, saved, "deadline")
+        self.assertEqual(job["result"]["status"], "SUCCESS")
+        self.assertEqual(len(fake.calls), 3)
+
+    def test_exhausted_transient_error_during_bonus_keeps_the_generated_result(self):
+        job, saved, fake = self.run_pipeline_job(1, VALID_CODE, api_error(503))
+
+        self.assert_bonus_skipped(job, saved, "error")
+        self.assertEqual(job["result"]["status"], "SUCCESS")
+        self.assertEqual(len(fake.calls), 5)
+
+    def test_permanent_error_during_bonus_still_fails_the_job(self):
+        job, saved, _ = self.run_pipeline_job(1, VALID_CODE, api_error(403))
+
+        self.assertEqual(job["status"], "FAILED")
+        self.assertIn("403", job["error"])
+        self.assertIsNone(saved)
+
+    def test_successful_bonus_has_no_skipped_marker(self):
+        job, saved, _ = self.run_pipeline_job(1, VALID_CODE, '["대사"]')
+
+        self.assertEqual(saved["bonus_assets"], ["대사"])
+        self.assertNotIn("bonus_assets_skipped", saved)
+
+    def test_deadline_during_self_healing_returns_the_last_code_for_review(self):
+        broken_code = "using UnityEngine;\npublic class Broken : MonoBehaviour {}"
+        job, saved, fake = self.run_pipeline_job(100, broken_code, gemini_client.httpx2.ReadTimeout("slow"))
+
+        self.assert_bonus_skipped(job, saved, "deadline")
+        self.assertEqual(job["result"]["status"], "NEEDS_REVIEW")
+        self.assertEqual(job["result"]["code"], broken_code)
+        self.assertEqual(job["result"]["qa_report"]["status"], "FAILED")
+        self.assertEqual(job["result"]["metrics"]["healing_attempts"], 0)
+        self.assertEqual(len(fake.calls), 3)  # design, code, one healing attempt; no bonus call
+
+    def test_synchronous_route_returns_the_partial_result_instead_of_504(self):
+        fake = self.fake_clock(100)(
+            json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), VALID_CODE, gemini_client.httpx2.ReadTimeout("slow")
+        )
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            with patch("main.orchestrator", orchestrator), patch.object(
+                gemini_client.genai, "Client", fake
+            ), patch.object(orchestrator_module.logger, "error"):
+                result = generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
+
+        self.assertEqual(result["status"], "SUCCESS")
+        self.assertEqual(result["bonus_assets_skipped"], "deadline")
+        self.assertEqual(orchestrator._active_generations, 0)
+
     def test_job_deadline_can_be_disabled(self):
         os.environ["GENERATION_JOB_DEADLINE_SECONDS"] = "0"
         observed = []
 
         def pipeline(*args, **kwargs):
-            observed.append(gemini_client._remaining_seconds())
+            observed.append(gemini_client.remaining_seconds())
             return {"generation_id": "done", "status": "SUCCESS"}
 
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
@@ -1425,7 +1512,7 @@ class GeminiClientTests(unittest.TestCase):
         observed = []
 
         def pipeline(request, *args, **kwargs):
-            observed.append(gemini_client._remaining_seconds())
+            observed.append(gemini_client.remaining_seconds())
             cause = RuntimeError(f"transport echoed {request.client_api_key}")
             raise gemini_client.GenerationDeadlineExceeded("out of time") from cause
 
@@ -1442,7 +1529,7 @@ class GeminiClientTests(unittest.TestCase):
         self.assertIn("generation-jobs", raised.exception.detail)
         self.assertEqual(test_orchestrator._active_generations, 0)
         self.assertTrue(0 < observed[0] <= 240)
-        self.assertIsNone(gemini_client._remaining_seconds())
+        self.assertIsNone(gemini_client.remaining_seconds())
         logged = "\n".join(logs.output)
         self.assertIn("[REDACTED]", logged)
         self.assertNotIn("client-secret-key", logged)

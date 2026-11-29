@@ -76,7 +76,8 @@ def deadline(seconds: float | None):
         _deadline_at.reset(token)
 
 
-def _remaining_seconds() -> float | None:
+def remaining_seconds() -> float | None:
+    """Time left in the current deadline() block, or None when there is no limit."""
     deadline_at = _deadline_at.get()
     return None if deadline_at is None else deadline_at - time.monotonic()
 
@@ -183,7 +184,7 @@ def generate_text(
     retries = 0
     while True:
         timeout = get_timeout_seconds()
-        remaining = _remaining_seconds()
+        remaining = remaining_seconds()
         if remaining is not None:
             if remaining < MIN_TIMEOUT_SECONDS:
                 raise GenerationDeadlineExceeded("No time left to start another Gemini call.")
@@ -199,7 +200,7 @@ def generate_text(
         except Exception as exc:
             if not is_transient_error(exc):
                 raise
-            remaining = _remaining_seconds()
+            remaining = remaining_seconds()
             out_of_time = remaining is not None and remaining < MIN_TIMEOUT_SECONDS
             if retries >= max_retries and not out_of_time:
                 raise
