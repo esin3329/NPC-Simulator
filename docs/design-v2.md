@@ -404,8 +404,15 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | D3 | 사용자 키 job은 1~2단계에 요청을 받은 인스턴스 안에서 실행한다. 3단계에서 큐를 도입할 때 **KMS 봉투 암호화 + TTL 15분 이하**로 바꾼다 | 1~3단계 |
 | D4 | 2단계까지 **BYOK 무료 + 제한된 데모 키**를 유지한다. 1단계에서 측정한 생성 비용으로 3단계 전에 크레딧 방식과 구독 방식 중 하나를 고른다 | 3단계 전 |
 
+**D1의 영향: 저장소 전체 공개.** 런타임이 이 저장소 안(`unity/com.npcsim.runtime/`, 사용자 선택)에 있고 UPM git URL은 공개 저장소를 전제로 한다. 그래서 **서버 코드와 git 이력 전체가 함께 공개된다.** 공개 전에 할 일:
+- [ ] **비밀값 점검:** 2026-11-29에 전체 이력을 빠르게 스캔했다. Google 키 패턴(`AIza…`)은 0건이었다. 할당 패턴 2건은 Secret Manager 참조 이름과 테스트 fixture 값이었다. `.env`, `*.pem`, `credentials`는 이력에 없었다. 공개 직전에 gitleaks 같은 도구로 한 번 더 전체 스캔한다. 노출이 있으면 키를 폐기한다(이력 재작성만으로는 부족).
+- [ ] **라이선스:** 현재 LICENSE 파일이 없다. 저장소 루트에 **MIT**를 둔다(권장). 런타임 `package.json`의 `"license": "MIT"`와 패키지 안 `LICENSE.md`도 함께 둔다.
+- [ ] **공개해도 되는지 확인:** `Build with Gemini XPRIZE.md`, `TEST_REPORT.md`, `blueprint.md`의 작성자 실명과 대회 자료를 공개해도 되는지 사용자가 확인한다.
+- [ ] 공개 후 GitHub secret scanning과 push protection을 켠다.
+
 설계 결정:
 - 원본은 v2 JSON이고, Yarn은 단방향 1순위 export다.
+- **생성 시간 상한(사용자 결정):** 생성 전체 시간을 5분으로 제한한다. job은 300초, 동기 요청은 240초다. v2 생성과 재생성 job에도 같은 상한을 적용하고, LLM 재시도도 이 안에서 끝낸다. 상한을 넘기면 `FAILED`(사유 `timeout`)로 끝낸다.
 - `nodes`와 `options`는 배열 형식으로 바꾸고 `response_schema`로 강제한다. `anyOf`와 깊은 중첩은 피한다.
 - 컴파일 검증은 런타임 릴리스 CI에서 한 번 한다. 헤드리스 Roslyn은 보류한다.
 - 지원 Unity 하한은 2022.3 LTS다.
@@ -439,7 +446,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | **T3** | 결정적 검증기 | ★`validation/graph.py`, ★`validation/rules.py`, ★`validation/simulate.py`, ★`validation/report.py` | T1 | 기준 `schemas.NpcBlueprint.validate_semantics`의 도달성·순환·깊이 규칙을 이식한다. 조건 변수와 타입, 효과, 막다른 노드(`is_end`), BFS 시뮬레이션(경로 수, 최장 깊이, 상태 전이 표)을 추가한다. 리포트는 v1 형식(`production_readiness`, `issues_by_severity`, `overall_score`)과 호환된다. v1 의미 검증 테스트를 v2 형식으로 모두 이식해 통과 |
 | **T4** | ID·loc_key·C# 식별자 정규화 | ★`npcdoc/ids.py` | T1 | 노드·옵션 ID를 결정적으로 부여한다. `loc_key = npc.{npc_id}.{node_id}`. C# 식별자 변환(키워드, 숫자 시작, 한글, 중복)과 Yarn 노드·`#line` 문자 규칙을 지킨다. 같은 입력이면 같은 출력임을 테스트 |
 | **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
-| **T6** | v2 파이프라인 | ★`pipeline_v2.py` (기존 `orchestrator`의 job·owner·한도 로직 재사용) | T2, T3 | 생성 → 검증 → (실패 시 재시도) → 저장. developer_agent와 self-healing을 호출하지 않는다. metrics에 LLM 호출 수와 입력·출력 토큰을 기록한다. mock 기준 생성 1회당 LLM 호출 평균 2회 이하 |
+| **T6** | v2 파이프라인 | ★`pipeline_v2.py` (기존 `orchestrator`의 job·owner·한도 로직 재사용) | T2, T3 | 생성 → 검증 → (실패 시 재시도) → 저장. developer_agent와 self-healing을 호출하지 않는다. metrics에 LLM 호출 수와 입력·출력 토큰을 기록한다. mock 기준 생성 1회당 LLM 호출 평균 2회 이하. 시간 상한(job 300초, 동기 240초)을 넘기면 `timeout`으로 끝나는 것을 테스트 |
 | **T7** | v2 저장소 (owner 단위 파일) | ★`storage/documents.py` | T1 | 프로젝트, World Spec, NPC 리비전(부모 리비전 ID 포함)을 owner별 디렉터리에 원자적으로 쓴다. 다른 owner의 문서에 접근할 수 없음을 테스트 |
 | **T8** | v2 API (최소) | `main.py` (라우터 추가), ★`api_v2.py` | T6, T7, T9 | 2.5절 중 `POST/GET projects`, `PUT world-spec`, `POST npcs`(job), `GET npcs/{id}`, `POST validate`, `POST exports` + 다운로드, `GET jobs/{id}`, `POST imports`를 구현한다. 세션 owner 격리, 413, 시간당 한도가 v2 라우트에도 적용됨을 테스트. v1 테스트 43개 회귀 없음 |
 | **T9** | Unity zip export | ★`export/unity_zip.py`, ★`export/templates/README.md.tmpl`, ★`export/templates/NpcSimIds.g.cs.tmpl`(1단계에서는 비활성 옵션) | T1, T4 | 3.1의 구조를 따른다: manifest(파일 해시, `runtime_version` 범위), WorldSpec/NPC JSON, `strings.ko.csv`, validation 리포트. `.meta`는 넣지 않는다. 같은 입력이면 manifest의 시각 외에 바이트가 같음을 테스트. 다시 export해도 경로가 같음을 테스트 |
