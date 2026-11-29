@@ -152,6 +152,10 @@ v1 `NpcBlueprint`에서 바뀌는 점:
   - info(점수에 영향 없음): `auto_set_state`
 - **ID·키 규칙:**
   - 노드와 옵션의 `loc_key`는 `npc.{npc_id}.{node_id}[.{option_id}]`이다.
+  - **이미 있는 `loc_key`는 절대 바꾸지 않는다(확정).** 번역 연결이 끊기면 안 되기 때문이다. `assign_loc_keys`는 **비어 있는 키만** 채운다.
+    - 채우는 시점: 리비전을 저장할 때(생성, 가져오기, 복원, 편집). 문서 자체가 키를 갖게 한다. export 때 채우는 것은 예전 데이터를 위한 대체 경로다.
+    - 새로 만든 키가 이미 있는 키와 겹치면 `_2`, `_3`을 붙인다.
+    - 원래 있던 키끼리 겹치면 고치지 않는다. 검증기의 `loc_key` 중복(major)으로 보고하고, CSV에는 처음 나온 행만 쓴 뒤 manifest의 `warnings`에 적는다.
   - 앰비언트 대사의 `loc_key`는 `bark.{npc_id}.{line_id}`이다(`npc.*`와 겹치지 않게).
   - Yarn 노드 제목은 `npc_{npc_id}_{node_id}`이다. 3.2의 이전 예시 `npc_{id}`로는 NPC 간 root 제목이 겹친다.
   - C# 식별자는 ASCII만 쓰고, 한글 등 비ASCII 이름에는 해시 접미사를 붙인다. 해시는 **안정적인 해시(sha256 앞부분)**여야 한다. 실행마다 값이 바뀌는 Python 내장 `hash()`는 쓰면 안 된다.
@@ -312,8 +316,8 @@ POST   /api/v2/projects/{pid}/npcs/{npc_id}/revisions/{rev_id}:revert
 POST   /api/v2/validate                                   {world_spec, npc_document} → 리포트 (저장 없이 검사. CI나 에디터 플러그인용)
 
 # Export
-POST   /api/v2/projects/{pid}/exports                     {npc_ids|all, format: unity|yarn|ink|csv, runtime_version} → 202 {job_id}
-GET    /api/v2/exports/{export_id}/download                (서명된 URL로 리다이렉트)
+GET    /api/v2/projects/{pid}/exports/unity.zip?include_runtime=&include_failed=   (동기, 1단계 구현 `650a414`)
+# 2단계 이후(Yarn·CSV 형식 추가, 생성 시간이 동기 상한 240초에 가까워지면): POST /projects/{pid}/exports → 202 {job_id} + 다운로드 URL로 전환
 
 # Job
 GET    /api/v2/jobs/{job_id}                              {status, stage, result_ref, error}
@@ -366,7 +370,7 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 | `POST /validate` | 분당 30회 | 2MB 문서는 약 0.4초 |
 | `POST /imports` | 시간당 10회 | 변환·복원과 다른 NPC 재검증 포함 |
 | `PUT world-spec` | 분당 10회 | 프로젝트의 모든 NPC를 다시 검증함 |
-| `POST /exports` (T9) | 시간당 30회 | |
+| `GET /exports/unity.zip` (T9) | 시간당 30회 | CPU 동시 실행 상한 적용, 동기 응답 240초 상한 |
 | `POST /edits` (2단계) | 분당 60회 | |
 | GET 조회 | 한도 없음 | 검증 리포트는 캐시에서 준다(아래). 캐시가 없을 때만 CPU 상한을 적용 |
 
@@ -412,6 +416,15 @@ npcsim-{project_id}-{yyyyMMdd-HHmmss}.zip          ← Unity 프로젝트 루트
 **파일 이름과 경로 규칙**
 - **zip 루트에는 파일을 두지 않는다.** `Assets/NpcSim/{project_id}/`와 (선택) `Packages/*.tgz` 아래에만 둔다. 사용자가 프로젝트 루트에 풀어도 기존 파일(`README.md`, `Packages/manifest.json` 등)을 덮어쓰지 않는다. 이전 초안의 루트 `README.md`, `manifest.json`은 이 이유로 옮겼다.
 - 폴더 이름에는 표시 이름 대신 **`project_id`**(ASCII)를 쓴다. NPC 파일은 **`{npc_id}.npc.json`**이다. id는 바뀌지 않으므로 다시 export해도 경로가 같다. Unity는 같은 경로에 덮어쓴 파일의 GUID를 유지하고, 임포터의 메인 오브젝트 식별자도 고정(`"main"`)이므로 씬과 프리팹 참조가 유지된다. 이는 T10 테스트로 확인했다.
+- **파일 이름으로 쓰는 id는 저장할 때 미리 막는다(확정):** `project_id`와 `npc_id`가 대상이다. 생성, 가져오기, 복원, 프로젝트 생성 때 다음 경우를 **422**로 거부한다. export 단계의 409 검사는 이미 저장된 데이터를 위한 마지막 방어선으로 남긴다.
+  - 같은 프로젝트 안에서 대소문자만 다른 `npc_id`(`Guard`와 `guard`). Windows와 macOS 기본 파일 시스템에서는 같은 파일이 된다.
+  - Windows 예약어: `con`, `prn`, `aux`, `nul`, `com1`~`com9`, `lpt1`~`lpt9`(대소문자 무관). 확장자가 붙어도 예약어로 취급된다.
+  - v1 변환(T5)에서 이 규칙에 걸리는 이름이 생기면 `_npc` 접미사를 붙이고 경고한다.
+- **id 길이 상한(확정):** `project_id` 48자, `npc_id` 64자. 노드, 옵션, 앰비언트 id는 파일 이름에 쓰지 않으므로 128자를 유지한다.
+  - zip 안 상대 경로의 최대 길이는 `Assets/NpcSim/` 14 + 48 + `/Npcs/` 6 + 64 + `.npc.json` 9 = **141자**이고, Unity가 붙이는 `.meta`를 더하면 146자다. 프로젝트 경로가 약 110자 이하이면 Windows 260자 제한 안에 든다.
+  - README에 "Unity 프로젝트 경로는 짧게(100자 이하 권장)"를 적는다.
+  - export는 상대 경로가 160자를 넘는 파일이 있으면 409로 거부한다(상한 변경에 대비한 방어선).
+  - v1 변환과 복원에서 길이를 넘는 id는 앞부분 + `_` + sha256 앞 8자리로 줄이고 경고한다.
 - **에셋 이름:** Unity는 임포트한 메인 에셋 이름을 파일 이름(`guard_kim.npc`)으로 덮어쓴다. 게임 코드와 README 예제는 에셋 이름 대신 `NpcDefinition`의 `npc_id` 필드를 쓰도록 안내한다.
 - **WorldSpec 찾기:** 임포터는 NPC 파일이 있는 폴더부터 위로 올라가며 처음 찾은 `*.npcworld.json`(같은 폴더에 여럿이면 이름순 첫 번째)을 쓴다. 그래서 프로젝트 폴더마다 정확히 하나의 `WorldSpec.npcworld.json`을 두고, `Assets/NpcSim/` 바로 아래에는 두지 않는다. 이 규칙도 README에 적는다. 이 레이아웃이면 여러 프로젝트를 한 Unity 프로젝트에 함께 넣어도 섞이지 않는다.
 - **씬 파일은 넣지 않는다.** 직렬화 형식이 Unity 버전마다 다르다. 샘플 UI도 런타임 패키지 샘플처럼 코드로 만든다.
