@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import tempfile
@@ -1537,6 +1538,24 @@ class GeminiClientTests(unittest.TestCase):
     def test_empty_model_response_becomes_empty_text(self):
         with patch.object(gemini_client.genai, "Client", FakeGemini(None)):
             self.assertEqual(gemini_client.generate_text("prompt", None), "")
+
+
+class SdkCompatibilityTests(unittest.TestCase):
+    """The other Gemini tests replace the SDK, so check the real one still takes these arguments."""
+
+    def test_installed_sdk_accepts_the_arguments_gemini_client_passes(self):
+        constructor = inspect.signature(gemini_client.genai.Client.__init__).parameters
+        for name in ("api_key", "http_options"):
+            self.assertIn(name, constructor)
+
+        # Building a real client makes no network request.
+        with patch.dict(os.environ, {"GOOGLE_GENAI_USE_VERTEXAI": "", "GOOGLE_GENAI_USE_ENTERPRISE": ""}):
+            client = gemini_client.genai.Client(
+                api_key="not-a-real-key", http_options=gemini_client._http_options(30)
+            )
+        self.addCleanup(client.close)
+        signature = inspect.signature(client.models.generate_content)
+        signature.bind(model="model", contents="contents", config=None)
 
 
 class PackagingTests(unittest.TestCase):
