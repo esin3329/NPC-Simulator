@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,7 @@ from fastapi.testclient import TestClient
 from main import app
 from storage.documents import MEMORY_POLICY, DocumentStore, MemoryBackend
 from tests.test_product_regression import SAMPLE_BLUEPRINT
-from tests.v2_fixtures import world_spec_data
+from tests.v2_fixtures import npc_data, world_spec_data
 
 
 def v1_bundle(conditions=None) -> dict:
@@ -112,6 +113,78 @@ class V2ApiTests(unittest.TestCase):
         self.assertNotEqual(
             self.client.post("/api/v2/validate", content=b" " * 100_000, headers=headers).status_code, 413
         )
+
+    def test_validate_survives_surrogates_in_any_field(self):
+        surrogate = chr(0xD800)
+        for place in ("state", "faction", "tag", "field_name", "node_text"):
+            spec, document = world_spec_data(), npc_data()
+            if place == "state":
+                spec["states"].append(surrogate)
+            elif place == "faction":
+                spec["factions"].append(surrogate)
+            elif place == "tag":
+                document["profile"]["personality_tags"] = [surrogate]
+            elif place == "field_name":
+                document[surrogate] = 1
+            else:
+                document["nodes"][0]["text"] = surrogate
+            with self.subTest(place=place):
+                response = self.client.post(
+                    "/api/v2/validate",
+                    content=json.dumps({"world_spec": spec, "npc_document": document}),
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["production_readiness"], "FAILED")
+
+    def assert_masked_500(self, send, *secrets):
+        with self.assertLogs("npc_simulator", level="ERROR") as logs:
+            response = send()
+        self.assertEqual(response.status_code, 500, response.text)
+        self.assertEqual(response.json(), {"detail": "Unexpected server error."})
+        logged = "\n".join(logs.output)
+        self.assertIn("Traceback", logged)
+        self.assertIn("[REDACTED]", logged)
+        for secret in secrets:
+            self.assertNotIn(secret, logged)
+
+    def test_unexpected_errors_are_generic_500s_with_keys_masked_in_logs(self):
+        pid = self.create_project()
+        body_key, env_key = "uploaded-client-key-123", "server-env-key-4567890"
+        google_key = "AIza" + "x" * 35
+        failure = RuntimeError(f"boom {body_key} {env_key} {google_key}")
+        bundle = {**v1_bundle(), "input": {"client_api_key": body_key}}
+        calls = {
+            "convert": ("api_v2.convert_v1", lambda: self.client.post(f"/api/v2/projects/{pid}/imports", json=bundle)),
+            "validate": ("api_v2.validate_npc", lambda: self.client.post(
+                "/api/v2/validate", json={"world_spec": {}, "npc_document": bundle})),
+            "list": ("api_v2._project_summary", lambda: self.client.get("/api/v2/projects")),
+        }
+        for label, (target, send) in calls.items():
+            with self.subTest(label=label), patch.dict(os.environ, {"GEMINI_API_KEY": env_key}), patch(
+                target, side_effect=failure
+            ):
+                # A GET has no body to take keys from, so only server and Google keys are known.
+                secrets = (env_key, google_key) if label == "list" else (body_key, env_key, google_key)
+                self.assert_masked_500(send, *secrets)
+
+    def test_an_internal_value_error_is_not_shown_to_the_client(self):
+        with patch("api_v2.validate_npc", side_effect=ValueError("internal detail /srv/path")), self.assertLogs(
+            "npc_simulator", level="ERROR"
+        ):
+            response = self.client.post("/api/v2/validate", json={"world_spec": {}, "npc_document": {}})
+
+        self.assertEqual(response.status_code, 500)
+        self.assertNotIn("internal detail", response.text)
+
+    def test_storage_failures_have_a_fixed_message(self):
+        with patch.object(app.state.v2_store, "list_projects", side_effect=OSError("disk /secret/path")), self.assertLogs(
+            "npc_simulator", level="ERROR"
+        ):
+            response = self.client.get("/api/v2/projects")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {"detail": "Stored data could not be read or written."})
 
     def test_bad_input_never_returns_500(self):
         ok = self.client.post("/api/v2/validate", json={"world_spec": {}, "npc_document": None})

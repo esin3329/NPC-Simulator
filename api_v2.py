@@ -6,15 +6,20 @@ here yet (design tasks T2, T6 and T9).
 
 import json
 import logging
-import math
 import os
 import re
+import traceback
 from contextlib import contextmanager
 from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 from npcdoc.convert_v1 import ConversionError, convert_v1
 from npcdoc.losses import ImportLoss
@@ -28,6 +33,7 @@ from storage.documents import (
     CorruptDocumentError,
     DocumentStore,
     DocumentTooLargeError,
+    InvalidRequestError,
     MemoryBackend,
     NotFoundError,
     Project,
@@ -41,7 +47,72 @@ from validation import validate_npc
 
 
 logger = logging.getLogger("npc_simulator")
-router = APIRouter(prefix="/api/v2")
+
+UNEXPECTED_ERROR_MESSAGE = "Unexpected server error."
+STORAGE_FAILURE_MESSAGE = "Stored data could not be read or written."
+_SECRET_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "SESSION_SECRET")
+# Google API keys, wherever they come from.
+_API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
+
+
+# --- Logging and unexpected errors -----------------------------------------------------
+
+
+def _request_secrets(value: Any, found: set[str], depth: int = 0) -> None:
+    """Values under keys that name an API key, such as client_api_key in an uploaded bundle."""
+    if depth > 20:
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if "api_key" in str(key).lower() and isinstance(item, str):
+                found.add(item)
+            else:
+                _request_secrets(item, found, depth + 1)
+    elif isinstance(value, list):
+        for item in value[:1000]:
+            _request_secrets(item, found, depth + 1)
+
+
+def log_failure(context: str, exc: BaseException, body: Any = None) -> None:
+    """Log a traceback with API keys and the session secret masked. Error text can quote
+    request data."""
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    secrets = {os.getenv(name, "") for name in _SECRET_ENV_NAMES}
+    _request_secrets(body, secrets)
+    # Longest first, so that a secret containing another is masked whole. Very short
+    # values would blank out unrelated text.
+    for secret in sorted(secrets, key=len, reverse=True):
+        if len(secret) >= 8:
+            text = text.replace(secret, "[REDACTED]")
+    logger.error("%s\n%s", context, _API_KEY_PATTERN.sub("[REDACTED]", text).rstrip())
+
+
+async def _cached_json(request: Request) -> Any:
+    try:
+        return await request.json()
+    except Exception:
+        return None
+
+
+class V2Route(APIRoute):
+    """Every v2 route answers an unexpected error with a fixed 500 message."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def guarded(request: Request) -> Response:
+            try:
+                return await handle(request)
+            except (StarletteHTTPException, RequestValidationError, ClientDisconnect):
+                raise
+            except Exception as exc:
+                log_failure(f"v2 {request.method} {self.path} failed", exc, await _cached_json(request))
+                return JSONResponse(status_code=500, content={"detail": UNEXPECTED_ERROR_MESSAGE})
+
+        return guarded
+
+
+router = APIRouter(prefix="/api/v2", route_class=V2Route)
 
 BUNDLE_TYPE = "npcsim.project"
 _MB = 1024 * 1024
@@ -143,11 +214,11 @@ def _storage_errors():
         ) from None
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=_validation_detail(exc)) from None
-    except (ConversionError, ValueError) as exc:
+    except (ConversionError, InvalidRequestError) as exc:
         raise HTTPException(status_code=422, detail=_encodable(str(exc))) from None
-    except (CorruptDocumentError, OSError):
-        logger.exception("v2 storage failure")
-        raise HTTPException(status_code=500, detail="Stored data could not be read or written.") from None
+    except (CorruptDocumentError, OSError) as exc:
+        log_failure("v2 storage failure", exc)
+        raise HTTPException(status_code=500, detail=STORAGE_FAILURE_MESSAGE) from None
 
 
 # --- Request and response shapes -------------------------------------------------------
@@ -294,7 +365,7 @@ def put_world_spec(project_id: str, request: Request, response: Response, body: 
     with _storage_errors():
         data = _json_object(body)
         if data.get("project_id", project_id) != project_id:
-            raise ValueError("world_spec.project_id does not match the project")
+            raise InvalidRequestError("world_spec.project_id does not match the project")
         spec = WorldSpec.model_validate({**data, "project_id": project_id})
         store, owner = _store(request), _owner(request)
         revision = store.save_world_spec(owner, project_id, spec, if_match, "updated")
@@ -368,9 +439,7 @@ def validate(body: Any = Body(...)):
     """Check without storing, for CI and editor plugins."""
     with _storage_errors():
         data = ValidateRequest.model_validate(_json_object(body))
-    report = validate_npc(data.npc_document, data.world_spec, max_depth=data.max_depth)
-    # Round-trip so that surrogates quoted from the request cannot break the response.
-    return json.loads(_encodable(json.dumps(report, ensure_ascii=False)))
+    return validate_npc(data.npc_document, data.world_spec, max_depth=data.max_depth)
 
 
 def _restore_bundle(request: Request, project_id: str, body: dict) -> dict:

@@ -75,6 +75,11 @@ class CorruptDocumentError(StorageError):
     pass
 
 
+class InvalidRequestError(StorageError, ValueError):
+    """The caller's data is not acceptable. The message is safe to show them; other
+    ValueErrors are bugs and must not reach clients."""
+
+
 class QuotaExceededError(StorageError):
     """A count limit was reached. The message says what to delete."""
 
@@ -350,7 +355,7 @@ class MemoryBackend:
 def _check_text(value: str, what: str, maximum: int, required: bool) -> str:
     text = value.strip() if isinstance(value, str) else None
     if text is None or len(text) > maximum or (required and not text):
-        raise ValueError(f"{what} must be {'1 to' if required else 'at most'} {maximum} characters")
+        raise InvalidRequestError(f"{what} must be {'1 to' if required else 'at most'} {maximum} characters")
     return text
 
 
@@ -597,7 +602,7 @@ class DocumentStore:
     ) -> _Pending:
         spec = WorldSpec.model_validate(world_spec.model_dump())
         if spec.project_id != project_id:
-            raise ValueError("world_spec.project_id does not match the project")
+            raise InvalidRequestError("world_spec.project_id does not match the project")
         project = self._get_project(owner, project_id)
         latest = project.world_spec.revision_id
         if base_revision != latest:
@@ -649,7 +654,7 @@ class DocumentStore:
         checked = [NpcDocument.model_validate(document.model_dump()) for document in documents]
         ids = [document.npc_id for document in checked]
         if len(set(ids)) != len(ids):
-            raise ValueError("the bundle has two NPCs with the same npc_id")
+            raise InvalidRequestError("the bundle has two NPCs with the same npc_id")
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
             spec_key = self._spec_key(owner, spec.project_id)
