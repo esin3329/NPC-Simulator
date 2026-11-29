@@ -1254,5 +1254,42 @@ class GeminiClientTests(unittest.TestCase):
             self.assertEqual(gemini_client.generate_text("prompt", None), "")
 
 
+class PackagingTests(unittest.TestCase):
+    def test_requirements_are_pinned_to_exact_versions(self):
+        lines = [
+            line.strip()
+            for line in Path("requirements.txt").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+
+        for line in lines:
+            self.assertRegex(line, r"^[A-Za-z0-9._-]+==\d+(\.\d+)+$")
+        names = {line.split("==")[0] for line in lines}
+        self.assertEqual(names, {"google-genai", "pydantic", "fastapi", "httpx", "uvicorn"})
+
+    def test_dockerfile_does_not_install_a_compiler_toolchain(self):
+        dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+
+        self.assertNotIn("build-essential", dockerfile)
+        self.assertNotIn("apt-get", dockerfile)
+
+    def test_ci_runs_the_suite_on_the_docker_python_version(self):
+        workflow = Path(".github/workflows/test.yml").read_text(encoding="utf-8")
+        dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+
+        self.assertIn('python-version: "3.11"', workflow)
+        self.assertIn("FROM python:3.11", dockerfile)
+        self.assertIn("pip install -r requirements.txt", workflow)
+        self.assertIn("python -m unittest discover -s tests", workflow)
+
+    def test_gemini_settings_are_documented(self):
+        env_example = Path(".env.example").read_text(encoding="utf-8")
+        readme = Path("README.md").read_text(encoding="utf-8")
+
+        for name in ("GEMINI_MODEL", "GEMINI_TIMEOUT_SECONDS", "GEMINI_MAX_RETRIES"):
+            self.assertIn(f"{name}=", env_example)
+            self.assertIn(name, readme)
+
+
 if __name__ == "__main__":
     unittest.main()

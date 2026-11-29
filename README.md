@@ -123,6 +123,8 @@ Gemini API 버전은 `v1beta`를 사용합니다(`google-genai` 3.x의 SDK 기�
 python -m unittest discover -s tests -v
 ```
 
+GitHub Actions(`.github/workflows/test.yml`)는 push와 pull request마다 Python 3.11에서 같은 테스트를 실행합니다.
+
 상세 테스트 결과, 발견된 문제, 적용한 개선, 남은 live Gemini 검증 절차는 `TEST_REPORT.md`에 정리되어 있습니다.
 
 ## API 예시
