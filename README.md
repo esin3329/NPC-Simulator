@@ -12,7 +12,8 @@ NPC 제작은 기획 문서, 대화 트리, 런타임 코드, QA 검증이 분�
 
 ## 주요 기능
 
-- Gemini 2.5 Flash 기반 NPC design agent
+- Gemini 기반 NPC design agent (기본 모델 Gemini 2.5 Flash, 환경 변수로 변경 가능)
+- Gemini 호출 timeout과 일시 오류 자동 재시도
 - Unity C# FSM controller를 생성하는 developer agent
 - blueprint 상태·노드 연결·도달성·순환·요청 깊이를 검증하는 QA agent
 - C# 정적 구조 검사와 self-healing loop를 통한 코드 재생성
@@ -74,8 +75,12 @@ curl http://127.0.0.1:8000/api/v1/health
 
 ## 운영 환경 변수
 
+```bash
 GEMINI_API_KEY=optional_demo_key
 GOOGLE_API_KEY=optional_demo_key
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_TIMEOUT_SECONDS=120 # 호출 1회당 timeout(초). 최소 10
+GEMINI_MAX_RETRIES=2       # 첫 호출 뒤 추가 재시도 횟수. 0이면 재시도 안 함
 MAX_ACTIVE_JOBS=2
 MAX_GENERATIONS_PER_HOUR=10
 MAX_REQUEST_BODY_BYTES=65536
@@ -88,6 +93,7 @@ MAX_RETAINED_JOBS=100
 # Set SESSION_SECRET to 64 random hex characters in production.
 # Generate once: python -c "import secrets; print(secrets.token_hex(32))"
 CORS_ORIGINS=*
+```
 
 `MAX_ACTIVE_JOBS`는 동기 API와 비동기 job을 합친 프로세스별 동시 생성 상한입니다. `MAX_GENERATIONS_PER_HOUR`는 서명된 브라우저 세션당 시간당 생성 상한이며, `MAX_REQUEST_BODY_BYTES`는 API 본문 크기 상한입니다. Cloud Run 인스턴스별 메모리 제한이므로 전체 서비스의 절대 비용 한도는 아닙니다. 쿠키를 지우면 새 세션이 발급되므로 인증 계정 기반 과금 제한으로 간주하면 안 됩니다.
 
@@ -104,6 +110,10 @@ CORS_ORIGINS=*
 사용자에게는 Gemini 할당량 초과(429)와 API 키/요청 거부(400/401/403)만 구체적인 고정 메시지로 보여 주고, 그 밖의 오류 상세는 서버 로그에만 남기며, 로그에 남길 때도 사용자 API 키는 `[REDACTED]`로 치환합니다.
 
 본문이 `MAX_REQUEST_BODY_BYTES`를 넘으면 API가 `413`을 반환합니다. 동시 생성 또는 세션 시간당 제한은 `429`와 `Retry-After` 헤더로 반환됩니다.
+
+Gemini API 버전은 `v1beta`를 사용합니다(`google-genai` 3.x의 SDK 기본값은 `v1`). 바꾸려면 SDK 환경 변수 `GOOGLE_GENAI_API_VERSION=v1`을 설정하세요.
+
+네 에이전트(design, developer, self-healing, bonus dialogue)의 Gemini 호출은 모두 `gemini_client.py`를 거칩니다. 재시도는 HTTP 408, 429, 5xx와 timeout, 연결 끊김 같은 일시 오류에만 적용하며, 대기 시간은 약 1초, 2초, 4초로 늘어납니다(최대 30초). 잘못된 API 키처럼 다시 보내도 결과가 같은 오류는 바로 실패합니다. timeout은 시도마다 적용되므로 호출 하나가 최대 `timeout x (1 + 재시도 횟수)`에 대기 시간을 더한 만큼 걸릴 수 있습니다. 동기 `/api/v1/generate`는 이 시간이 Cloud Run의 요청 timeout을 넘을 수 있습니다. 응답의 `model_calls`는 재시도를 세지 않으며, 재시도한 요청은 API 사용량이 추가될 수 있습니다.
 
 ## 테스트
 

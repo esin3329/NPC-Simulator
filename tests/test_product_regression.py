@@ -10,15 +10,18 @@ from unittest.mock import patch
 
 import httpx
 from fastapi import HTTPException
+from google.genai import errors
 from starlette.requests import Request
 
 import bulk_generator
 import design_agent
+import developer_agent
+import gemini_client
 import orchestrator as orchestrator_module
 from api_security import RequestBodyLimitMiddleware, SessionCookieMiddleware
 from main import MAX_REQUEST_BODY_BYTES, app, create_generation_job, generate_npc_assets, get_generation_job
 from orchestrator import Orchestrator, load_env_file
-from qa_agent import run_qa_agent
+from qa_agent import run_qa_agent, run_self_healing_agent
 from schemas import GenerateNpcRequest
 
 
@@ -576,7 +579,7 @@ class ProductRegressionTests(unittest.TestCase):
                 self.models = Models()
 
         client = Client()
-        with patch.object(design_agent.genai, "Client", return_value=client):
+        with patch.object(gemini_client.genai, "Client", return_value=client):
             result = design_agent.run_design_agent(
                 "concept",
                 validation_errors=["dialogue_system exceeds max_dialogue_depth (2)"],
@@ -597,7 +600,10 @@ class ProductRegressionTests(unittest.TestCase):
         class Client:
             models = Models()
 
-        with patch.object(bulk_generator.genai, "Client", Client):
+            def __init__(self, **kwargs):
+                pass
+
+        with patch.object(gemini_client.genai, "Client", Client):
             result = bulk_generator.run_bulk_generator("{}")
 
         self.assertEqual(result, ["첫 번째 대사", "두 번째 대사"])
@@ -1092,6 +1098,160 @@ class ApiSecurityRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(int(limited.headers["retry-after"]), 3600)
         self.assertEqual(separate_session.status_code, 202)
         self.assertEqual(separate_job.json()["status"], "COMPLETED")
+
+
+class FakeGemini:
+    """Stands in for genai.Client. Each outcome is returned as text, or raised if it is an exception."""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes) or ["[]"]
+        self.client_kwargs = []
+        self.calls = []
+
+    def __call__(self, **kwargs):
+        self.client_kwargs.append(kwargs)
+        return type("Client", (), {"models": self})()
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return type("Response", (), {"text": outcome})()
+
+
+def api_error(code):
+    return errors.APIError(code, {"error": {"code": code, "message": "upstream detail", "status": "X"}})
+
+
+class GeminiClientTests(unittest.TestCase):
+    def setUp(self):
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("GEMINI_") and key != "GOOGLE_GENAI_API_VERSION"
+        }
+        env_patch = patch.dict(os.environ, env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        sleep_patch = patch.object(gemini_client.time, "sleep")
+        self.sleep = sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+
+    def call_every_agent(self, fake):
+        with patch.object(gemini_client.genai, "Client", fake):
+            design_agent.run_design_agent("컨셉", api_key="client-secret-key")
+            developer_agent.run_developer_agent("{}", api_key="client-secret-key")
+            run_self_healing_agent("{}", "code", {"issues": []}, api_key="client-secret-key")
+            bulk_generator.run_bulk_generator("{}", api_key="client-secret-key")
+
+    def test_all_agents_share_default_model_timeout_and_api_key(self):
+        fake = FakeGemini()
+        self.call_every_agent(fake)
+
+        self.assertEqual([call["model"] for call in fake.calls], ["gemini-2.5-flash"] * 4)
+        self.assertEqual([kwargs["api_key"] for kwargs in fake.client_kwargs], ["client-secret-key"] * 4)
+        self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [120_000] * 4)
+        # SDK-level retries stay off so attempts are not multiplied.
+        self.assertTrue(all(kwargs["http_options"].retry_options is None for kwargs in fake.client_kwargs))
+
+    def test_all_agents_follow_model_and_timeout_environment(self):
+        os.environ.update({"GEMINI_MODEL": "gemini-test-model", "GEMINI_TIMEOUT_SECONDS": "45"})
+        fake = FakeGemini()
+        self.call_every_agent(fake)
+
+        self.assertEqual([call["model"] for call in fake.calls], ["gemini-test-model"] * 4)
+        self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [45_000] * 4)
+
+    def test_agent_sources_do_not_call_the_sdk_directly(self):
+        for name in ("design_agent.py", "developer_agent.py", "qa_agent.py", "bulk_generator.py"):
+            source = Path(name).read_text(encoding="utf-8")
+            self.assertNotIn("genai.Client", source, name)
+            self.assertNotIn("gemini-2.5", source, name)
+
+    def test_without_client_key_the_sdk_reads_the_environment(self):
+        fake = FakeGemini("ok")
+        with patch.object(gemini_client.genai, "Client", fake):
+            gemini_client.generate_text("prompt", None)
+
+        self.assertNotIn("api_key", fake.client_kwargs[0])
+
+    def test_invalid_or_too_small_settings_fall_back_safely(self):
+        with patch.dict(os.environ, {"GEMINI_TIMEOUT_SECONDS": "abc", "GEMINI_MAX_RETRIES": "nan"}):
+            with self.assertLogs("npc_simulator", level="WARNING"):
+                self.assertEqual(gemini_client.get_timeout_seconds(), 120.0)
+                self.assertEqual(gemini_client.get_max_retries(), 2)
+        with patch.dict(os.environ, {"GEMINI_TIMEOUT_SECONDS": "1", "GEMINI_MAX_RETRIES": "-3", "GEMINI_MODEL": "  "}):
+            self.assertEqual(gemini_client.get_timeout_seconds(), gemini_client.MIN_TIMEOUT_SECONDS)
+            self.assertEqual(gemini_client.get_max_retries(), 0)
+            self.assertEqual(gemini_client.get_model_name(), "gemini-2.5-flash")
+
+    def test_transient_errors_are_retried_with_exponential_backoff(self):
+        os.environ["GEMINI_MAX_RETRIES"] = "4"
+        fake = FakeGemini(
+            api_error(429),
+            api_error(503),
+            gemini_client.httpx2.ReadTimeout("slow"),
+            gemini_client.httpx2.RemoteProtocolError("server hung up"),
+            "done",
+        )
+        with patch.object(gemini_client.genai, "Client", fake), patch.object(
+            gemini_client.random, "uniform", return_value=0
+        ), self.assertLogs("npc_simulator", level="WARNING") as logs:
+            result = gemini_client.generate_text("prompt", None, api_key="client-secret-key")
+
+        self.assertEqual(result, "done")
+        self.assertEqual(len(fake.calls), 5)
+        self.assertEqual([call.args[0] for call in self.sleep.call_args_list], [1, 2, 4, 8])
+        logged = "\n".join(logs.output)
+        self.assertNotIn("client-secret-key", logged)
+        self.assertNotIn("upstream detail", logged)
+
+    def test_retries_stop_at_the_configured_maximum(self):
+        for configured, expected_calls in (("0", 1), ("1", 2), ("", 3)):
+            os.environ["GEMINI_MAX_RETRIES"] = configured
+            fake = FakeGemini(api_error(500))
+            with patch.object(gemini_client.genai, "Client", fake), patch.object(gemini_client.logger, "warning"):
+                with self.assertRaises(errors.APIError):
+                    gemini_client.generate_text("prompt", None)
+            self.assertEqual(len(fake.calls), expected_calls, configured)
+
+    def test_permanent_errors_are_not_retried(self):
+        permanent = [api_error(code) for code in (400, 401, 403, 404)]
+        permanent += [ValueError("bad config"), gemini_client.httpx2.LocalProtocolError("illegal header")]
+        for error in permanent:
+            fake = FakeGemini(error)
+            with patch.object(gemini_client.genai, "Client", fake):
+                with self.assertRaises(type(error)):
+                    gemini_client.generate_text("prompt", None)
+            self.assertEqual(len(fake.calls), 1, repr(error))
+        self.sleep.assert_not_called()
+
+    def test_api_version_stays_v1beta_unless_the_sdk_variable_is_set(self):
+        fake = FakeGemini("ok")
+        with patch.object(gemini_client.genai, "Client", fake):
+            gemini_client.generate_text("prompt", None)
+            os.environ["GOOGLE_GENAI_API_VERSION"] = "v1"
+            gemini_client.generate_text("prompt", None)
+
+        self.assertEqual(fake.client_kwargs[0]["http_options"].api_version, "v1beta")
+        self.assertIsNone(fake.client_kwargs[1]["http_options"].api_version)
+
+    def test_last_api_error_is_reraised_for_public_error_mapping(self):
+        for code in (429, 403):
+            error = api_error(code)
+            with patch.object(gemini_client.genai, "Client", FakeGemini(error)), patch.object(
+                gemini_client.logger, "warning"
+            ):
+                with self.assertRaises(errors.APIError) as raised:
+                    gemini_client.generate_text("prompt", None)
+
+            self.assertIs(raised.exception, error)
+            self.assertIn(str(code), orchestrator_module.public_error_message(raised.exception))
+
+    def test_empty_model_response_becomes_empty_text(self):
+        with patch.object(gemini_client.genai, "Client", FakeGemini(None)):
+            self.assertEqual(gemini_client.generate_text("prompt", None), "")
 
 
 if __name__ == "__main__":
