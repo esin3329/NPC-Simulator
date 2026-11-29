@@ -232,6 +232,48 @@ class ConditionConversionTests(unittest.TestCase):
                 self.assertEqual(result.report["issues"], [], "the document itself is valid")
                 self.assertTrue(any("dropped" in warning for warning in result.report["warnings"]))
 
+    def test_compound_expressions_are_lost_instead_of_read_literally(self):
+        # Read literally, the first would always be true and the second never.
+        for raw in (
+            {"condition": "faction != empire && rep > 5"},
+            {"condition": "faction == rebels or rep > 5"},
+            {"quest": "!completed"},
+            {"rep": "10~20"},
+            {"rep": ">= 10 and <= 20"},
+            {"quest": "done OR failed"},
+            {"quest": "a || b"},
+            {"quest": "a & b"},
+            {"state": "(done)"},
+            {"quest": "'a and b'"},
+            {"faction": {"operator": "==", "value": "rebels || empire"}},
+            {"faction": {"==": "x>y"}},
+            {"rep": "== >= 5"},
+            {"rep > 5": True},
+            {"has_key and has_map": True},
+            {"!hostile": True},
+            {"a&&b": {"operator": "==", "value": 1}},
+            {"condition": "has_key and has_map == true"},
+        ):
+            with self.subTest(raw=raw):
+                result = convert_v1(with_condition(raw))
+                self.assertEqual(converted_conditions(result), [])
+                # The last case does not parse as one comparison at all.
+                expected = (
+                    "its meaning could not be determined"
+                    if raw == {"condition": "has_key and has_map == true"}
+                    else "compound or unsupported expression"
+                )
+                self.assertEqual([loss.reason for loss in result.import_losses], [expected])
+                self.assertEqual(result.report["production_readiness"], "NEEDS_REVIEW")
+                self.assertEqual(result.world_spec.variables, [], "a lost condition declares nothing")
+
+    def test_words_that_merely_contain_and_or_are_ordinary_values(self):
+        for raw in ({"sword": "android"}, {"has_key_and_map": True}, {"color": "orange"}, {"order": "bandit"}):
+            with self.subTest(raw=raw):
+                result = convert_v1(with_condition(raw))
+                self.assertEqual(len(converted_conditions(result)), 1)
+                self.assertEqual(result.import_losses, [])
+
     def test_one_bad_entry_does_not_lose_the_others(self):
         result = convert_v1(with_condition({"rep": 1, "items": []}))
 

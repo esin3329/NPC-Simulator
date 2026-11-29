@@ -56,6 +56,11 @@ _OPERATOR_ALIASES = {
 _LEADING_OPERATOR_RE = re.compile(r"^\s*(==|!=|>=|<=|>|<|=)\s*(.*?)\s*$", re.DOTALL)
 _EXPRESSION_RE = re.compile(r"^\s*([^\s<>=!]+)\s*(==|!=|>=|<=|>|<)\s*(.+?)\s*$", re.DOTALL)
 _EXPRESSION_KEYS = {"condition", "expression", "expr", "requires"}
+# Signs that a name or a text value is more than one comparison: logical operators,
+# comparison characters, grouping or a range. Reading such text literally would silently change
+# when the option opens, so it is reported as lost instead.
+_COMPOUND_RE = re.compile(r"[<>=!()~&|]|\b(?:and|or)\b", re.IGNORECASE)
+_COMPOUND_REASON = "compound or unsupported expression"
 _BONUS_TEXT_KEYS = ("dialogue_text", "dialogue", "text", "line")
 
 
@@ -256,6 +261,12 @@ def _collect_conditions(nodes: dict, log: _Log) -> dict[tuple[str, int], list[tu
                 original = _show({key: value})
                 if parsed is None:
                     log.lose(node_id, position, original, "its meaning could not be determined")
+                    continue
+                if any(
+                    _COMPOUND_RE.search(name) or (kind == "string" and _COMPOUND_RE.search(text))
+                    for name, _, kind, text in parsed
+                ):
+                    log.lose(node_id, position, original, _COMPOUND_REASON)
                     continue
                 for name, operator, kind, text in parsed:
                     collected.setdefault((node_id, position), []).append(
