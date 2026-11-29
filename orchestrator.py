@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from design_agent import run_design_agent
 from developer_agent import run_developer_agent
+from gemini_client import get_model_name
 from bulk_generator import run_bulk_generator
 from qa_agent import run_qa_agent, run_self_healing_agent, strip_code_fence
 from schemas import GenerateNpcRequest, NpcBlueprint
@@ -599,7 +600,7 @@ class Orchestrator:
                 max_dialogue_depth=request.max_dialogue_depth,
             )
             if blueprint:
-                logs.append(f"Design complete via 2.5 Flash on attempt {attempt}.")
+                logs.append(f"Design complete via {get_model_name()} on attempt {attempt}.")
                 break
 
             logs.append(f"Design validation attempt {attempt} failed: {last_blueprint_error}")
@@ -646,7 +647,7 @@ class Orchestrator:
             progress_callback("code", "Developer Agent is generating the Unity controller.")
         code = strip_code_fence(run_developer_agent(blueprint, api_key=api_key))
         model_calls += 1
-        logs.append("C# code generated via 2.5 Flash.")
+        logs.append(f"C# code generated via {get_model_name()}.")
 
         if progress_callback:
             progress_callback("qa", "QA Agent is checking blueprint structure and static C# readiness.")
@@ -682,7 +683,7 @@ class Orchestrator:
             progress_callback("bonus-assets", "Bonus ambient dialogue batch is being generated.")
         bulk_dialogues = run_bulk_generator(blueprint, count=self.bonus_dialogue_count, api_key=api_key)
         model_calls += 1
-        logs.append("Bonus ambient dialogues batch generated via 2.5 Flash.")
+        logs.append(f"Bonus ambient dialogues batch generated via {get_model_name()}.")
 
         final_status = "SUCCESS" if qa_report["status"] == "PASSED" else "NEEDS_REVIEW"
         metrics = self._build_metrics(started_at, healing_attempts, model_calls, final_status)

@@ -335,10 +335,9 @@ def run_self_healing_agent(
     qa_report: dict[str, Any],
     api_key: str | None = None,
 ) -> str:
-    from google import genai
     from google.genai import types
 
-    client = genai.Client(api_key=api_key) if api_key else genai.Client()
+    from gemini_client import generate_text
 
     system_instruction = (
         "You are a senior Unity C# repair agent. "
@@ -354,14 +353,11 @@ def run_self_healing_agent(
         f"QA report:\n{json.dumps(qa_report, ensure_ascii=False, indent=2)}"
     )
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    return generate_text(
+        prompt,
+        types.GenerateContentConfig(
             system_instruction=system_instruction,
             temperature=0.1,
         ),
+        api_key=api_key,
     )
-    return response.text
-
-

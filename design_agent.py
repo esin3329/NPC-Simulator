@@ -1,5 +1,6 @@
-from google import genai
 from google.genai import types
+
+from gemini_client import generate_text
 
 
 def run_design_agent(
@@ -10,8 +11,6 @@ def run_design_agent(
     api_key: str | None = None,
     validation_errors: list[str] | None = None,
 ) -> str:
-    client = genai.Client(api_key=api_key) if api_key else genai.Client()
-    
     system_instruction = (
         "You are an expert game designer & narrative director. "
         "Analyze the world concept and generate a fully realized NPC system profile, "
@@ -82,13 +81,12 @@ def run_design_agent(
         "- runtime_simulation_sandbox.agent_conversations must contain at least 3 sequential turns."
     )
     
-    response = client.models.generate_content(
-        model='gemini-2.5-flash',
-        contents=contents,
-        config=types.GenerateContentConfig(
+    return generate_text(
+        contents,
+        types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
             temperature=0.3,
         ),
+        api_key=api_key,
     )
-    return response.text
