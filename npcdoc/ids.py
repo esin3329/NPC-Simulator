@@ -145,14 +145,27 @@ def ambient_loc_key(npc_id: str, line_id: str) -> str:
 
 
 def assign_loc_keys(document: NpcDocument) -> NpcDocument:
-    """Return a copy whose loc keys are derived from the (stable) ids."""
+    """Return a copy in which every line has a loc key. An existing key is never changed,
+    whoever set it: translations are attached to it. Empty ones get the key derived from the
+    ids, with _2, _3, ... if the document already uses it. Existing duplicates are left for
+    the validator to report."""
     result = document.model_copy(deep=True)
+    lines = []  # (line, key derived from the ids), in document order
     for node in result.nodes:
-        node.loc_key = node_loc_key(result.npc_id, node.id)
-        for option in node.options:
-            option.loc_key = option_loc_key(result.npc_id, node.id, option.id)
-    for line in result.ambient_lines:
-        line.loc_key = ambient_loc_key(result.npc_id, line.id)
+        lines.append((node, node_loc_key(result.npc_id, node.id)))
+        lines.extend((option, option_loc_key(result.npc_id, node.id, option.id)) for option in node.options)
+    lines.extend((line, ambient_loc_key(result.npc_id, line.id)) for line in result.ambient_lines)
+
+    used = {line.loc_key for line, _ in lines if line.loc_key}
+    for line, derived in lines:
+        if line.loc_key:
+            continue
+        key, number = derived, 2
+        while key in used:
+            key = f"{derived}_{number}"
+            number += 1
+        used.add(key)
+        line.loc_key = key
     return result
 
 

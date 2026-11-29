@@ -145,6 +145,51 @@ class LayoutTests(StoreCase):
         self.assertIn("npc.merchant.root.opt_key", table)
         self.assertFalse(any(key.startswith("npc.broken.") for key in table))
 
+    def test_keys_set_by_people_survive_storage_and_export(self):
+        def keyed(data):
+            data["nodes"][0]["loc_key"] = "translators.greeting"
+            data["nodes"][0]["options"][0]["loc_key"] = "v1.ask"
+
+        self.add(npc(change=keyed))
+        stored = self.store.get_npc(OWNER, PROJECT, "guard_kim").document
+        self.assertEqual(stored.nodes[0].loc_key, "translators.greeting")
+        self.assertEqual(stored.nodes[1].loc_key, "npc.guard_kim.bye", "empty keys are filled when saved")
+        edited = stored.model_copy(deep=True)
+        edited.nodes[1].text = "새 대사"
+        self.store.save_npc(OWNER, PROJECT, edited, "r1", "")
+
+        files = unzip(self.build().content)
+
+        document = NpcDocument.model_validate_json(files[ROOT + "Npcs/guard_kim.npc.json"])
+        self.assertEqual(
+            [document.nodes[0].loc_key, document.nodes[0].options[0].loc_key],
+            ["translators.greeting", "v1.ask"],
+        )
+        table = dict(csv.reader(io.StringIO(files[ROOT + "Localization/strings.ko.csv"].decode("utf-8"))))
+        self.assertEqual(table["translators.greeting"], "root 대사")
+        self.assertNotIn("npc.guard_kim.root", table)
+        self.assertEqual(json.loads(files[ROOT + "npcsim-manifest.json"])["warnings"], [])
+
+    def test_duplicate_keys_keep_the_first_row_and_are_listed(self):
+        def duplicated(data):
+            data["nodes"][1]["loc_key"] = "shared.line"
+            data["nodes"][2]["loc_key"] = "shared.line"
+
+        self.add(npc("alpha", duplicated))
+        self.add(npc("beta", lambda data: data["nodes"][0].update(loc_key="shared.line")))
+
+        export = self.build()
+        files = unzip(export.content)
+
+        rows = list(csv.reader(io.StringIO(files[ROOT + "Localization/strings.ko.csv"].decode("utf-8"))))
+        self.assertEqual([row for row in rows if row[0] == "shared.line"], [["shared.line", "bye 대사"]])
+        self.assertEqual(len(export.manifest["warnings"]), 2)
+        self.assertIn("'beta'", export.manifest["warnings"][1])
+        alpha = export.manifest["npcs"][0]
+        self.assertEqual((alpha["npc_id"], alpha["readiness"]), ("alpha", "NEEDS_REVIEW"))
+        report = json.loads(files[ROOT + "Reports/validation-report.json"])["npcs"][0]["report"]
+        self.assertIn("duplicate_loc_key", [item["code"] for item in report["issue_details"]])
+
     def test_manifest_fields_and_hashes(self):
         loss = ImportLoss(location="nodes.root.options.opt_greet", node_id="root", option_id="opt_greet",
                           condition="{}", reason="r")

@@ -116,6 +116,34 @@ class LocKeyTests(unittest.TestCase):
         self.assertIsNone(document.nodes[0].loc_key, "input must not be modified")
         self.assertEqual(ids.assign_loc_keys(result), result)
 
+    def test_existing_keys_are_never_changed_and_only_empty_ones_are_filled(self):
+        data = npc_data()
+        data["nodes"][0]["loc_key"] = "translators.greeting"
+        data["nodes"][0]["options"][0]["loc_key"] = "npc.other_npc.old"
+        data["nodes"][1]["loc_key"] = "npc.guard_kim.bye"
+        document = NpcDocument.model_validate(data)
+
+        result = ids.assign_loc_keys(document)
+
+        self.assertEqual(result.nodes[0].loc_key, "translators.greeting")
+        self.assertEqual(result.nodes[0].options[0].loc_key, "npc.other_npc.old")
+        self.assertEqual(result.nodes[1].loc_key, "npc.guard_kim.bye")
+        self.assertEqual(result.nodes[0].options[1].loc_key, "npc.guard_kim.root.opt_key")
+        self.assertEqual(ids.assign_loc_keys(result), result)
+
+    def test_a_new_key_that_is_taken_gets_a_suffix_and_old_duplicates_stay(self):
+        data = npc_data()
+        # Someone gave these lines the keys that other lines would get.
+        data["nodes"][2]["loc_key"] = "npc.guard_kim.root"
+        data["nodes"][1]["loc_key"] = "npc.guard_kim.root_2"
+        data["nodes"][0]["options"][0]["loc_key"] = "shared.line"
+        data["nodes"][0]["options"][1]["loc_key"] = "shared.line"
+
+        result = ids.assign_loc_keys(NpcDocument.model_validate(data))
+
+        self.assertEqual(result.nodes[0].loc_key, "npc.guard_kim.root_3")
+        self.assertEqual([item.loc_key for item in result.nodes[0].options], ["shared.line"] * 2)
+
     def test_longest_ids_fit_the_model_limit(self):
         longest = "a" * 128
         data = raw_document([node(longest, [option(longest, longest)])], longest)

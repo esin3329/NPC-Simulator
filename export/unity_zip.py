@@ -65,16 +65,31 @@ def _json_bytes(value) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
 
 
-def _strings_csv(documents) -> bytes:
+def _lines(document):
+    for node in document.nodes:
+        yield node
+        yield from node.options
+    yield from document.ambient_lines
+
+
+def _strings_csv(documents) -> tuple[bytes, list[str]]:
+    """The string table and a warning for each key used twice. A key has one row: the first."""
     output = io.StringIO()
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["loc_key", "ko"])
+    first_use: dict[str, str] = {}
+    warnings = []
     for document in documents:
-        for node in document.nodes:
-            writer.writerow([node.loc_key, node.text])
-            writer.writerows([option.loc_key, option.text] for option in node.options)
-        writer.writerows([line.loc_key, line.text] for line in document.ambient_lines)
-    return output.getvalue().encode("utf-8")
+        for line in _lines(document):
+            if line.loc_key in first_use:
+                warnings.append(
+                    f"duplicate loc_key '{line.loc_key}' in NPC '{document.npc_id}': "
+                    f"the table keeps the line from NPC '{first_use[line.loc_key]}'"
+                )
+                continue
+            first_use[line.loc_key] = document.npc_id
+            writer.writerow([line.loc_key, line.text])
+    return output.getvalue().encode("utf-8"), warnings
 
 
 def _skip_reason(report: dict) -> str:
@@ -148,6 +163,7 @@ def build_unity_export(
     files: dict[str, bytes] = {"WorldSpec.npcworld.json": _json_bytes(spec.model_dump(mode="json"))}
     npcs, skipped, reports, exported = [], [], [], []
     for revision in ordered:
+        # Stored documents already have keys; this only fills them for older data.
         document = assign_loc_keys(revision.document)
         npc_id = document.npc_id
         report = validate_npc(document, spec, import_losses=revision.import_losses)
@@ -176,7 +192,7 @@ def build_unity_export(
     if runtime_directory is not None:
         _, tarball_name, tarball = build_runtime_tarball(runtime_directory)
 
-    files["Localization/strings.ko.csv"] = _strings_csv(exported)
+    files["Localization/strings.ko.csv"], warnings = _strings_csv(exported)
     files["Reports/validation-report.json"] = _json_bytes(
         {"project_id": project.project_id, "world_spec_revision": project.world_spec.revision_id, "npcs": reports}
     )
@@ -200,6 +216,7 @@ def build_unity_export(
         },
         "npcs": npcs,
         "skipped": skipped,
+        "warnings": warnings,
         "files": [{"path": path, "sha256": hashlib.sha256(files[path]).hexdigest()} for path in sorted(files)],
     }
     root = f"Assets/NpcSim/{project.project_id}/"

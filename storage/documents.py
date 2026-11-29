@@ -36,6 +36,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
+from npcdoc.ids import assign_loc_keys
 from npcdoc.losses import ImportLoss, unresolved_losses
 from npcdoc.models import ID_PATTERN, NpcDocument, WorldSpec, parse_npc_document
 from validation import report as validation_report
@@ -895,7 +896,7 @@ class DocumentStore:
         predate the latest WorldSpec change, and restoring must not lose that work."""
         name = _check_text(name, "name", MAX_NAME_LENGTH, required=True)
         spec = WorldSpec.model_validate(world_spec.model_dump())
-        checked = [NpcDocument.model_validate(document.model_dump()) for document in documents]
+        checked = [assign_loc_keys(NpcDocument.model_validate(document.model_dump())) for document in documents]
         ids = [document.npc_id for document in checked]
         if len(set(ids)) != len(ids):
             raise InvalidRequestError("the bundle has two NPCs with the same npc_id")
@@ -983,7 +984,7 @@ class DocumentStore:
                 pending.append(spec_pending)
             # Reject references the WorldSpec does not allow. Broken links are allowed
             # (design-v2.md 1.3.1). Raises pydantic.ValidationError.
-            checked = parse_npc_document(document.model_dump(), spec)
+            checked = assign_loc_keys(parse_npc_document(document.model_dump(), spec))
             key = self._npc_key(owner, project_id, checked.npc_id)
             if self.backend.numbers(key):
                 raise AlreadyExistsError(f"NPC '{checked.npc_id}' already exists")
@@ -1009,7 +1010,7 @@ class DocumentStore:
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
             spec_revision = self._get_project(owner, project_id).world_spec
-            checked = parse_npc_document(document.model_dump(), spec_revision.document)
+            checked = assign_loc_keys(parse_npc_document(document.model_dump(), spec_revision.document))
             latest = self._get_npc(owner, project_id, checked.npc_id, None)
             if base_revision != latest.revision_id:
                 raise RevisionConflictError(latest.revision_id)
