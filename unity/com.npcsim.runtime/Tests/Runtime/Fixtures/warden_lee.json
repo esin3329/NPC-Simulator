@@ -1,0 +1,50 @@
+{
+  "schema_version": "2.0",
+  "npc_id": "warden_lee",
+  "profile": {
+    "system_name": "warden_lee",
+    "display_name": "간수 이",
+    "personality_tags": [
+      "신중함"
+    ],
+    "faction": "authority"
+  },
+  "root_node": "root",
+  "nodes": [
+    {
+      "id": "root",
+      "speaker": "npc",
+      "state_context": "Idle",
+      "text": "root 대사",
+      "options": [
+        {
+          "id": "opt_no_state",
+          "text": "opt_no_state 선택지",
+          "next_node_id": "guarded",
+          "conditions": [],
+          "effects": []
+        },
+        {
+          "id": "opt_set_state",
+          "text": "opt_set_state 선택지",
+          "next_node_id": "guarded",
+          "conditions": [],
+          "effects": [
+            {
+              "action": "set_state",
+              "state": "Guarded"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "guarded",
+      "speaker": "npc",
+      "state_context": "Guarded",
+      "text": "guarded 대사",
+      "options": [],
+      "is_end": true
+    }
+  ]
+}

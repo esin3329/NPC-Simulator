@@ -1,0 +1,115 @@
+{
+  "schema_version": "2.0",
+  "npc_id": "merchant_park",
+  "profile": {
+    "system_name": "merchant_park",
+    "display_name": "상인 박",
+    "personality_tags": [
+      "신중함"
+    ],
+    "faction": "scavengers"
+  },
+  "root_node": "root",
+  "nodes": [
+    {
+      "id": "root",
+      "speaker": "npc",
+      "state_context": "Idle",
+      "text": "root 대사",
+      "options": [
+        {
+          "id": "opt_help",
+          "text": "opt_help 선택지",
+          "next_node_id": "check",
+          "conditions": [],
+          "effects": [
+            {
+              "action": "set_variable",
+              "key": "player.reputation",
+              "value": "10"
+            },
+            {
+              "action": "set_variable",
+              "key": "player.title",
+              "value": "친구"
+            },
+            {
+              "action": "give_item",
+              "item_id": "incinerator_key"
+            }
+          ]
+        },
+        {
+          "id": "opt_ignore",
+          "text": "opt_ignore 선택지",
+          "next_node_id": "check",
+          "conditions": [],
+          "effects": []
+        }
+      ]
+    },
+    {
+      "id": "check",
+      "speaker": "npc",
+      "state_context": "Idle",
+      "text": "check 대사",
+      "options": [
+        {
+          "id": "opt_high",
+          "text": "opt_high 선택지",
+          "next_node_id": "thanks",
+          "conditions": [
+            {
+              "var": "player.reputation",
+              "op": ">=",
+              "value": "10"
+            }
+          ],
+          "effects": []
+        },
+        {
+          "id": "opt_low",
+          "text": "opt_low 선택지",
+          "next_node_id": "shrug",
+          "conditions": [
+            {
+              "var": "player.reputation",
+              "op": "<",
+              "value": "10"
+            }
+          ],
+          "effects": []
+        },
+        {
+          "id": "opt_titled",
+          "text": "opt_titled 선택지",
+          "next_node_id": "thanks",
+          "conditions": [
+            {
+              "var": "player.title",
+              "op": "==",
+              "value": "친구"
+            }
+          ],
+          "effects": []
+        }
+      ]
+    },
+    {
+      "id": "thanks",
+      "speaker": "npc",
+      "state_context": "Idle",
+      "text": "thanks 대사",
+      "options": [],
+      "is_end": true
+    },
+    {
+      "id": "shrug",
+      "speaker": "npc",
+      "state_context": "Idle",
+      "text": "shrug 대사",
+      "options": [],
+      "is_end": true
+    }
+  ]
+}

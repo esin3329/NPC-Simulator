@@ -1,0 +1,100 @@
+{
+  "guard_kim": [
+    {
+      "scenario": "default",
+      "variables": {},
+      "status": "ok",
+      "path_count": 1,
+      "visited_nodes": [
+        "root",
+        "bye"
+      ],
+      "ending_nodes": [
+        "bye"
+      ],
+      "stuck_nodes": []
+    },
+    {
+      "scenario": "has_key",
+      "variables": {
+        "quest.incinerator_key": "true"
+      },
+      "status": "ok",
+      "path_count": 2,
+      "visited_nodes": [
+        "root",
+        "bye",
+        "trust"
+      ],
+      "ending_nodes": [
+        "bye",
+        "trust"
+      ],
+      "stuck_nodes": []
+    }
+  ],
+  "merchant_park": [
+    {
+      "scenario": "default",
+      "variables": {},
+      "status": "ok",
+      "path_count": 3,
+      "visited_nodes": [
+        "root",
+        "check",
+        "thanks",
+        "shrug"
+      ],
+      "ending_nodes": [
+        "thanks",
+        "shrug"
+      ],
+      "stuck_nodes": []
+    },
+    {
+      "scenario": "respected",
+      "variables": {
+        "player.reputation": "10"
+      },
+      "status": "ok",
+      "path_count": 3,
+      "visited_nodes": [
+        "root",
+        "check",
+        "thanks"
+      ],
+      "ending_nodes": [
+        "thanks"
+      ],
+      "stuck_nodes": []
+    }
+  ],
+  "warden_lee": [
+    {
+      "scenario": "default",
+      "variables": {},
+      "status": "ok",
+      "path_count": 1,
+      "visited_nodes": [
+        "root",
+        "guarded"
+      ],
+      "ending_nodes": [
+        "guarded"
+      ],
+      "stuck_nodes": []
+    }
+  ],
+  "sleeper_choi": [
+    {
+      "scenario": "default",
+      "variables": {},
+      "status": "ok",
+      "reason": "the root node does not open in the initial state",
+      "path_count": 0,
+      "visited_nodes": [],
+      "ending_nodes": [],
+      "stuck_nodes": []
+    }
+  ]
+}
