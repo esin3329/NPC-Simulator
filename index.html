@@ -62,6 +62,7 @@
   </head>
   <body class="min-h-screen text-slate-100 antialiased">
     <main class="mx-auto grid min-h-screen max-w-[1500px] gap-4 px-3 py-3 sm:px-4 lg:grid-cols-[400px_minmax(0,1fr)] lg:px-6 lg:py-6">
+      <p id="appStatus" class="col-span-full rounded-md border border-line bg-void/75 px-4 py-3 text-sm text-slate-300" role="status" aria-live="polite" aria-atomic="true">백엔드 연결을 확인하는 중입니다.</p>
       <aside class="glass flex flex-col rounded-lg border border-line shadow-deck">
         <header class="border-b border-line px-5 py-5">
           <div class="flex items-center justify-between gap-3">
@@ -90,9 +91,9 @@
         </header>
 
         <div class="flex rounded-none border-b border-line bg-void/60 p-1 md:hidden">
-          <button type="button" class="app-tab flex-1 rounded px-3 py-2 text-xs font-semibold text-white" data-app-tab="compose">입력</button>
-          <button type="button" class="app-tab flex-1 rounded px-3 py-2 text-xs font-semibold text-slate-400" data-app-tab="result">결과</button>
-          <button type="button" class="app-tab flex-1 rounded px-3 py-2 text-xs font-semibold text-slate-400" data-app-tab="history">히스토리</button>
+          <button type="button" class="app-tab flex-1 rounded px-3 py-2 text-xs font-semibold text-white" data-app-tab="compose" aria-pressed="true">입력</button>
+          <button type="button" class="app-tab flex-1 rounded px-3 py-2 text-xs font-semibold text-slate-400" data-app-tab="result" aria-pressed="false">결과</button>
+          <button type="button" class="app-tab flex-1 rounded px-3 py-2 text-xs font-semibold text-slate-400" data-app-tab="history" aria-pressed="false">히스토리</button>
         </div>
 
         <form id="generatorForm" class="app-tab-panel flex flex-1 flex-col gap-4 p-5" data-panel="compose">
@@ -230,7 +231,7 @@
             <div class="border-b border-line px-5 py-4">
               <p class="text-xs font-semibold uppercase tracking-[0.2em] text-amber">Pipeline</p>
               <h2 class="mt-1 text-lg font-semibold text-white">실행 단계</h2>
-              <p id="jobText" class="mt-1 text-xs text-slate-500">대기 중</p>
+              <p id="jobText" class="mt-1 text-xs text-slate-500" aria-live="polite">대기 중</p>
             </div>
             <ol id="stepList" class="grid gap-3 p-5">
               <li class="step-item rounded-md border border-line bg-void/75 p-3" data-step="design"><div class="flex items-center gap-3"><i data-lucide="pen-tool" class="h-4 w-4 text-cyan"></i><span class="text-sm font-medium text-slate-200">Design Agent</span><span class="ml-auto text-xs text-slate-500">대기</span></div></li>
@@ -246,25 +247,25 @@
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-4">
             <div>
               <p class="text-xs font-semibold uppercase tracking-[0.2em] text-cyan">Generated Assets</p>
-              <h2 class="mt-1 text-lg font-semibold text-white">출력</h2>
+              <h2 id="resultHeading" class="mt-1 text-lg font-semibold text-white" tabindex="-1">출력</h2>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <div class="flex rounded-md border border-line bg-void/75 p-1">
-                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-white" data-asset="blueprint">JSON</button>
-                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-slate-400" data-asset="code">C#</button>
-                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-slate-400" data-asset="qa">QA</button>
-                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-slate-400" data-asset="bonus">대사</button>
+                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-white" data-asset="blueprint" aria-pressed="true">JSON</button>
+                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-slate-400" data-asset="code" aria-pressed="false">C#</button>
+                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-slate-400" data-asset="qa" aria-pressed="false">QA</button>
+                <button type="button" class="asset-tab rounded px-3 py-1.5 text-xs font-medium text-slate-400" data-asset="bonus" aria-pressed="false">대사</button>
               </div>
-              <button id="copyActiveButton" type="button" title="복사" class="grid h-9 w-9 place-items-center rounded-md border border-line bg-panelSoft text-slate-300 transition hover:border-cyan hover:text-cyan"><i data-lucide="copy" class="h-4 w-4"></i></button>
-              <select id="downloadTarget" title="다운로드 대상" class="h-9 rounded-md border border-line bg-panelSoft px-2 text-xs text-slate-200 outline-none transition hover:border-cyan focus:border-cyan">
+              <button id="copyActiveButton" type="button" title="복사" aria-label="선택한 자산 복사" disabled class="grid h-9 w-9 place-items-center rounded-md border border-line bg-panelSoft text-slate-300 transition hover:border-cyan hover:text-cyan disabled:cursor-not-allowed disabled:opacity-50"><i data-lucide="copy" class="h-4 w-4"></i></button>
+              <select id="downloadTarget" title="다운로드 대상" aria-label="다운로드 대상" disabled class="h-9 rounded-md border border-line bg-panelSoft px-2 text-xs text-slate-200 outline-none transition hover:border-cyan focus:border-cyan disabled:cursor-not-allowed disabled:opacity-50">
                 <option value="blueprint">JSON blueprint</option>
                 <option value="code">Unity C# code</option>
                 <option value="qa">QA report</option>
                 <option value="bonus">Bonus dialogues</option>
                 <option value="bundle">Full bundle</option>
               </select>
-              <button id="downloadButton" type="button" title="다운로드" class="grid h-9 w-9 place-items-center rounded-md border border-line bg-panelSoft text-slate-300 transition hover:border-acid hover:text-acid"><i data-lucide="download" class="h-4 w-4"></i></button>
-              <button id="downloadBundleButton" type="button" class="inline-flex h-9 items-center gap-2 rounded-md border border-acid/50 bg-acid/10 px-3 text-xs font-semibold text-acid transition hover:bg-acid/15">
+              <button id="downloadButton" type="button" title="다운로드" aria-label="선택한 자산 다운로드" disabled class="grid h-9 w-9 place-items-center rounded-md border border-line bg-panelSoft text-slate-300 transition hover:border-acid hover:text-acid disabled:cursor-not-allowed disabled:opacity-50"><i data-lucide="download" class="h-4 w-4"></i></button>
+              <button id="downloadBundleButton" type="button" disabled class="inline-flex h-9 items-center gap-2 rounded-md border border-acid/50 bg-acid/10 px-3 text-xs font-semibold text-acid transition hover:bg-acid/15 disabled:cursor-not-allowed disabled:opacity-50">
                 <i data-lucide="package-down" class="h-4 w-4"></i>
                 전체 저장
               </button>
@@ -338,6 +339,7 @@
       const generateLabel = $("generateLabel");
       const clearButton = $("clearButton");
       const statusText = $("statusText");
+      const appStatus = $("appStatus");
       const connectionPill = $("connectionPill");
       const blueprintOutput = $("blueprintOutput");
       const codeOutput = $("codeOutput");
@@ -360,6 +362,7 @@
       const unityFileText = $("unityFileText");
       const tagList = $("tagList");
       const jobText = $("jobText");
+      const resultHeading = $("resultHeading");
       const historyList = $("historyList");
       const comparePanel = $("comparePanel");
       const uploadBundleButton = $("uploadBundleButton");
@@ -380,8 +383,14 @@
       let activeAsset = "blueprint";
       let currentPayload = null;
       let timerId = null;
-      let pollId = null;
+      let pollTimeoutId = null;
       let startedAt = 0;
+      let runGeneration = 0;
+      let activeRunController = null;
+      let generationActive = false;
+      let historyLoadSequence = 0;
+      let healthSequence = 0;
+      let appStatusSequence = 0;
 
       function trackEvent(name, params = {}) {
         if (window.gtag) {
@@ -416,6 +425,64 @@
         return String(value || "").replace(/^```(?:csharp|cs|c#)?\s*/i, "").replace(/\s*```$/i, "").trim();
       }
 
+      function isRecord(value) {
+        return value !== null && typeof value === "object" && !Array.isArray(value);
+      }
+
+      function normalizeGenerationBundle(payload) {
+        if (!isRecord(payload)) throw new Error("Bundle must be a JSON object.");
+        if (typeof payload.generation_id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(payload.generation_id)) {
+          throw new Error("Bundle is missing a valid generation_id.");
+        }
+        if (!["SUCCESS", "NEEDS_REVIEW"].includes(payload.status)) {
+          throw new Error("Bundle status must be SUCCESS or NEEDS_REVIEW.");
+        }
+        if (typeof payload.blueprint !== "string" && !isRecord(payload.blueprint)) {
+          throw new Error("Bundle blueprint must be a JSON object or serialized JSON.");
+        }
+        let blueprint;
+        try {
+          blueprint = typeof payload.blueprint === "string" ? JSON.parse(payload.blueprint) : payload.blueprint;
+        } catch {
+          throw new Error("Bundle blueprint is not valid JSON.");
+        }
+        if (!isRecord(blueprint)) throw new Error("Bundle blueprint must contain a JSON object.");
+        if (typeof payload.code !== "string") throw new Error("Bundle code must be a string.");
+        if (!isRecord(payload.qa_report)) throw new Error("Bundle qa_report must be a JSON object.");
+        if (!Array.isArray(payload.logs) || !payload.logs.every((entry) => typeof entry === "string")) {
+          throw new Error("Bundle logs must be an array of strings.");
+        }
+        if (typeof payload.bonus_assets !== "string"
+          && (!Array.isArray(payload.bonus_assets) || !payload.bonus_assets.every((entry) => typeof entry === "string"))) {
+          throw new Error("Bundle bonus_assets must be a string or an array of strings.");
+        }
+        if (payload.self_healing !== undefined && !Array.isArray(payload.self_healing)) {
+          throw new Error("Bundle self_healing must be an array.");
+        }
+        if (payload.summary !== undefined && !isRecord(payload.summary)) {
+          throw new Error("Bundle summary must be a JSON object.");
+        }
+        if (payload.unity_metadata !== undefined && !isRecord(payload.unity_metadata)) {
+          throw new Error("Bundle unity_metadata must be a JSON object.");
+        }
+        if (payload.input !== undefined && !isRecord(payload.input)) {
+          throw new Error("Bundle input must be a JSON object.");
+        }
+        return {
+          ...payload,
+          blueprint: JSON.stringify(blueprint, null, 2),
+          self_healing: payload.self_healing || []
+        };
+      }
+
+      function updateResultControls() {
+        const disabled = !currentPayload || generationActive;
+        copyActiveButton.disabled = disabled;
+        downloadButton.disabled = disabled;
+        downloadBundleButton.disabled = disabled;
+        downloadTarget.disabled = disabled;
+      }
+
       function seconds(ms) {
         return `${((Number(ms) || 0) / 1000).toFixed(1)}s`;
       }
@@ -427,6 +494,7 @@
       function switchAppTab(tab) {
         document.querySelectorAll(".app-tab").forEach((button) => {
           const selected = button.dataset.appTab === tab;
+          button.setAttribute("aria-pressed", String(selected));
           button.classList.toggle("bg-cyan/15", selected);
           button.classList.toggle("text-white", selected);
           button.classList.toggle("text-slate-400", !selected);
@@ -446,6 +514,7 @@
         activeAsset = asset;
         document.querySelectorAll(".asset-tab").forEach((button) => {
           const selected = button.dataset.asset === asset;
+          button.setAttribute("aria-pressed", String(selected));
           button.classList.toggle("bg-cyan/15", selected);
           button.classList.toggle("text-white", selected);
           button.classList.toggle("text-slate-400", !selected);
@@ -502,15 +571,20 @@
       }
 
       function renderPayload(payload) {
-        currentPayload = payload;
-        blueprintOutput.textContent = formatJson(payload.blueprint);
-        codeOutput.textContent = stripCodeFence(payload.code);
-        qaOutput.textContent = formatJson({ final_report: payload.qa_report, healing_history: payload.self_healing });
-        bonusOutput.textContent = typeof payload.bonus_assets === "string" ? payload.bonus_assets : JSON.stringify(payload.bonus_assets || [], null, 2);
-        renderLogs(payload.logs);
-        updateSteps("saved", payload.logs || []);
-        renderSnapshot(payload);
+        const validated = normalizeGenerationBundle(payload);
+        blueprintOutput.textContent = formatJson(validated.blueprint);
+        codeOutput.textContent = stripCodeFence(validated.code);
+        qaOutput.textContent = formatJson({ final_report: validated.qa_report, healing_history: validated.self_healing });
+        bonusOutput.textContent = typeof validated.bonus_assets === "string"
+          ? validated.bonus_assets
+          : JSON.stringify(validated.bonus_assets, null, 2);
+        renderLogs(validated.logs);
+        updateSteps("saved", validated.logs);
+        renderSnapshot(validated);
+        currentPayload = validated;
+        updateResultControls();
       }
+
 
       function setConnection(label, tone) {
         const tones = {
@@ -521,6 +595,32 @@
         };
         connectionPill.textContent = label;
         connectionPill.className = tones[tone] || tones.warn;
+      }
+
+      function setAppStatus(message, tone = "info") {
+        const tones = {
+          info: "border-line bg-void/75 text-slate-300",
+          success: "border-acid/40 bg-acid/10 text-acid",
+          warning: "border-amber/40 bg-amber/10 text-amber",
+          error: "border-rose/40 bg-rose/10 text-rose"
+        };
+        appStatus.textContent = message;
+        appStatus.className = `col-span-full rounded-md border px-4 py-3 text-sm ${tones[tone] || tones.info}`;
+        statusText.textContent = message;
+        appStatusSequence += 1;
+      }
+
+      function finishGenerationRun(runId) {
+        if (runId !== runGeneration) return false;
+        generationActive = false;
+        activeRunController = null;
+        clearTimeout(pollTimeoutId);
+        pollTimeoutId = null;
+        stopTimer();
+        generateButton.disabled = false;
+        generateLabel.textContent = "생성";
+        updateResultControls();
+        return true;
       }
 
       function startTimer() {
@@ -551,41 +651,71 @@
         return body;
       }
 
+      async function readApiResponse(response) {
+        const payload = await response.json().catch(() => null);
+        if (!response.ok) {
+          const detail = payload?.detail;
+          const message = Array.isArray(detail)
+            ? detail.map((item) => `${Array.isArray(item.loc) ? item.loc.join(".") : "request"}: ${item.msg}`).join("; ")
+            : typeof detail === "string" ? detail : `HTTP ${response.status}`;
+          const error = new Error(message);
+          error.status = response.status;
+          error.retryAfter = response.headers.get("retry-after");
+          throw error;
+        }
+        if (!isRecord(payload)) throw new Error("The server returned an invalid response.");
+        return payload;
+      }
+
       async function checkBackendHealth() {
-        statusText.textContent = "백엔드 상태 확인 중";
+        const sequence = ++healthSequence;
+        setAppStatus("백엔드 상태를 확인하는 중입니다.", "info");
+        const statusSequence = appStatusSequence;
         setConnection("확인", "run");
         try {
           const response = await fetch(urls.health);
-          const payload = await response.json();
-          if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
+          const payload = await readApiResponse(response);
+          if (sequence !== healthSequence) return;
+          const canUpdateStatus = statusSequence === appStatusSequence && !generationActive;
           if (payload.status === "ok") {
-            statusText.textContent = "백엔드와 Gemini 설정 준비 완료";
-            setConnection("준비", "ok");
+            if (canUpdateStatus) setAppStatus("백엔드와 Gemini 설정이 준비되었습니다.", "success");
+            if (!generationActive) setConnection("준비", "ok");
           } else {
             const missingKey = payload.checks?.gemini_api_key === false;
-            statusText.textContent = missingKey ? "Gemini API 키 설정 필요" : "백엔드 설정 확인 필요";
-            setConnection("설정", "warn");
-            renderLogs(missingKey ? ["내 Gemini API 키를 입력한 뒤 생성해 주세요."] : ["Health check가 degraded 상태입니다."]);
+            if (canUpdateStatus) {
+              setAppStatus(
+                missingKey ? "Gemini API 키를 입력한 뒤 생성하세요." : "백엔드 설정을 확인하세요.",
+                "warning",
+              );
+              renderLogs(missingKey ? ["내 Gemini API 키를 입력한 뒤 생성해 주세요."] : ["Health check가 degraded 상태입니다."]);
+            }
+            if (!generationActive) setConnection("설정", "warn");
           }
         } catch (error) {
-          statusText.textContent = `백엔드 연결 오류: ${error.message}`;
-          setConnection("오류", "error");
-          renderLogs(["백엔드 서버가 실행 중인지 확인하세요."]);
+          if (sequence !== healthSequence) return;
+          if (statusSequence === appStatusSequence && !generationActive) {
+            setAppStatus(`백엔드 연결 오류: ${error.message}`, "error");
+            renderLogs(["백엔드 서버가 실행 중인지 확인하세요."]);
+          }
+          if (!generationActive) setConnection("오류", "error");
         }
       }
 
       async function loadHistory() {
+        const sequence = ++historyLoadSequence;
         try {
           const response = await fetch(urls.generations);
-          const payload = await response.json();
-          if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
-          renderHistory(payload.generations || []);
-          renderCompare(payload.generations || []);
+          const payload = await readApiResponse(response);
+          if (sequence !== historyLoadSequence) return;
+          if (!Array.isArray(payload.generations)) throw new Error("Generation history has an invalid format.");
+          renderHistory(payload.generations);
+          renderCompare(payload.generations);
         } catch (error) {
+          if (sequence !== historyLoadSequence) return;
           historyList.innerHTML = `<p class="text-sm text-rose">히스토리 로드 오류: ${escapeHtml(error.message)}</p>`;
+          setAppStatus(`히스토리를 불러오지 못했습니다: ${error.message}`, "error");
         }
       }
-
       function renderHistory(items) {
         if (!items.length) {
           historyList.innerHTML = '<p class="text-sm text-slate-400">아직 저장된 생성물이 없습니다.</p>';
@@ -640,118 +770,141 @@
       }
 
       async function openGeneration(generationId) {
-        statusText.textContent = "저장된 생성물을 여는 중";
+        if (generationActive) {
+          setAppStatus("현재 생성을 마친 뒤 저장된 결과를 여세요.", "warning");
+          return;
+        }
+        setAppStatus("저장된 생성물을 여는 중입니다.", "info");
         try {
           const response = await fetch(`${urls.generations}/${encodeURIComponent(generationId)}`);
-          const payload = await response.json();
-          if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
+          const payload = await readApiResponse(response);
           renderPayload(payload);
           trackEvent("history_opened", { generation_id: generationId });
-          statusText.textContent = "저장된 생성물을 열었습니다";
+          setAppStatus("저장된 생성물을 열었습니다.", "success");
           switchAppTab("result");
+          if (window.matchMedia("(max-width: 767px)").matches) resultHeading.focus({ preventScroll: true });
         } catch (error) {
-          statusText.textContent = `히스토리 열기 오류: ${error.message}`;
+          setAppStatus(`히스토리 열기 오류: ${error.message}`, "error");
         }
       }
 
-      async function pollJob(jobId) {
-        clearInterval(pollId);
-        pollId = setInterval(async () => {
-          try {
-            const response = await fetch(`${urls.jobs}/${encodeURIComponent(jobId)}`);
-            const job = await response.json();
-            if (!response.ok) throw new Error(job.detail || `HTTP ${response.status}`);
-            jobText.textContent = `${job.status} / ${job.stage}${job.message ? ` - ${job.message}` : ""}`;
-            updateSteps(job.stage, []);
-            if (job.status === "COMPLETED") {
-              clearInterval(pollId);
-              stopTimer();
-              renderPayload(job.result);
-              trackEvent("job_completed", { status: job.result?.status || "UNKNOWN" });
-              statusText.textContent = "생성 및 QA 완료";
-              setConnection("완료", "ok");
-              generateButton.disabled = false;
-              generateLabel.textContent = "생성";
-              await loadHistory();
-              switchAppTab("result");
-            } else if (job.status === "FAILED") {
-              throw new Error(job.error || "Generation failed");
-            }
-          } catch (error) {
-            clearInterval(pollId);
-            stopTimer();
-            const quotaHint = error.message.includes("429")
-              ? " 무료 사용량을 초과했을 수 있습니다. 잠시 후 다시 시도하거나 다른 API 키를 사용해 주세요."
-              : "";
-            statusText.textContent = `오류: ${error.message}${quotaHint}`;
-            trackEvent("generation_failed", { message: error.message });
-            setConnection("오류", "error");
-            generateButton.disabled = false;
-            generateLabel.textContent = "생성";
-            renderLogs(["백엔드 서버와 API 키 설정을 확인하세요.", "API 키는 저장되지 않고 생성 요청에만 사용됩니다."]);
+      function failGenerationRun(runId, error) {
+        if (!finishGenerationRun(runId)) return;
+        const message = error instanceof Error ? error.message : String(error);
+        const retryAfter = error instanceof Error ? error.retryAfter : null;
+        const quotaHint = error?.status === 429
+          ? retryAfter ? ` ${retryAfter}초 후 다시 시도하세요.` : " 잠시 후 다시 시도하세요."
+          : "";
+        clearResultView();
+        jobText.textContent = "실패";
+        validationBadge.textContent = "FAILED";
+        validationBadge.className = "rounded-md border border-rose/40 bg-rose/10 px-3 py-1 text-xs text-rose";
+        setAppStatus(`생성 실패: ${message}${quotaHint}`, "error");
+        trackEvent("generation_failed");
+        setConnection("오류", "error");
+        renderLogs([message]);
+      }
+
+      async function pollJob(jobId, runId) {
+        if (runId !== runGeneration || !generationActive) return;
+        try {
+          const response = await fetch(`${urls.jobs}/${encodeURIComponent(jobId)}`, {
+            signal: activeRunController.signal
+          });
+          const job = await readApiResponse(response);
+          if (runId !== runGeneration || !generationActive) return;
+          jobText.textContent = `${job.status} / ${job.stage}${job.message ? ` - ${job.message}` : ""}`;
+          updateSteps(job.stage, []);
+          if (job.status === "COMPLETED") {
+            finishGenerationRun(runId);
+            renderPayload(job.result);
+            trackEvent("job_completed", { status: job.result.status });
+            setAppStatus(
+              job.result.status === "SUCCESS"
+                ? "정적 QA를 통과했습니다. Unity 컴파일과 런타임 동작은 별도 확인이 필요합니다."
+                : "생성이 끝났지만 검토가 필요한 항목이 있습니다.",
+              job.result.status === "SUCCESS" ? "success" : "warning",
+            );
+            setConnection("완료", job.result.status === "SUCCESS" ? "ok" : "warn");
+            switchAppTab("result");
+            if (window.matchMedia("(max-width: 767px)").matches) resultHeading.focus({ preventScroll: true });
+            void loadHistory();
+            return;
           }
-        }, 1500);
+          if (job.status === "FAILED") throw new Error(job.error || "Generation failed");
+          if (!["QUEUED", "RUNNING"].includes(job.status)) throw new Error("The server returned an unknown job status.");
+          setAppStatus(`생성 중: ${job.stage || job.status}`, "info");
+          pollTimeoutId = setTimeout(() => { void pollJob(jobId, runId); }, 1500);
+        } catch (error) {
+          if (runId !== runGeneration || error.name === "AbortError") return;
+          failGenerationRun(runId, error);
+        }
       }
 
       async function submitGeneration(event) {
         event.preventDefault();
+        if (generationActive) return;
         const requestBody = buildRequestBody();
-        if (!requestBody.user_prompt) return;
+        if (!requestBody.user_prompt) {
+          setAppStatus("NPC 컨셉을 입력하세요.", "warning");
+          conceptInput.focus();
+          return;
+        }
+
+        const runId = ++runGeneration;
+        generationActive = true;
+        activeRunController = new AbortController();
         if (requestBody.client_api_key) trackEvent("api_key_entered");
-        clearInterval(pollId);
+        clientApiKeyInput.value = "";
+        clearResultView(true);
         generateButton.disabled = true;
         generateLabel.textContent = "생성 중";
-        statusText.textContent = "Gemini 에이전트 job을 시작하는 중...";
+        setAppStatus("생성 작업을 시작하는 중입니다.", "info");
         setConnection("실행", "run");
-        jobText.textContent = "QUEUED / queued";
-        blueprintOutput.textContent = "응답 대기 중...";
-        codeOutput.textContent = "응답 대기 중...";
-        qaOutput.textContent = "QA 대기 중...";
-        bonusOutput.textContent = "응답 대기 중...";
-        renderLogs(["작업 시작"]);
-        updateSteps("design", []);
         setActiveAsset("blueprint");
         switchAppTab("result");
+        if (window.matchMedia("(max-width: 767px)").matches) resultHeading.focus({ preventScroll: true });
         startTimer();
 
         try {
           const response = await fetch(urls.jobs, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(requestBody)
+            body: JSON.stringify(requestBody),
+            signal: activeRunController.signal
           });
-          const job = await response.json();
-          if (!response.ok) throw new Error(job.detail || `HTTP ${response.status}`);
+          const job = await readApiResponse(response);
+          if (runId !== runGeneration || !generationActive) return;
+          if (typeof job.job_id !== "string") throw new Error("The server did not return a job ID.");
           trackEvent("job_started", { has_client_api_key: Boolean(requestBody.client_api_key) });
           jobText.textContent = `${job.status} / ${job.stage}`;
-          pollJob(job.job_id);
+          void pollJob(job.job_id, runId);
         } catch (error) {
-          stopTimer();
-          generateButton.disabled = false;
-          generateLabel.textContent = "생성";
-          const quotaHint = error.message.includes("429")
-            ? " 무료 사용량을 초과했을 수 있습니다. 잠시 후 다시 시도하거나 다른 API 키를 사용해 주세요."
-            : "";
-          statusText.textContent = `오류: ${error.message}${quotaHint}`;
-          trackEvent("generation_failed", { message: error.message });
-          setConnection("오류", "error");
-          blueprintOutput.textContent = "요청 처리 중 오류가 발생했습니다.";
+          if (runId !== runGeneration || error.name === "AbortError") return;
+          failGenerationRun(runId, error);
         }
       }
 
       async function copyActiveOutput() {
+        if (!currentPayload || generationActive) return;
         const target = $(`${activeAsset}Output`);
-        await navigator.clipboard.writeText(target.textContent);
-        copyActiveButton.innerHTML = '<i data-lucide="check" class="h-4 w-4"></i>';
-        lucide.createIcons();
-        setTimeout(() => {
-          copyActiveButton.innerHTML = '<i data-lucide="copy" class="h-4 w-4"></i>';
+        try {
+          await navigator.clipboard.writeText(target.textContent);
+          setAppStatus("선택한 자산을 클립보드에 복사했습니다.", "success");
+          copyActiveButton.innerHTML = '<i data-lucide="check" class="h-4 w-4"></i>';
           lucide.createIcons();
-        }, 1000);
+          setTimeout(() => {
+            copyActiveButton.innerHTML = '<i data-lucide="copy" class="h-4 w-4"></i>';
+            lucide.createIcons();
+          }, 1000);
+        } catch {
+          setAppStatus("클립보드에 복사하지 못했습니다. 브라우저 권한을 확인하세요.", "error");
+        }
       }
 
       function safeGenerationId() {
-        return currentPayload?.generation_id || `unsaved-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+        if (!currentPayload) throw new Error("저장할 생성 결과가 없습니다.");
+        return currentPayload.generation_id;
       }
 
       function downloadBlob(filename, content, mimeType) {
@@ -763,70 +916,77 @@
         document.body.appendChild(link);
         link.click();
         link.remove();
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 0);
       }
 
-      function downloadSelectedOutput() {
+      function downloadSelectedOutput(targetOverride = null) {
+        if (!currentPayload || generationActive) {
+          setAppStatus("다운로드할 완료된 생성 결과가 없습니다.", "warning");
+          return;
+        }
         const generationId = safeGenerationId();
-        const bundle = currentPayload || {
-          generation_id: generationId,
-          blueprint: blueprintOutput.textContent,
-          code: codeOutput.textContent,
-          qa_report: qaOutput.textContent,
-          bonus_assets: bonusOutput.textContent
-        };
-        const target = downloadTarget.value;
+        const bundle = currentPayload;
+        const target = targetOverride || downloadTarget.value;
+        const recommendedFilename = bundle.unity_metadata?.recommended_filename;
+        const codeFilename = typeof recommendedFilename === "string" && /^[A-Za-z0-9_-]+\.cs$/.test(recommendedFilename)
+          ? recommendedFilename
+          : `${generationId}-unity-controller.cs`;
         const downloads = {
           blueprint: { filename: `${generationId}-blueprint.json`, mime: "application/json;charset=utf-8", content: formatJson(bundle.blueprint) },
-          code: { filename: bundle.unity_metadata?.recommended_filename || `${generationId}-unity-controller.cs`, mime: "text/plain;charset=utf-8", content: stripCodeFence(bundle.code || codeOutput.textContent) },
-          qa: { filename: `${generationId}-qa-report.json`, mime: "application/json;charset=utf-8", content: formatJson(bundle.qa_report || qaOutput.textContent) },
-          bonus: { filename: `${generationId}-bonus-dialogues.json`, mime: "application/json;charset=utf-8", content: formatJson(bundle.bonus_assets || bonusOutput.textContent) },
+          code: { filename: codeFilename, mime: "text/plain;charset=utf-8", content: stripCodeFence(bundle.code) },
+          qa: { filename: `${generationId}-qa-report.json`, mime: "application/json;charset=utf-8", content: JSON.stringify(bundle.qa_report, null, 2) },
+          bonus: { filename: `${generationId}-bonus-dialogues.json`, mime: "application/json;charset=utf-8", content: formatJson(bundle.bonus_assets) },
           bundle: { filename: `${generationId}-generation-bundle.json`, mime: "application/json;charset=utf-8", content: JSON.stringify(bundle, null, 2) }
         };
         const selected = downloads[target] || downloads.bundle;
         trackEvent(target === "bundle" ? "bundle_downloaded" : "asset_downloaded", { target });
         downloadBlob(selected.filename, selected.content, selected.mime);
+        setAppStatus("선택한 결과를 다운로드했습니다.", "success");
       }
 
       function downloadBundle() {
-        const previous = downloadTarget.value;
-        downloadTarget.value = "bundle";
-        downloadSelectedOutput();
-        downloadTarget.value = previous;
+        downloadSelectedOutput("bundle");
       }
 
       function openBundleFile(file) {
+        bundleUploadInput.value = "";
         if (!file) return;
+        if (generationActive) {
+          setAppStatus("현재 생성을 마친 뒤 bundle을 여세요.", "warning");
+          return;
+        }
+        if (file.size > 10 * 1024 * 1024) {
+          setAppStatus("Bundle은 10 MiB 이하 파일만 열 수 있습니다.", "error");
+          return;
+        }
         const reader = new FileReader();
+        reader.addEventListener("error", () => {
+          setAppStatus("Bundle 파일을 읽지 못했습니다.", "error");
+        });
         reader.addEventListener("load", () => {
           try {
-            const payload = JSON.parse(reader.result);
+            const payload = normalizeGenerationBundle(JSON.parse(String(reader.result)));
             renderPayload(payload);
-            statusText.textContent = "JSON bundle을 열었습니다";
+            setAppStatus("JSON bundle을 열었습니다.", "success");
             trackEvent("bundle_uploaded");
             switchAppTab("result");
+            if (window.matchMedia("(max-width: 767px)").matches) resultHeading.focus({ preventScroll: true });
           } catch (error) {
-            statusText.textContent = `Bundle 열기 오류: ${error.message}`;
+            setAppStatus(`Bundle 열기 오류: ${error.message}`, "error");
           }
         });
         reader.readAsText(file);
       }
 
-      function resetDashboard() {
-        clearInterval(pollId);
-        conceptInput.value = "";
-        clientApiKeyInput.value = "";
-        templateSelect.value = "";
-        updateCharCount();
-        statusText.textContent = "백엔드 연결 대기 중";
-        jobText.textContent = "대기 중";
-        setConnection("대기", "warn");
-        blueprintOutput.textContent = "생성 결과가 여기에 JSON 코드 블록으로 표시됩니다.";
-        codeOutput.textContent = "생성 결과가 여기에 C# 코드 블록으로 표시됩니다.";
-        qaOutput.textContent = "QA 결과가 여기에 표시됩니다.";
-        bonusOutput.textContent = "보너스 대사가 여기에 표시됩니다.";
-        renderLogs(["대기"]);
-        updateSteps("", []);
+      function clearResultView(loading = false) {
+        currentPayload = null;
+        blueprintOutput.textContent = loading ? "응답 대기 중..." : "생성 결과가 여기에 JSON 코드 블록으로 표시됩니다.";
+        codeOutput.textContent = loading ? "응답 대기 중..." : "생성 결과가 여기에 C# 코드 블록으로 표시됩니다.";
+        qaOutput.textContent = loading ? "QA 대기 중..." : "QA 결과가 여기에 표시됩니다.";
+        bonusOutput.textContent = loading ? "응답 대기 중..." : "보너스 대사가 여기에 표시됩니다.";
+        jobText.textContent = loading ? "QUEUED / queued" : "대기 중";
+        renderLogs([loading ? "작업 시작" : "대기"]);
+        updateSteps(loading ? "design" : "", []);
         npcName.textContent = "생성된 NPC 없음";
         factionName.textContent = "-";
         stateCount.textContent = "0";
@@ -835,12 +995,46 @@
         qaStatusText.textContent = "-";
         issueCountText.textContent = "0 critical / 0 total";
         unityFileText.textContent = "-";
-        validationBadge.textContent = "IDLE";
-        validationBadge.className = "rounded-md border border-line bg-void/80 px-3 py-1 text-xs text-slate-400";
+        validationBadge.textContent = loading ? "RUNNING" : "IDLE";
+        validationBadge.className = loading
+          ? "rounded-md border border-cyan/40 bg-cyan/10 px-3 py-1 text-xs text-cyan"
+          : "rounded-md border border-line bg-void/80 px-3 py-1 text-xs text-slate-400";
         tagList.innerHTML = '<span class="rounded-md border border-line bg-panelSoft px-2 py-1 text-xs text-slate-400">태그 대기 중</span>';
         elapsedTime.textContent = "0.0s";
-        currentPayload = null;
-        checkBackendHealth();
+        updateResultControls();
+      }
+
+      function cancelActiveGeneration() {
+        const wasActive = generationActive;
+        runGeneration += 1;
+        clearTimeout(pollTimeoutId);
+        pollTimeoutId = null;
+        if (activeRunController) activeRunController.abort();
+        activeRunController = null;
+        generationActive = false;
+        stopTimer();
+        generateButton.disabled = false;
+        generateLabel.textContent = "생성";
+        updateResultControls();
+        return wasActive;
+      }
+
+      function resetDashboard() {
+        const serverJobMayContinue = cancelActiveGeneration();
+        historyLoadSequence += 1;
+        conceptInput.value = "";
+        clientApiKeyInput.value = "";
+        templateSelect.value = "";
+        bundleUploadInput.value = "";
+        updateCharCount();
+        clearResultView();
+        setConnection(serverJobMayContinue ? "중단" : "대기", "warn");
+        switchAppTab("compose");
+        if (serverJobMayContinue) {
+          setAppStatus("화면 추적을 초기화했습니다. 이미 접수된 서버 작업은 계속될 수 있습니다.", "warning");
+        } else {
+          void checkBackendHealth();
+        }
       }
 
       conceptInput.addEventListener("input", updateCharCount);

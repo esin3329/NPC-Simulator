@@ -1,10 +1,19 @@
 # NPC Simulator Test Report
 
-Date: 2026-05-30
+Date: 2026-10-09
 
-## Summary
+## Latest implementation verification
 
-NPC Simulator was tested at the FastAPI/API layer, orchestration layer, QA validation layer, static frontend script layer, and live Gemini end-to-end generation path. The app starts on the default port `8000`, serves the dashboard, validates bad API requests, exposes storage/API-key health status, passes the automated regression suite, and successfully generated a live NPC bundle.
+- `python -m unittest discover -s tests -v`: 31 tests passed; no live Gemini request was made.
+- Job lifecycle coverage verifies completed-job recovery from saved bundles, interrupted-job failure on restart, memory/disk retention cleanup, and client API-key redaction in failure state.
+- API regression coverage verifies request-body 413 limits, session cookie ownership, private no-store responses, shared sync/async concurrency, per-session rate limits, and `Retry-After`.
+- Live Uvicorn HTTP smoke: `GET /` and `/api/v1/health` returned 200; session cookie flags and API `private, no-store` were present; history returned 200; missing model key returned 503; a 1,500-byte request against a 1,024-byte cap returned 413.
+- Browser smoke on the live FastAPI dashboard: missing-key health was shown; submitting a prompt returned the expected configuration error, cleared stale `RUNNING`/stage indicators, marked `FAILED`, and restored idle output placeholders. Earlier 390 CSS-pixel smoke covered bundle import/rejection, download contents, and reset cancellation behavior.
+- QA remains static: Unity compilation and game runtime were not exercised. Cloud Run configuration was documented, not deployed; instance-based CPU/minimum instances reduce background-job risk but do not guarantee durability.
+
+## Historical report (2026-05-30)
+
+The claims below describe the earlier product check and do not establish Unity compilation, game runtime behavior, current UI reliability, or public-deployment security.
 
 ## Verified Behavior
 
@@ -78,14 +87,10 @@ With a configured local `.env` key, the final live test returned:
 - Assets: blueprint generated, Unity C# generated, 10 bonus dialogues generated
 - Storage: generation saved under `outputs/generations/` and listed by `GET /api/v1/generations`
 
-## Remaining Risk
-
-- No required verification gap remains for the tested local product path.
-- Operational risks remain around synchronous model latency and local container filesystem persistence.
-
 ## Improvement Backlog
 
-- Add request timeout/progress handling around Gemini calls. The successful live run took about 128 seconds, which is long for a synchronous request.
-- Add structured logging for `generation_id`, final status, latency, and model call count.
-- Consider a persistent store or Cloud Storage integration for `outputs/generations/` in production.
-- Add a lightweight browser-based smoke test for the dashboard after choosing a frontend test tool.
+- Durable background execution and multi-instance job/result recovery require Cloud Tasks plus shared durable storage; the current executor and `.jobs/` files are process/local-filesystem best effort.
+- Cookie-session rate limits are bypassable and process-local, not account quotas or hard spend limits. Public deployments using a server Gemini key need real authentication and provider/cloud budget controls.
+- Run a live Gemini smoke with a controlled test credential after deployment; no live model call was made during this verification.
+- Compile generated C# in a representative Unity project and exercise runtime dialogue/state transitions.
+- Add explicit model-call timeouts and structured operational logging for generation ID, status, latency, and model-call count.
