@@ -1,7 +1,6 @@
 import itertools
 import json
 import unittest
-from unittest.mock import patch
 
 from npcdoc.ids import assign_loc_keys
 from npcdoc.models import Condition, NpcDocument, WorldSpec
@@ -436,20 +435,42 @@ class SimulationTests(unittest.TestCase):
                     {"action": "set_variable", "key": "player.reputation", "value": str(position * 2 + value)}
                 ]
 
-        with patch.object(simulate_module, "MAX_CONFIGURATIONS", 100):
-            result = self.run_simulation(data)
+        result = self.run_simulation(data, max_configurations=100)
 
         self.assertFalse(result["truncated"])
         self.assertEqual(result["path_count"], 2**40)
 
     def test_exploration_limit_reports_truncation_without_partial_counts(self):
-        with patch.object(simulate_module, "MAX_CONFIGURATIONS", 5):
-            result = self.run_simulation(self.diamond_chain(20))
+        result = self.run_simulation(self.diamond_chain(20), max_configurations=5)
 
         self.assertTrue(result["truncated"])
         self.assertIsNone(result["path_count"])
         self.assertIsNone(result["max_depth"])
         self.assertEqual(len(result["visited_nodes"]), 5)
+
+    def test_default_limits_and_the_option_evaluation_limit(self):
+        self.assertEqual((simulate_module.MAX_CONFIGURATIONS, simulate_module.MAX_TRANSITIONS), (10_000, 100_000))
+
+        limited = self.run_simulation(self.diamond_chain(20), max_transitions=6)
+
+        self.assertTrue(limited["truncated"])
+        self.assertFalse(self.run_simulation(self.diamond_chain(20))["truncated"])
+        for limits in ({"max_configurations": 0}, {"max_transitions": 0}):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                self.run_simulation(npc_data(), **limits)
+
+    def test_report_passes_limits_to_every_simulation_but_checks_stay_complete(self):
+        data = self.diamond_chain(20)
+        report = validate_npc(
+            data, world_spec_data(), scenarios=[{"name": "again", "variables": {}}], max_configurations=3
+        )
+
+        self.assertEqual([item["truncated"] for item in report["simulation"]], [True, True])
+        self.assertEqual(report["issues"], [])
+
+        data["nodes"].append(node("orphan", is_end=True))
+        report = validate_npc(data, world_spec_data(), max_transitions=1)
+        self.assertEqual(codes(report), ["unreachable_node"])
 
 
 if __name__ == "__main__":

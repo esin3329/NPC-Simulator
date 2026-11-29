@@ -13,7 +13,7 @@ from validation.rules import (
     check_openable,
     check_references,
 )
-from validation.simulate import simulate
+from validation.simulate import MAX_CONFIGURATIONS, MAX_TRANSITIONS, simulate
 
 
 _SEVERITIES = ("critical", "major", "minor")
@@ -56,12 +56,17 @@ def validate_npc(
     scenarios: list[dict] | None = None,
     notes: list[Finding] | None = None,
     attempt: int = 1,
+    max_configurations: int = MAX_CONFIGURATIONS,
+    max_transitions: int = MAX_TRANSITIONS,
 ) -> dict:
     """Validate raw data (or models) and always return a report. `scenarios` are optional
     variable presets, {"name": str, "variables": {key: str}}, simulated after the defaults.
 
     `notes` are "info" findings such as auto_set_state from normalize_state_transitions.
     They are listed under "info" and never affect the status or score.
+
+    `max_configurations` and `max_transitions` limit each simulation; lower them where the
+    answer must be quick. Schema, reference, graph and rule checks are always complete.
 
     Reference checks run apart from parsing, so one report lists reference and graph
     problems together."""
@@ -78,7 +83,8 @@ def validate_npc(
         openable, warnings = check_openable(parsed, spec)
         tree_findings = check_graph(parsed, max_depth) + check_endings(parsed) + openable
         findings += reference_findings + tree_findings + check_lint(parsed, max_line_length)
-        simulations.append(simulate(parsed, spec))
+        limits = {"max_configurations": max_configurations, "max_transitions": max_transitions}
+        simulations.append(simulate(parsed, spec, **limits))
         for position, scenario in enumerate(scenarios or [], start=1):
             simulations.append(
                 simulate(
@@ -86,6 +92,7 @@ def validate_npc(
                     spec,
                     variables=scenario.get("variables"),
                     name=str(scenario.get("name") or f"scenario_{position}"),
+                    **limits,
                 )
             )
 

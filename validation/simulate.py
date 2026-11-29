@@ -37,9 +37,17 @@ def simulate(
     world_spec: WorldSpec,
     variables: dict[str, str] | None = None,
     name: str = "default",
+    max_configurations: int = MAX_CONFIGURATIONS,
+    max_transitions: int = MAX_TRANSITIONS,
 ) -> dict:
     """Explore every path with the WorldSpec defaults, overridden by `variables` (strings,
-    like condition values)."""
+    like condition values).
+
+    Exploration stops, with truncated set, after `max_configurations` states or
+    `max_transitions` option evaluations. The second is checked between states, so it can be
+    passed by the options of one node."""
+    if max_configurations < 1 or max_transitions < 1:
+        raise ValueError("simulation limits must be at least 1")
     nodes = document.node_map()
     if document.root_node not in nodes:
         return _skipped(name, "the root node does not exist")
@@ -137,7 +145,7 @@ def simulate(
         configuration, found, remaining = stack[-1]
         pending = next((child for child in remaining if child not in totals), None)
         if pending is not None:
-            if expanded >= MAX_CONFIGURATIONS or transition_count >= MAX_TRANSITIONS:
+            if expanded >= max_configurations or transition_count >= max_transitions:
                 result["truncated"] = True
                 break
             expanded += 1
