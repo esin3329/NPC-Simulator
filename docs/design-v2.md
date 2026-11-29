@@ -370,7 +370,7 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 | `POST /validate` | 분당 30회 | 2MB 문서는 약 0.4초 |
 | `POST /imports` | 시간당 10회 | 변환·복원과 다른 NPC 재검증 포함 |
 | `PUT world-spec` | 분당 10회 | 프로젝트의 모든 NPC를 다시 검증함 |
-| `GET /exports/unity.zip` (T9) | 시간당 30회 | CPU 동시 실행 상한 적용, 동기 응답 240초 상한 |
+| `GET /exports/unity.zip` (T9) | 시간당 30회 | CPU 동시 실행 상한 적용(별도 타임아웃 없음: LLM 호출이 없고 실측 몇 초. job 방식으로 바꿀 때 타임아웃을 함께 넣는다) |
 | `POST /edits` (2단계) | 분당 60회 | |
 | GET 조회 | 한도 없음 | 검증 리포트는 캐시에서 준다(아래). 캐시가 없을 때만 CPU 상한을 적용 |
 
@@ -383,6 +383,9 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
   - World Spec이 새 리비전으로 바뀌면 키가 달라지므로 다시 계산한다.
 - **계산 시점:** 리비전을 쓸 때(생성, 가져오기, 복원, 2단계 편집) 계산해 리비전과 함께 저장한다. World Spec 변경 뒤 처음 GET하거나 `VALIDATOR_VERSION`이 올라간 뒤처럼 캐시가 없으면 GET에서 계산해 저장한다. 이때만 CPU 동시 실행 상한(`V2_MAX_CPU_TASKS`)을 거치고, 상한에 걸리면 503 + `Retry-After`를 낸다.
 - **보관 위치:** 리비전과 같은 저장소(파일 모드는 리비전 옆 파일, 메모리 모드는 메모리)에 둔다. 리포트는 문서보다 훨씬 작지만, owner 저장 총량에 포함해 센다.
+- **캐시는 언제든 버릴 수 있다(확정, `540894e`):** 문서를 저장할 자리가 모자라면 캐시부터 지운다. 캐시 때문에 저장이나 번들 복원이 413이 나면 안 되기 때문이다. 지운 캐시는 다음 GET에서 다시 계산된다(CPU 상한 경로).
+  - 계산은 쓰기 잠금 밖에서 한다.
+  - `PUT world-spec`이 하는 다른 NPC 재검증은 빠른 상한(시뮬레이션 1,000)을 쓰므로 그 결과는 캐시하지 않는다. 전체 리포트는 각 NPC의 첫 GET에서 계산해 캐시한다.
 - `import_losses`는 캐시된 리포트에 합치지 않는다. 응답을 조립할 때 리비전 메타데이터에서 붙인다(1.3.3). 손실이 해소되어도 캐시를 무효로 만들 필요가 없다.
 - 효과: GET 반복으로 CPU를 점유할 수 없다. 2MB 문서 조회도 디스크나 메모리에서 읽기만 한다.
 
@@ -425,6 +428,11 @@ npcsim-{project_id}-{yyyyMMdd-HHmmss}.zip          ← Unity 프로젝트 루트
   - README에 "Unity 프로젝트 경로는 짧게(100자 이하 권장)"를 적는다.
   - export는 상대 경로가 160자를 넘는 파일이 있으면 409로 거부한다(상한 변경에 대비한 방어선).
   - v1 변환과 복원에서 길이를 넘는 id는 앞부분 + `_` + sha256 앞 8자리로 줄이고 경고한다.
+  - **확정(`540894e`):** 자동으로 고쳐 쓰는 것은 **v1 변환과 복원에서 길이가 넘을 때뿐**이다.
+    - 요청에서 직접 지정한 id(`?npc_id=`, 프로젝트 생성 본문)는 고쳐 쓰지 않고 422를 낸다. 사용자가 고른 이름을 서버가 바꾸면 안 되기 때문이다.
+    - 복원에서도 예약어나 대소문자 충돌은 422다. v2 번들은 이미 이 규칙 아래에서 만들어졌으므로, 걸린다면 비정상 데이터로 본다.
+    - v1 변환에서만 예약어에 `_npc` 접미사를 붙인다. v1 이름은 사용자가 고칠 기회가 없었기 때문이다.
+  - **배포 전 데이터 비호환:** 상한을 줄이기 전(`540894e` 이전)에 이 브랜치로 저장한 48자/64자 초과 데이터는 읽을 수 없다. 아직 배포 전이므로 마이그레이션은 하지 않는다. 로컬 `outputs/` 데이터는 지우고 다시 만든다.
 - **에셋 이름:** Unity는 임포트한 메인 에셋 이름을 파일 이름(`guard_kim.npc`)으로 덮어쓴다. 게임 코드와 README 예제는 에셋 이름 대신 `NpcDefinition`의 `npc_id` 필드를 쓰도록 안내한다.
 - **WorldSpec 찾기:** 임포터는 NPC 파일이 있는 폴더부터 위로 올라가며 처음 찾은 `*.npcworld.json`(같은 폴더에 여럿이면 이름순 첫 번째)을 쓴다. 그래서 프로젝트 폴더마다 정확히 하나의 `WorldSpec.npcworld.json`을 두고, `Assets/NpcSim/` 바로 아래에는 두지 않는다. 이 규칙도 README에 적는다. 이 레이아웃이면 여러 프로젝트를 한 Unity 프로젝트에 함께 넣어도 섞이지 않는다.
 - **씬 파일은 넣지 않는다.** 직렬화 형식이 Unity 버전마다 다르다. 샘플 UI도 런타임 패키지 샘플처럼 코드로 만든다.
@@ -653,7 +661,25 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | **T9** | Unity zip export | ★`export/unity_zip.py`, ★`export/templates/README.md.tmpl`, ★`export/templates/NpcSimIds.g.cs.tmpl`(1단계에서는 비활성 옵션) | T1, T4 | 3.1의 구조를 따른다: manifest(파일 해시, `runtime_version` 범위), WorldSpec/NPC JSON, `strings.ko.csv`, validation 리포트. `.meta`는 넣지 않는다. 같은 입력이면 manifest의 시각 외에 바이트가 같음을 테스트. 다시 export해도 경로가 같음을 테스트 |
 | **T10** | Unity 런타임 패키지 0.1 | ★`unity/com.npcsim.runtime/` (`package.json`, `Runtime/NpcController.cs`, `NpcDefinition.cs`, `WorldSpecAsset.cs`, `Conditions/`, `Actions/`, `Variables/`, `Editor/NpcJsonImporter.cs`, `Tests/Runtime/`, `Samples~/BasicDialogue/`) | T1 (JSON 계약만) | 3.3 API를 구현한다. ScriptedImporter가 `*.npc.json`과 `*.npcworld.json`을 임포트한다. PlayMode 테스트: 대화 진행, 조건 분기, `set_state`, 변수 효과, 지원하지 않는 `schema_version` 거부. 샘플 씬에 uGUI 대화창 |
 | **T11** | Unity CI | ★`.github/workflows/unity-runtime.yml` (game-ci) | T10, **사용자 Unity 라이선스 secret** | Unity 2022.3 LTS와 Unity 6에서 컴파일 경고 0, PlayMode 테스트 통과. T9 export 샘플을 임포트하는 테스트 포함. 태그 `runtime-v*`를 push하면 `.tgz` 아티팩트를 만든다 |
-| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8 | 프로젝트와 World Spec 입력, NPC 생성과 진행 상태, 검증 리포트, zip 다운로드. **삭제 확인 대화상자**("되돌릴 수 없음, 먼저 번들을 내려받으세요"), **번들 다운로드·복원**과 복원 후 "N개 NPC 확인 필요" 표시, `import_losses` 표시, 메모리 모드 배너. v1 화면은 유지. 수동 테스트 체크리스트를 `TEST_REPORT.md`에 추가 |
+| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8, T9 | 아래 **T12 화면 목록과 완료 기준** 참고. NPC 생성 화면(T2/T6)은 Gemini 키 실측 이후 T12b로 분리 |
+
+**T12 화면 목록 (1단계, 생성 제외)**
+1. **프로젝트 목록과 생성:** 이름과 `project_id`(48자, 예약어와 형식 검사를 즉시 표시), World Spec JSON 편집(PUT world-spec, `If-Match` 충돌 시 다시 불러오기 안내)
+2. **NPC 목록:** `npc_id`, 표시 이름, readiness 배지(READY / NEEDS_REVIEW / FAILED), `import_losses` 수, 최신 리비전 시각
+3. **NPC 상세와 검증 리포트:** 심각도별 이슈와 위치, 경고와 info 구분, 시뮬레이션 요약(경로 수, 최장 깊이, `truncated` 표시), `import_losses` 목록(원래 조건과 사유), 문서 JSON 보기
+4. **v1 가져오기:** v1 full bundle 업로드 → 변환 경고와 손실 표시 → 결과 NPC로 이동
+5. **번들:** 다운로드, 그리고 새 프로젝트로 복원. 복원 후 "N개 NPC 확인 필요"를 표시하고 실패 NPC로 바로 가는 링크를 둔다
+6. **Unity export:** `include_runtime`, `include_failed` 선택, 빠질 FAILED NPC 미리 보기, zip 다운로드
+7. **삭제:** 프로젝트와 NPC 삭제 확인 대화상자("되돌릴 수 없음, 먼저 번들을 내려받으세요"와 번들 다운로드 버튼). 200 응답 본문의 삭제 개수를 표시
+8. **공통:** 메모리 모드 배너(health `v2_storage: memory`), 409·413·422·429·503 오류를 사람이 읽을 수 있는 문장으로 표시(`Retry-After` 반영)
+
+**T12 완료 기준**
+- [ ] 위 8개 화면이 v2 API만으로 동작한다. 서버 코드를 바꿀 필요가 없다(필요하면 별도 작업으로 보고)
+- [ ] v1 화면과 v1 회귀 테스트가 그대로다
+- [ ] 수동 시나리오가 memory와 file 두 모드에서 통과한다: v1 번들 가져오기 → 손실 확인 → 번들 다운로드 → 프로젝트 삭제 → 복원 → export zip 다운로드
+- [ ] 이 시나리오의 체크리스트와 결과를 `TEST_REPORT.md`에 기록한다
+- [ ] 키보드만으로 주요 흐름을 조작할 수 있고, 오류와 배너는 스크린 리더가 읽을 수 있다(`role="alert"`/`status`)
+- [ ] 사용자 Gemini 키 입력 UI는 이 탭에 추가하지 않는다(T12b)
 | **T13** | 측정: v1 vs v2 | ★`scripts/bench_v1_v2.py`, ★`docs/poc/bench-v1-v2.md` | T6, T11 | 같은 컨셉 20개로 v1 C#의 Unity 컴파일 성공률(T11 CI 프로젝트에서 일괄 컴파일)과 v2의 검증 `READY` 비율·임포트 성공률을 잰다. 생성 1회의 LLM 호출 수, 토큰, 비용 추정을 기록한다(D4 입력) |
 | **T14** | 문서 | `README.md`, ★`unity/com.npcsim.runtime/README.md`, `docs/design-v2.md` | T8~T11 | 설치(git URL), 10분 퀵스타트, v1 deprecated 일정. 1단계 완료 기준(4절)을 체크한 결과를 기록 |
 
