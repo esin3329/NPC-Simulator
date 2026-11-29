@@ -1,0 +1,114 @@
+"""Validation report, field-compatible with the v1 QA report that the dashboard reads."""
+
+from typing import Any
+
+from pydantic import ValidationError
+
+from npcdoc.models import NpcDocument, WorldSpec
+from validation.graph import Finding, check_graph
+from validation.rules import (
+    DEFAULT_MAX_LINE_LENGTH,
+    check_endings,
+    check_lint,
+    check_openable,
+    check_references,
+)
+from validation.simulate import simulate
+
+
+_SEVERITIES = ("critical", "major", "minor")
+_SCORE_PENALTY = {"critical": 35, "major": 15, "minor": 5}
+_MAX_SCHEMA_ERRORS = 100
+
+
+def _text(finding: Finding) -> str:
+    return f"{finding.location}: {finding.message}"
+
+
+def _schema_findings(error: ValidationError, source: str) -> list[Finding]:
+    return [
+        Finding(
+            "critical",
+            "schema_error",
+            ".".join([source, *(str(part) for part in item["loc"])]),
+            item["msg"],
+        )
+        for item in error.errors()[:_MAX_SCHEMA_ERRORS]
+    ]
+
+
+def _parse(model, data: Any, source: str) -> tuple[Any, list[Finding]]:
+    try:
+        # Accept an instance too, but validate its current contents (it may have been edited).
+        if isinstance(data, model):
+            data = data.model_dump()
+        return model.model_validate(data), []
+    except ValidationError as exc:
+        return None, _schema_findings(exc, source)
+
+
+def validate_npc(
+    document: Any,
+    world_spec: Any,
+    *,
+    max_depth: int | None = None,
+    max_line_length: int = DEFAULT_MAX_LINE_LENGTH,
+    scenarios: list[dict] | None = None,
+    attempt: int = 1,
+) -> dict:
+    """Validate raw data (or models) and always return a report. `scenarios` are optional
+    variable presets, {"name": str, "variables": {key: str}}, simulated after the defaults.
+
+    Reference checks run apart from parsing, so one report lists reference and graph
+    problems together."""
+    spec, findings = _parse(WorldSpec, world_spec, "world_spec")
+    parsed, document_findings = _parse(NpcDocument, document, "npc")
+    findings = findings + document_findings
+    schema_valid = not findings
+    warnings: list[Finding] = []
+    simulations: list[dict] = []
+    tree_findings: list[Finding] = []
+
+    if parsed is not None and spec is not None:
+        reference_findings = check_references(parsed, spec)
+        openable, warnings = check_openable(parsed, spec)
+        tree_findings = check_graph(parsed, max_depth) + check_endings(parsed) + openable
+        findings += reference_findings + tree_findings + check_lint(parsed, max_line_length)
+        simulations.append(simulate(parsed, spec))
+        for position, scenario in enumerate(scenarios or [], start=1):
+            simulations.append(
+                simulate(
+                    parsed,
+                    spec,
+                    variables=scenario.get("variables"),
+                    name=str(scenario.get("name") or f"scenario_{position}"),
+                )
+            )
+
+    grouped = {
+        severity: [_text(item) for item in findings if item.severity == severity] for severity in _SEVERITIES
+    }
+    score = 100 - sum(_SCORE_PENALTY[severity] * len(grouped[severity]) for severity in _SEVERITIES)
+    if grouped["critical"]:
+        readiness = "FAILED"
+    elif findings:
+        readiness = "NEEDS_REVIEW"
+    else:
+        readiness = "READY"
+
+    return {
+        "agent": "validator",
+        "attempt": attempt,
+        "status": "PASSED" if not findings else "FAILED",
+        "issue_count": len(findings),
+        "issues": [_text(item) for item in findings],
+        "issue_details": [item._asdict() for item in findings],
+        "warnings": [_text(item) for item in warnings],
+        "overall_score": max(0, score),
+        "schema_valid": schema_valid,
+        "dialogue_tree_valid": parsed is not None and spec is not None and not tree_findings,
+        "production_readiness": readiness,
+        "issues_by_severity": grouped,
+        "validation_level": "DETERMINISTIC_DATA",
+        "simulation": simulations,
+    }
