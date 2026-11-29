@@ -19,13 +19,16 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from npcdoc.ids import assign_ids, assign_loc_keys, normalize_id
+from npcdoc.ids import assign_ids, assign_loc_keys, is_windows_reserved, normalize_id, shorten_id
 from npcdoc.losses import ImportLoss
 from npcdoc.models import (
     END_NODE_TEXT,
+    ID_PATTERN,
     MAX_EFFECTS,
     MAX_NODES,
     MAX_OPTIONS_PER_NODE,
+    NPC_ID_MAX,
+    PROJECT_ID_MAX,
     ORDERING_OPERATORS,
     VARIABLE_KEY_PATTERN,
     NpcDocument,
@@ -520,6 +523,22 @@ def _import_losses(document: NpcDocument, order: list[str], log: _Log) -> list[I
     return losses
 
 
+def _file_name_id(kind: str, identifier: str, max_length: int, others, log: _Log) -> str:
+    """Make a derived project_id or npc_id usable as a file name (design-v2.md 3.1)."""
+    result = shorten_id(identifier, max_length)
+    if result != identifier:
+        log.warn(f"shortened {kind} '{identifier}' to '{result}' (limit {max_length} characters)")
+    taken = {other.lower(): other for other in others}
+    while is_windows_reserved(result) or taken.get(result.lower(), result) != result:
+        renamed = shorten_id(f"{result}_npc", max_length)
+        log.warn(
+            f"renamed {kind} '{result}' to '{renamed}': it is reserved on Windows or differs from "
+            "an existing id only in letter case"
+        )
+        result = renamed
+    return result
+
+
 # --- Conversion ------------------------------------------------------------------------
 
 
@@ -529,10 +548,15 @@ def convert_v1(
     world_spec: WorldSpec | None = None,
     project_id: str = DEFAULT_PROJECT_ID,
     npc_id: str | None = None,
+    existing_npc_ids: tuple[str, ...] | list[str] = (),
 ) -> Conversion:
     """Convert a v1 bundle or blueprint (dict or JSON text). With `world_spec`, the NPC is
     converted into that project and the returned spec is it plus whatever the NPC needs
     (see report["conversion"]["added_to_world_spec"]); existing variable types are kept.
+
+    A derived npc_id or project_id that cannot be a file name (too long, reserved on Windows,
+    or equal to one of `existing_npc_ids` except for case) is renamed with a warning. An
+    explicit `npc_id` is used as given.
 
     The report may still list problems the converter does not repair, such as cycles. Raises
     ConversionError when no valid v2 document can be built."""
@@ -547,11 +571,17 @@ def convert_v1(
     new_variables, converted, dropped = _apply_conditions(nodes, order, collected, types, world_spec, log)
 
     system_name = _text(profile.get("system_name"))
+    if not npc_id:
+        npc_id = _file_name_id(
+            "npc_id", normalize_id(system_name or "npc", "npc"), NPC_ID_MAX, existing_npc_ids, log
+        )
+    if world_spec is None and re.fullmatch(ID_PATTERN, project_id):
+        project_id = _file_name_id("project_id", project_id, PROJECT_ID_MAX, (), log)
     faction = _text(profile.get("faction"))
     tags = profile.get("personality_tags")
     raw = {
         "schema_version": "2.0",
-        "npc_id": npc_id or normalize_id(system_name or "npc", "npc"),
+        "npc_id": npc_id,
         "profile": {
             "system_name": system_name,
             "display_name": _text(profile.get("display_name")),

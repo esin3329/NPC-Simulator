@@ -120,6 +120,25 @@ class V2ApiTests(V2ApiTestCase):
             self.assertEqual(set(body), {"deleted", "irreversible", "message"})
             self.assertTrue(body["irreversible"])
 
+    def test_names_that_cannot_be_files_are_422_and_long_ids_are_shortened_on_restore(self):
+        pid, imported = self.imported()
+        url = f"/api/v2/projects/{pid}/imports"
+        for bad in ("con", imported["npc_id"].upper()):
+            response = self.client.post(f"{url}?npc_id={bad}", json=v1_bundle())
+            self.assertEqual(response.status_code, 422, (bad, response.text))
+        bundle = self.client.get(f"/api/v2/projects/{pid}/bundle").json()
+        self.assertEqual(self.client.post("/api/v2/projects/aux/imports", json=bundle).status_code, 422)
+        bundle["npcs"][0]["document"]["npc_id"] = "n" * 100
+
+        restored = self.client.post(f"/api/v2/projects/{'q' * 60}/imports", json=bundle)
+
+        self.assertEqual(restored.status_code, 201, restored.text)
+        body = restored.json()
+        project_id, npc_id = body["project"]["project_id"], body["npcs"][0]["npc_id"]
+        self.assertEqual((len(project_id), len(npc_id)), (48, 64))
+        self.assertEqual(len(body["warnings"]), 2)
+        self.assertEqual(self.client.get(f"/api/v2/projects/{project_id}/npcs/{npc_id}").status_code, 200)
+
     def test_if_match_uses_strong_comparison_lists_and_wildcard(self):
         pid = self.create_project()
         url = f"/api/v2/projects/{pid}/world-spec"

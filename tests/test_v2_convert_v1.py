@@ -593,6 +593,41 @@ class IntoExistingProjectTests(unittest.TestCase):
             convert_v1(sample(), world_spec=base)
 
 
+class FileNameConversionTests(unittest.TestCase):
+    @staticmethod
+    def named(system_name):
+        blueprint = sample()
+        blueprint["npc_profile"]["system_name"] = system_name
+        return blueprint
+
+    def assert_renamed(self, result, expected):
+        self.assertEqual(result.document.npc_id, expected)
+        self.assertEqual(result.document.nodes[0].loc_key, f"npc.{expected}.root")
+        self.assertTrue(any("npc_id" in warning for warning in result.report["warnings"]))
+        self.assertEqual(result.report["production_readiness"], "READY")
+
+    def test_reserved_and_case_colliding_names_get_a_suffix(self):
+        self.assert_renamed(convert_v1(self.named("con")), "con_npc")
+        self.assert_renamed(convert_v1(self.named("Guard"), existing_npc_ids=["guard"]), "Guard_npc")
+        self.assert_renamed(
+            convert_v1(self.named("Guard"), existing_npc_ids=["guard", "GUARD_NPC"]), "Guard_npc_npc"
+        )
+        # The same id is not renamed: creating it again is a conflict the caller must see.
+        self.assertEqual(convert_v1(self.named("guard"), existing_npc_ids=["guard"]).document.npc_id, "guard")
+
+    def test_long_names_are_shortened(self):
+        result = convert_v1(self.named("x" * 120), project_id="p" * 90)
+
+        self.assertEqual(len(result.document.npc_id), 64)
+        self.assertEqual(len(result.world_spec.project_id), 48)
+        self.assertEqual(len([w for w in result.report["warnings"] if w.startswith("shortened")]), 2)
+
+    def test_an_explicit_npc_id_is_not_rewritten(self):
+        self.assertEqual(convert_v1(sample(), npc_id="con").document.npc_id, "con")
+        with self.assertRaises(ConversionError):
+            convert_v1(sample(), npc_id="n" * 65)
+
+
 class BadInputTests(unittest.TestCase):
     def test_unpaired_surrogates_never_reach_messages(self):
         surrogate = chr(0xD800)

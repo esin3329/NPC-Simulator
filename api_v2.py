@@ -27,8 +27,16 @@ from api_limits import CPU_RETRY_AFTER_SECONDS, env_int
 from export.runtime_package import RuntimePackageError
 from export.unity_zip import ExportNameError, build_unity_export
 from npcdoc.convert_v1 import ConversionError, convert_v1
+from npcdoc.ids import shorten_id
 from npcdoc.losses import ImportLoss
-from npcdoc.models import ID_PATTERN, NpcDocument, WorldSpec, find_reference_problems
+from npcdoc.models import (
+    ID_PATTERN,
+    NPC_ID_MAX,
+    PROJECT_ID_MAX,
+    NpcDocument,
+    WorldSpec,
+    find_reference_problems,
+)
 from storage.documents import (
     FILE_POLICY,
     MEMORY_POLICY,
@@ -574,11 +582,28 @@ def validate(body: Any = Body(...)):
     return validate_npc(data.npc_document, data.world_spec, max_depth=data.max_depth)
 
 
+def _fit_id(kind: str, identifier: Any, max_length: int, warnings: list[str]) -> Any:
+    """Shorten an over-long but otherwise valid id; anything else is left for validation."""
+    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_]+", identifier):
+        return identifier
+    result = shorten_id(identifier, max_length)
+    if result != identifier:
+        warnings.append(f"shortened {kind} '{identifier}' to '{result}' (limit {max_length} characters)")
+    return result
+
+
 def _restore_bundle(request: Request, project_id: str, body: dict) -> dict:
     bundle = ProjectBundle.model_validate(body)
+    warnings: list[str] = []
     # The bundle goes into the project named in the URL, whichever id it was exported from.
+    project_id = _fit_id("project_id", project_id, PROJECT_ID_MAX, warnings)
     spec = WorldSpec.model_validate({**bundle.world_spec, "project_id": project_id})
-    documents = [NpcDocument.model_validate(item.document) for item in bundle.npcs]
+    documents = []
+    for item in bundle.npcs:
+        data = dict(item.document)
+        if "npc_id" in data:
+            data["npc_id"] = _fit_id("npc_id", data["npc_id"], NPC_ID_MAX, warnings)
+        documents.append(NpcDocument.model_validate(data))
     losses = {
         document.npc_id: item.import_losses for document, item in zip(documents, bundle.npcs)
     }
@@ -593,6 +618,7 @@ def _restore_bundle(request: Request, project_id: str, body: dict) -> dict:
         "npcs": npcs,
         "failed_npcs": [item["npc_id"] for item in npcs if item["production_readiness"] == "FAILED"],
         "needs_attention_count": sum(item["production_readiness"] != "READY" for item in npcs),
+        "warnings": warnings,
     }
 
 
@@ -600,7 +626,8 @@ def _import_v1(request: Request, project_id: str, body: dict, npc_id: str | None
     store, owner = _store(request), _owner(request)
     project = store.get_project(owner, project_id)
     current = project.world_spec.document
-    conversion = convert_v1(body, world_spec=current, npc_id=npc_id)
+    existing = [revision.document.npc_id for revision in store.list_npcs(owner, project_id)]
+    conversion = convert_v1(body, world_spec=current, npc_id=npc_id, existing_npc_ids=existing)
     if find_reference_problems(conversion.document, conversion.world_spec):
         raise HTTPException(
             status_code=422,

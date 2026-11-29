@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import unittest
 import zipfile
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from api_limits import V2Limits
+from export import unity_zip
 from export.runtime_package import RuntimePackageError, build_runtime_tarball
 from export.unity_zip import ExportNameError, build_unity_export
 from main import app
@@ -269,6 +271,40 @@ class LayoutTests(StoreCase):
         self.assertEqual(re.findall(r"\{\{\w+\}\}", readme), [])
         self.assertEqual(len(re.findall(r"^## [1-7]\. ", readme, re.MULTILINE)), 7)
 
+    def test_every_csharp_example_has_the_usings_it_needs(self):
+        self.add(npc())
+
+        readme = unzip(self.build().content)[ROOT + "README.md"].decode("utf-8")
+        blocks = re.findall(r"```csharp\n(.*?)```", readme, re.DOTALL)
+
+        self.assertTrue(blocks)
+        # Types copied without their using directive fail with CS0246.
+        requirements = {
+            "using UnityEngine;": r"(?<![.\w])(MonoBehaviour|Debug|GameObject|ScriptableObject)\b",
+            "using NpcSim;": r"(?<![.\w])(IActionHandler|ActionCall|NpcController|NpcDefinition|NpcActionRegistry)\b",
+        }
+        for block in blocks:
+            for directive, pattern in requirements.items():
+                if re.search(pattern, block):
+                    self.assertIn(directive, block)
+        self.assertIn("100자 이하", readme)
+
+    def test_overlong_paths_are_refused(self):
+        self.add(npc())
+
+        with patch.object(unity_zip, "MAX_ZIP_PATH", 40), self.assertRaisesRegex(ExportNameError, "longer than 40"):
+            self.build()
+
+    def test_the_longest_ids_stay_well_inside_the_path_limit(self):
+        project_id, npc_id = "p" * 48, "n" * 64
+        self.store.create_project(OWNER, spec(project_id=project_id), "long")
+        self.store.create_npc(OWNER, project_id, npc(npc_id))
+        project, revisions = self.store.export_project(OWNER, project_id)
+
+        files = unzip(build_unity_export(project, revisions, generated_at=WHEN).content)
+
+        self.assertEqual(max(len(name) for name in files), 141)
+
     def test_a_project_name_cannot_inject_template_values(self):
         self.store.create_project(OWNER, spec(project_id="p2"), "{{git_url}}\n## 1. fake")
         project, revisions = self.store.export_project(OWNER, "p2")
@@ -278,19 +314,19 @@ class LayoutTests(StoreCase):
         first_line = unzip(export.content)["Assets/NpcSim/p2/README.md"].decode("utf-8").splitlines()[0]
         self.assertEqual(first_line, "# NPC Simulator export: {{git_url}} ## 1. fake")
 
-    def test_ids_that_cannot_be_distinct_files_are_refused(self):
+    def test_export_still_refuses_stored_data_that_cannot_be_distinct_files(self):
+        # Saving refuses these now; data saved before that rule must not export silently.
         self.add(npc("Guard"))
-        self.add(npc("guard"))
+        project, (revision,) = self.store.export_project(OWNER, PROJECT)
+
+        def as_id(npc_id):
+            return replace(revision, document=revision.document.model_copy(update={"npc_id": npc_id}))
+
         with self.assertRaisesRegex(ExportNameError, "letter case"):
-            self.build()
-        self.store.delete_npc(OWNER, PROJECT, "guard")
-        self.build()
+            build_unity_export(project, [revision, as_id("guard")], generated_at=WHEN)
         for reserved in ("con", "NUL", "com1"):
-            with self.subTest(reserved=reserved):
-                self.add(npc(reserved))
-                with self.assertRaisesRegex(ExportNameError, "reserved"):
-                    self.build()
-                self.store.delete_npc(OWNER, PROJECT, reserved)
+            with self.subTest(reserved=reserved), self.assertRaisesRegex(ExportNameError, "reserved"):
+                build_unity_export(project, [as_id(reserved)], generated_at=WHEN)
 
     def test_an_empty_project_exports(self):
         files = unzip(self.build().content)

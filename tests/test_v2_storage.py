@@ -13,6 +13,7 @@ from storage.documents import (
     AlreadyExistsError,
     CorruptDocumentError,
     DocumentStore,
+    InvalidRequestError,
     NotFoundError,
     RevisionConflictError,
 )
@@ -253,30 +254,55 @@ class FileNameTests(StoreTestCase):
     def test_ids_differing_only_in_case_do_not_share_files(self):
         for project_id in ("Town", "town", "TOWN"):
             self.store.create_project(ALICE, spec(project_id), project_id)
-        for npc_id in ("Guard", "guard"):
-            self.store.create_npc(ALICE, "town", npc(npc_id, display_name=npc_id))
+        self.store.create_npc(ALICE, "town", npc("Guard"))
+        self.store.create_npc(ALICE, "TOWN", npc("guard"))
 
         self.assertEqual({item.name for item in self.store.list_projects(ALICE)}, {"Town", "town", "TOWN"})
-        self.assertEqual([item.document.npc_id for item in self.store.list_npcs(ALICE, "town")], ["Guard", "guard"])
+        self.assertEqual([item.document.npc_id for item in self.store.list_npcs(ALICE, "town")], ["Guard"])
         self.assertEqual(self.store.list_npcs(ALICE, "Town"), [])
         names = [path.name for path in self.root.rglob("*") if path.is_dir()]
         self.assertTrue(all(name == name.lower() for name in names))
 
-    def test_windows_reserved_names_work(self):
-        for reserved in ("con", "nul", "aux", "com1"):
-            with self.subTest(reserved=reserved):
-                self.store.create_project(ALICE, spec(reserved), reserved)
-                self.store.create_npc(ALICE, reserved, npc(reserved))
-                self.assertEqual(self.store.get_npc(ALICE, reserved, reserved).document.npc_id, reserved)
+    def test_npc_ids_that_differ_only_in_case_are_refused_in_a_project(self):
+        self.store.create_project(ALICE, spec("town"), "town")
+        self.store.create_npc(ALICE, "town", npc("Guard"))
+        before = self.files()
+
+        with self.assertRaisesRegex(InvalidRequestError, "letter case"):
+            self.store.create_npc(ALICE, "town", npc("guard"))
+        with self.assertRaisesRegex(InvalidRequestError, "letter case"):
+            self.store.restore_project(ALICE, spec("fresh"), "x", [npc("a"), npc("A")])
+        self.assertEqual(self.files(), before)
+        with self.assertRaises(AlreadyExistsError):
+            self.store.create_npc(ALICE, "town", npc("Guard"))
+
+    def test_windows_reserved_names_are_refused_when_saving(self):
+        self.store.create_project(ALICE, spec("town"), "town")
+        before = self.files()
+        for reserved in ("con", "PRN", "aux", "Nul", "com1", "com9", "lpt1", "LPT9"):
+            for attempt in (
+                lambda: self.store.create_project(ALICE, spec(reserved), "x"),
+                lambda: self.store.create_npc(ALICE, "town", npc(reserved)),
+                lambda: self.store.restore_project(ALICE, spec(reserved), "x", []),
+                lambda: self.store.restore_project(ALICE, spec("fresh"), "x", [npc(reserved)]),
+            ):
+                with self.subTest(reserved=reserved), self.assertRaisesRegex(InvalidRequestError, "reserved"):
+                    attempt()
+        self.assertEqual(self.files(), before)
+        for allowed in ("com0", "com10", "console", "nul_1"):
+            self.store.create_npc(ALICE, "town", npc(allowed))
 
     def test_longest_ids_give_short_paths(self):
-        project_id, npc_id = "P" * 128, "n" * 128
+        project_id, npc_id = "P" * 48, "n" * 64
         self.store.create_project(ALICE, spec(project_id), "long")
         self.store.create_npc(ALICE, project_id, npc(npc_id))
 
         self.assertEqual(self.store.get_npc(ALICE, project_id, npc_id).document.npc_id, npc_id)
         longest = max(len(str(path.relative_to(self.root))) for path in self.root.rglob("*"))
         self.assertLessEqual(longest, 160)
+        for build in (lambda: spec("p" * 49), lambda: npc("n" * 65)):
+            with self.assertRaises(ValidationError):
+                build()
 
     def test_a_short_id_cannot_imitate_a_hashed_name(self):
         hashed = documents._safe_name("Guard")

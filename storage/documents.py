@@ -36,7 +36,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from npcdoc.ids import assign_loc_keys
+from npcdoc.ids import assign_loc_keys, is_windows_reserved
 from npcdoc.losses import ImportLoss, unresolved_losses
 from npcdoc.models import ID_PATTERN, NpcDocument, WorldSpec, parse_npc_document
 from validation import report as validation_report
@@ -488,6 +488,19 @@ class MemoryBackend:
                 )
 
 
+def _check_file_name(kind: str, identifier: str, others: list[str] | tuple = ()) -> None:
+    """project_id and npc_id become file names in an exported Unity project, so they are
+    refused when saved rather than when someone first tries to export."""
+    if is_windows_reserved(identifier):
+        raise InvalidRequestError(f"{kind} '{identifier}' is a reserved file name on Windows; use another id")
+    for other in others:
+        if other != identifier and other.lower() == identifier.lower():
+            raise InvalidRequestError(
+                f"{kind} '{identifier}' differs from '{other}' only in letter case, which Windows "
+                "and macOS treat as the same file; use another id"
+            )
+
+
 def _check_text(value: str, what: str, maximum: int, required: bool) -> str:
     text = value.strip() if isinstance(value, str) else None
     if text is None or len(text) > maximum or (required and not text):
@@ -678,6 +691,18 @@ class DocumentStore:
         base = (*self._project_key(owner, project_id), "npcs")
         return [name for name in self.backend.children(base) if self.backend.numbers((*base, name))]
 
+    def _stored_npc_ids(self, owner: str, project_id: str) -> list[str]:
+        base = (*self._project_key(owner, project_id), "npcs")
+        found = []
+        for name in self._npc_names(owner, project_id):
+            try:
+                npc_id = self._stored_id((*base, name), "npc_id")
+            except StorageError:
+                continue  # an unreadable NPC must not block creating others
+            if isinstance(npc_id, str):
+                found.append(npc_id)
+        return found
+
     def _require_project_room(self, owner: str) -> None:
         if len(self._project_names(owner)) >= self.policy.max_projects:
             raise QuotaExceededError(
@@ -772,6 +797,7 @@ class DocumentStore:
     def create_project(self, owner_id: str, world_spec: WorldSpec, name: str) -> Project:
         name = _check_text(name, "name", MAX_NAME_LENGTH, required=True)
         spec = WorldSpec.model_validate(world_spec.model_dump())
+        _check_file_name("project_id", spec.project_id)
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
             key = self._spec_key(owner, spec.project_id)
@@ -900,6 +926,9 @@ class DocumentStore:
         ids = [document.npc_id for document in checked]
         if len(set(ids)) != len(ids):
             raise InvalidRequestError("the bundle has two NPCs with the same npc_id")
+        _check_file_name("project_id", spec.project_id)
+        for npc_id in ids:
+            _check_file_name("npc_id", npc_id, ids)
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
             spec_key = self._spec_key(owner, spec.project_id)
@@ -988,6 +1017,7 @@ class DocumentStore:
             key = self._npc_key(owner, project_id, checked.npc_id)
             if self.backend.numbers(key):
                 raise AlreadyExistsError(f"NPC '{checked.npc_id}' already exists")
+            _check_file_name("npc_id", checked.npc_id, self._stored_npc_ids(owner, project_id))
             self._require_npc_room(owner, project_id)
             losses = unresolved_losses(import_losses or [], checked)
             pending.append(self._prepare(key, 1, checked, reason, validation, import_losses=losses))

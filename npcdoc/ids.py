@@ -41,6 +41,21 @@ def normalize_id(raw: str, fallback: str) -> str:
     return _with_suffix(slug or fallback, _digest(text))
 
 
+# Windows cannot create these names, with or without an extension.
+_WINDOWS_RESERVED_RE = re.compile(r"(con|prn|aux|nul|com[1-9]|lpt[1-9])", re.IGNORECASE)
+
+
+def is_windows_reserved(identifier: str) -> bool:
+    return _WINDOWS_RESERVED_RE.fullmatch(identifier) is not None
+
+
+def shorten_id(identifier: str, max_length: int) -> str:
+    """Cut an over-long id to `max_length`, keeping different ids apart with a hash."""
+    if len(identifier) <= max_length:
+        return identifier
+    return f"{identifier[: max_length - _HASH_LENGTH - 1]}_{_digest(identifier)}"
+
+
 def _next_free(prefix: str, start: int, taken: set[str]) -> str:
     number = start
     while f"{prefix}_{number}" in taken:

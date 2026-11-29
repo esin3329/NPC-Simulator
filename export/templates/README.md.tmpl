@@ -18,6 +18,8 @@ Unity **2022.3 이상**이 필요합니다.
 
 ## 2. 데이터 넣기
 
+Windows의 경로 길이 제한(260자) 때문에 **Unity 프로젝트 경로는 짧게(100자 이하 권장)** 두세요.
+
 받은 zip을 **Unity 프로젝트 루트**(`Assets`, `Packages` 폴더가 있는 곳)에 풉니다. zip 루트에는 파일이 없어서 프로젝트의 기존 `README.md`나 `Packages/manifest.json`은 덮어쓰지 않습니다.
 
 `WorldSpec.npcworld.json`은 이 폴더에 **하나만** 두세요. 임포터는 NPC 파일의 폴더부터 위로 올라가며 처음 찾은 WorldSpec을 씁니다. `Assets/NpcSim/` 바로 아래에는 두지 마세요.
@@ -40,6 +42,8 @@ Unity는 임포트한 에셋 이름을 파일 이름(`guard_kim.npc`)으로 바�
 `set_state`와 `set_variable`은 런타임이 직접 처리합니다. `give_item`, `start_quest`, 프로젝트 고유 액션은 `IActionHandler`를 구현해 등록해야 합니다. NPC GameObject에 구현 컴포넌트를 붙이거나, `NpcController.RegisterActionHandler` 또는 `NpcActionRegistry.Register`를 씁니다. 등록하지 않은 액션이 실행되면 경고가 납니다.
 
 ```csharp
+using UnityEngine;
+
 public class GiveItem : MonoBehaviour, NpcSim.IActionHandler
 {
     public string ActionId => "give_item";

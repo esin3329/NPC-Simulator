@@ -29,6 +29,10 @@ from pydantic import (
 
 
 SCHEMA_VERSION = "2.0"
+# project_id and npc_id become folder and file names in a Unity project (design-v2.md 3.1);
+# these keep export paths well within Windows limits. Other ids keep the 128 of ID_PATTERN.
+PROJECT_ID_MAX = 48
+NPC_ID_MAX = 64
 MAX_EFFECTS = 20
 MAX_NODES = 500
 MAX_OPTIONS_PER_NODE = 100
@@ -117,7 +121,7 @@ class WorldSpec(_Model):
     """Vocabulary shared by every NPC in a project."""
 
     schema_version: Literal["2.0"]
-    project_id: str = Field(pattern=ID_PATTERN)
+    project_id: str = Field(pattern=ID_PATTERN, max_length=PROJECT_ID_MAX)
     states: list[str] = Field(min_length=1, max_length=50)
     variables: list[Variable] = Field(default_factory=list, max_length=200)
     factions: list[str] = Field(default_factory=list, max_length=100)
@@ -222,7 +226,7 @@ class AmbientLine(_Model):
 
 class NpcDocument(_Model):
     schema_version: Literal["2.0"]
-    npc_id: str = Field(pattern=ID_PATTERN)
+    npc_id: str = Field(pattern=ID_PATTERN, max_length=NPC_ID_MAX)
     profile: NpcProfile
     root_node: str = Field(min_length=1, max_length=128)
     # Arrays instead of v1's id-keyed object, so a response_schema can describe them.

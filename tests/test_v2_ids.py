@@ -147,7 +147,7 @@ class LocKeyTests(unittest.TestCase):
     def test_longest_ids_fit_the_model_limit(self):
         longest = "a" * 128
         data = raw_document([node(longest, [option(longest, longest)])], longest)
-        data["npc_id"] = longest
+        data["npc_id"] = "a" * 64
 
         result = ids.assign_loc_keys(NpcDocument.model_validate(data))
 
@@ -212,6 +212,23 @@ class DigitLeadingIdTests(unittest.TestCase):
         self.assertEqual(titles[("7guard", "1st")], "npc_7guard_1st")
         for title in titles.values():
             self.assertRegex(title, r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class FileNameRuleTests(unittest.TestCase):
+    def test_shortened_ids_keep_the_start_and_a_hash_of_the_whole(self):
+        long_id = "a" * 70
+
+        short = ids.shorten_id(long_id, 64)
+
+        self.assertEqual(short, "a" * 55 + "_" + hashlib.sha256(long_id.encode()).hexdigest()[:8])
+        self.assertNotEqual(short, ids.shorten_id("a" * 71, 64))
+        self.assertEqual(ids.shorten_id("a" * 64, 64), "a" * 64)
+
+    def test_windows_reserved_names(self):
+        for name in ("con", "PRN", "Aux", "nul", "com1", "lpt9"):
+            self.assertTrue(ids.is_windows_reserved(name), name)
+        for name in ("com0", "com10", "lpt", "console", "con_1", "a_con"):
+            self.assertFalse(ids.is_windows_reserved(name), name)
 
 
 class YarnNameTests(unittest.TestCase):
