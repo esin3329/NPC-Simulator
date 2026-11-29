@@ -1601,6 +1601,7 @@ class PackagingTests(unittest.TestCase):
         dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
 
         self.assertIn('python-version: "3.11"', workflow)
+        self.assertRegex(workflow, r"push:\n\s+branches: \[main\]\n\s+pull_request:")
         self.assertIn("FROM python:3.11", dockerfile)
         self.assertIn("pip install -r requirements.txt", workflow)
         self.assertIn("python -m unittest discover -s tests", workflow)
