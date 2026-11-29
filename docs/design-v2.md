@@ -175,6 +175,7 @@ v1 `NpcBlueprint`에서 바뀌는 점:
 #### 1.3.3 v1 변환 규칙 (T5 구현 `npcdoc/convert_v1.py`, `claude/v2-phase1` `7441c30` 기준)
 
 - **변환하지 못한 조건은 버리고 경고한다.** 조건을 버리면 잠겨 있던 선택지가 열리므로, 게임 로직이 하나라도 사라지면 `production_readiness`를 `READY`에서 `NEEDS_REVIEW`로 낮춘다. "항상 닫히는 임시 조건"으로 대신하는 방안은 World Spec에 지어낸 변수가 생기므로 쓰지 않는다.
+  - **복합 조건은 보수적으로 판정한다(확정, `1eea0f1`):** 조건 문자열을 하나의 비교로 확실히 해석할 수 없으면 손실로 처리한다. 따옴표가 있는 문자열이나 `"rock and roll"`처럼 `and`/`or`가 들어간 평범한 값도 여기에 해당한다. 잘못 열린 선택지는 게임 로직 버그가 되고, 잘못 잡은 손실은 사람이 한 번 확인하면 끝나기 때문이다. 손실 메시지에는 "복합 조건인지 판단할 수 없음, 평범한 값이면 조건을 다시 넣거나 확인 처리"라는 안내를 넣어, 사용자가 오탐을 바로 알아볼 수 있게 한다.
   - **손실 기록 유지(설계 추가):** 조건이 사라진 문서는 다시 검증하면 그냥 `READY`로 나온다. 그래서 손실을 변환 응답에만 두지 않는다.
     - 가져오기로 만든 리비전 메타데이터에 `import_losses[]`(위치, 원래 조건, 사유)를 저장한다.
     - 그 리비전과 그 뒤 리비전의 검증 리포트에 `import_losses`를 붙이고, 남아 있는 동안 readiness를 최대 `NEEDS_REVIEW`로 제한한다.
@@ -349,7 +350,8 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 
 **T8 구현 중 추가된 것 (사후 승인, `ab65240`)**
 - **메모리 모드 서버 전체 총량 256MB:** 넘으면 503과 `Retry-After`를 낸다. 승인. 환경 변수로 조정할 수 있어야 하고(`V2_MEMORY_TOTAL_BYTES`), Cloud Run 메모리는 1GiB 이상으로 배포한다(README 배포 절에 명시).
-- **`DELETE /projects/{pid}`, `DELETE /projects/{pid}/npcs/{npc_id}`:** 승인. 409 한도에서 빠져나오는 유일한 방법이다. 모든 리비전을 지우며 되돌릴 수 없다. 대시보드는 확인 대화상자를 띄우고 "먼저 번들을 내려받으세요"라고 안내한다. 2.5 API 목록에 포함한다.
+- **`DELETE /projects/{pid}`, `DELETE /projects/{pid}/npcs/{npc_id}`:** 승인. 409 한도에서 빠져나오는 유일한 방법이다. 모든 리비전을 지우며 되돌릴 수 없다. 대시보드는 확인 대화상자를 띄우고 "먼저 번들을 내려받으세요"라고 안내한다(T12). 2.5 API 목록에 포함한다.
+  - **응답은 204가 아니라 200**이다(`1eea0f1`). 본문은 `{"deleted": {"project_id", "npc_id"?, "revisions": n}, "irreversible": true, "message": "..."}`이고, 클라이언트가 무엇이 지워졌는지 표시할 수 있게 한다.
 - **번들에 `import_losses` 포함:** 승인. 1.3.3의 손실 기록 유지와 같은 이유다(번들을 내려받았다가 복원해도 손실 기록이 남아야 함).
 
 **번들 복원 정책 (확정)**
@@ -366,10 +368,19 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 | `PUT world-spec` | 분당 10회 | 프로젝트의 모든 NPC를 다시 검증함 |
 | `POST /exports` (T9) | 시간당 30회 | |
 | `POST /edits` (2단계) | 분당 60회 | |
-| GET 조회 | 한도 없음 | 본문 한도와 owner 격리만 적용 |
+| GET 조회 | 한도 없음 | 검증 리포트는 캐시에서 준다(아래). 캐시가 없을 때만 CPU 상한을 적용 |
 
 - 한도를 넘으면 429와 `Retry-After`를 낸다. 기존 `MAX_GENERATIONS_PER_HOUR`(생성 job)와 같은 세션 키로 센다. 인증은 1단계 전체와 같이 서명 세션 쿠키로 한다.
 - **프로세스 전체 동시 실행 상한:** CPU를 쓰는 검증·변환·export 작업은 동시에 2개까지만 실행한다(`V2_MAX_CPU_TASKS`, Cloud Run 1 vCPU 기준). 넘으면 바로 503과 `Retry-After: 2`를 낸다. 세션 쿠키를 새로 받으면 세션 한도를 우회할 수 있으므로, 이 전역 상한이 실제 방어선이다.
+
+**검증 리포트 캐시 (확정, T9 다음 작업)**
+- 리비전은 바뀌지 않으므로 검증 리포트도 캐시할 수 있다. 캐시 키는 `(npc 리비전 ID, World Spec 리비전 ID, VALIDATOR_VERSION)`이다.
+  - `VALIDATOR_VERSION`은 검증 규칙이 바뀔 때 올리는 코드 상수다. 배포 후 규칙이 바뀌면 캐시가 자동으로 무효가 된다.
+  - World Spec이 새 리비전으로 바뀌면 키가 달라지므로 다시 계산한다.
+- **계산 시점:** 리비전을 쓸 때(생성, 가져오기, 복원, 2단계 편집) 계산해 리비전과 함께 저장한다. World Spec 변경 뒤 처음 GET하거나 `VALIDATOR_VERSION`이 올라간 뒤처럼 캐시가 없으면 GET에서 계산해 저장한다. 이때만 CPU 동시 실행 상한(`V2_MAX_CPU_TASKS`)을 거치고, 상한에 걸리면 503 + `Retry-After`를 낸다.
+- **보관 위치:** 리비전과 같은 저장소(파일 모드는 리비전 옆 파일, 메모리 모드는 메모리)에 둔다. 리포트는 문서보다 훨씬 작지만, owner 저장 총량에 포함해 센다.
+- `import_losses`는 캐시된 리포트에 합치지 않는다. 응답을 조립할 때 리비전 메타데이터에서 붙인다(1.3.3). 손실이 해소되어도 캐시를 무효로 만들 필요가 없다.
+- 효과: GET 반복으로 CPU를 점유할 수 없다. 2MB 문서 조회도 디스크나 메모리에서 읽기만 한다.
 
 v1 엔드포인트(`/api/v1/*`)는 1단계 동안 유지하고 이후 deprecated로 표시한다.
 
@@ -629,7 +640,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | **T9** | Unity zip export | ★`export/unity_zip.py`, ★`export/templates/README.md.tmpl`, ★`export/templates/NpcSimIds.g.cs.tmpl`(1단계에서는 비활성 옵션) | T1, T4 | 3.1의 구조를 따른다: manifest(파일 해시, `runtime_version` 범위), WorldSpec/NPC JSON, `strings.ko.csv`, validation 리포트. `.meta`는 넣지 않는다. 같은 입력이면 manifest의 시각 외에 바이트가 같음을 테스트. 다시 export해도 경로가 같음을 테스트 |
 | **T10** | Unity 런타임 패키지 0.1 | ★`unity/com.npcsim.runtime/` (`package.json`, `Runtime/NpcController.cs`, `NpcDefinition.cs`, `WorldSpecAsset.cs`, `Conditions/`, `Actions/`, `Variables/`, `Editor/NpcJsonImporter.cs`, `Tests/Runtime/`, `Samples~/BasicDialogue/`) | T1 (JSON 계약만) | 3.3 API를 구현한다. ScriptedImporter가 `*.npc.json`과 `*.npcworld.json`을 임포트한다. PlayMode 테스트: 대화 진행, 조건 분기, `set_state`, 변수 효과, 지원하지 않는 `schema_version` 거부. 샘플 씬에 uGUI 대화창 |
 | **T11** | Unity CI | ★`.github/workflows/unity-runtime.yml` (game-ci) | T10, **사용자 Unity 라이선스 secret** | Unity 2022.3 LTS와 Unity 6에서 컴파일 경고 0, PlayMode 테스트 통과. T9 export 샘플을 임포트하는 테스트 포함. 태그 `runtime-v*`를 push하면 `.tgz` 아티팩트를 만든다 |
-| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8 | 프로젝트와 World Spec 입력, NPC 생성과 진행 상태, 검증 리포트, zip 다운로드. v1 화면은 유지. 수동 테스트 체크리스트를 `TEST_REPORT.md`에 추가 |
+| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8 | 프로젝트와 World Spec 입력, NPC 생성과 진행 상태, 검증 리포트, zip 다운로드. **삭제 확인 대화상자**("되돌릴 수 없음, 먼저 번들을 내려받으세요"), **번들 다운로드·복원**과 복원 후 "N개 NPC 확인 필요" 표시, `import_losses` 표시, 메모리 모드 배너. v1 화면은 유지. 수동 테스트 체크리스트를 `TEST_REPORT.md`에 추가 |
 | **T13** | 측정: v1 vs v2 | ★`scripts/bench_v1_v2.py`, ★`docs/poc/bench-v1-v2.md` | T6, T11 | 같은 컨셉 20개로 v1 C#의 Unity 컴파일 성공률(T11 CI 프로젝트에서 일괄 컴파일)과 v2의 검증 `READY` 비율·임포트 성공률을 잰다. 생성 1회의 LLM 호출 수, 토큰, 비용 추정을 기록한다(D4 입력) |
 | **T14** | 문서 | `README.md`, ★`unity/com.npcsim.runtime/README.md`, `docs/design-v2.md` | T8~T11 | 설치(git URL), 10분 퀵스타트, v1 deprecated 일정. 1단계 완료 기준(4절)을 체크한 결과를 기록 |
 
