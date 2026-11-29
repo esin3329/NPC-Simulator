@@ -551,6 +551,8 @@
         return body;
       }
 
+      let serverPersistsGenerations = true;
+
       async function checkBackendHealth() {
         statusText.textContent = "백엔드 상태 확인 중";
         setConnection("확인", "run");
@@ -558,6 +560,7 @@
           const response = await fetch(urls.health);
           const payload = await response.json();
           if (!response.ok) throw new Error(payload.detail || `HTTP ${response.status}`);
+          serverPersistsGenerations = payload.config?.persist_generations !== false;
           if (payload.status === "ok") {
             statusText.textContent = "백엔드와 Gemini 설정 준비 완료";
             setConnection("준비", "ok");
@@ -588,7 +591,9 @@
 
       function renderHistory(items) {
         if (!items.length) {
-          historyList.innerHTML = '<p class="text-sm text-slate-400">아직 저장된 생성물이 없습니다.</p>';
+          historyList.innerHTML = serverPersistsGenerations
+            ? '<p class="text-sm text-slate-400">아직 저장된 생성물이 없습니다.</p>'
+            : '<p class="text-sm text-slate-400">이 배포에서는 서버에 생성물을 저장하지 않습니다. 결과는 Full bundle JSON으로 다운로드해 보관하고, 업로드로 다시 열 수 있습니다.</p>';
           return;
         }
         historyList.innerHTML = items.map((item) => {

@@ -177,6 +177,8 @@ Cloud Run 주의 사항:
 - Cloud Run 기본 설정은 응답 후 CPU를 제한하므로 약 2분 걸리는 백그라운드 생성이 멈출 수 있습니다. `--no-cpu-throttling`(CPU always allocated)을 사용하세요.
 - `K_SERVICE` 환경 변수가 있으면(Cloud Run) `PERSIST_GENERATIONS`의 기본값은 `false`입니다. 저장을 켜면 `/api/v1/generations`가 인증 없이 모든 생성 결과를 노출하므로 공개 배포에서는 켜지 마세요.
 - 동기 `/api/v1/generate`와 비동기 job은 같은 `MAX_ACTIVE_JOBS` 한도를 공유하며, 한도를 넘으면 `429`를 반환합니다.
+- 저장이 꺼진 상태에서는 완료된 job 결과가 메모리에만 있습니다. `JOB_TTL_SECONDS`가 지나거나 완료 job이 `MAX_FINISHED_JOBS`를 넘으면 결과가 사라지고 job 조회는 `404`를 반환하므로, 결과는 완료 직후 Full bundle로 다운로드하세요.
+- 사용자에게는 Gemini 할당량 초과(429)와 API 키/요청 거부(400/401/403)만 구체적인 고정 메시지로 보여 주고, 그 밖의 오류 상세는 서버 로그에만 남깁니다.
 
 ## Cloudflare 도입 단계
 

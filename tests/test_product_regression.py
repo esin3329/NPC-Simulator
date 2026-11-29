@@ -357,6 +357,103 @@ class ProductRegressionTests(unittest.TestCase):
         report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), broken_code)
         self.assertTrue(any(issue.startswith("Unbalanced delimiters") for issue in report["issues"]))
 
+    def test_qa_handles_nested_strings_inside_interpolation_holes(self):
+        from qa_agent import _strip_literals
+
+        snippets = [
+            'var s = $"{name}: {(ok ? "그건..." : "")}";',
+            'var t = $"{F("(")}";',
+            'var u = $@"C:\\{dir}\\{(a ? "x)" : "y")}";',
+            'var v = $"{{literal}} {value:0.00}";',
+            'var w = @"say ""hi..."" (";',
+            "char c = '\"'; char d = '(';",
+        ]
+        for snippet in snippets:
+            stripped = _strip_literals(snippet, keep_comments=False)
+            self.assertNotIn("...", stripped, snippet)
+            self.assertEqual(stripped.count("("), stripped.count(")"), f"{snippet} -> {stripped}")
+
+        code = VALID_CODE.replace(
+            "enum State { Idle, Trusting }",
+            'enum State { Idle, Trusting }\n    string Line(bool ok) { return $"{name}: {(ok ? "그건..." : F("("))}"; }',
+        )
+        report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), code)
+        self.assertEqual(report["issues"], [])
+
+    def test_qa_allows_doc_comments_with_ellipsis_but_flags_bare_ellipsis_comment(self):
+        documented = VALID_CODE.replace(
+            "public void StartDialogue() {}",
+            "/// <summary>Waits for player...</summary>\n    public void StartDialogue() {}",
+        )
+        report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), documented)
+        self.assertEqual(report["issues"], [])
+
+        stubbed = VALID_CODE.replace("public void StartDialogue() {}", "public void StartDialogue() {\n        // ...\n    }")
+        report = run_qa_agent(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), stubbed)
+        self.assertIn("Generated C# code contains placeholder text.", report["issues"])
+
+    def test_strip_code_fence_prefers_unity_controller_block(self):
+        from qa_agent import strip_code_fence
+
+        wrapped = "Usage:\n```csharp\nnpc.StartDialogue();\n```\nController:\n" + VALID_CODE
+        cleaned = strip_code_fence(wrapped)
+
+        self.assertTrue(cleaned.startswith("using UnityEngine;"))
+
+    def test_quota_and_key_errors_get_specific_safe_messages(self):
+        from google.genai import errors as genai_errors
+
+        from orchestrator import (
+            API_KEY_REJECTED_MESSAGE,
+            GENERATION_FAILED_MESSAGE,
+            QUOTA_EXCEEDED_MESSAGE,
+            public_error_message,
+        )
+
+        quota = genai_errors.ClientError(429, {"error": {"message": "secret quota detail"}})
+        rejected = genai_errors.ClientError(403, {"error": {"message": "secret key detail"}})
+        server = genai_errors.ServerError(500, {"error": {"message": "secret server detail"}})
+
+        self.assertEqual(public_error_message(quota), QUOTA_EXCEEDED_MESSAGE)
+        self.assertIn("429", public_error_message(quota))  # dashboard shows its quota hint on "429"
+        self.assertEqual(public_error_message(rejected), API_KEY_REJECTED_MESSAGE.format(code=403))
+        self.assertEqual(public_error_message(server), GENERATION_FAILED_MESSAGE)
+        self.assertEqual(public_error_message(RuntimeError("boom")), GENERATION_FAILED_MESSAGE)
+
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            with patch("main.orchestrator", test_orchestrator), patch.dict(
+                os.environ, {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""}, clear=False
+            ), patch.object(orchestrator_module, "run_design_agent", side_effect=quota), self.assertLogs(
+                "npc_simulator", level="ERROR"
+            ):
+                with self.assertRaises(HTTPException) as raised:
+                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"))
+
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertEqual(raised.exception.detail, QUOTA_EXCEEDED_MESSAGE)
+        self.assertNotIn("secret", raised.exception.detail)
+
+    def test_job_message_reflects_persistence_setting(self):
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            orchestrator.persist_generations = False
+            with patch.object(
+                orchestrator_module, "run_design_agent", return_value=json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False)
+            ), patch.object(orchestrator_module, "run_developer_agent", return_value=VALID_CODE), patch.object(
+                orchestrator_module, "run_bulk_generator", return_value=[]
+            ):
+                job = orchestrator.create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"))
+                for _ in range(50):
+                    current = orchestrator.get_generation_job(job["job_id"])
+                    if current["status"] == "COMPLETED":
+                        break
+                    time.sleep(0.02)
+
+        self.assertEqual(current["status"], "COMPLETED")
+        self.assertEqual(current["stage"], "saved")
+        self.assertNotIn("saved", current["message"].lower())
+
     def test_strip_code_fence_drops_prose_around_fenced_block(self):
         from qa_agent import strip_code_fence
 

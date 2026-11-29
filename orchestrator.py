@@ -40,8 +40,31 @@ ACTIVE_JOB_LIMIT_MESSAGE = "Too many active generation jobs. Please retry after 
 GENERATION_FAILED_MESSAGE = "Generation failed due to an upstream model or server error. Please retry."
 
 
+QUOTA_EXCEEDED_MESSAGE = "Gemini API quota exceeded (429). Retry later or use another API key."
+API_KEY_REJECTED_MESSAGE = "Gemini API rejected the request (HTTP {code}). Check that the API key is valid."
+
+
 class ActiveJobLimitError(RuntimeError):
     pass
+
+
+def public_error_message(exc: BaseException) -> str:
+    """Map an exception to a message that is safe to show users.
+
+    Quota and key errors are the failures testers hit most, so they get specific fixed
+    messages; everything else stays generic and the details remain in server logs."""
+    try:
+        from google.genai import errors as genai_errors
+    except ImportError:  # pragma: no cover - google-genai is a hard dependency
+        genai_errors = None
+
+    if genai_errors is not None and isinstance(exc, genai_errors.APIError):
+        code = getattr(exc, "code", None)
+        if code == 429:
+            return QUOTA_EXCEEDED_MESSAGE
+        if code in {400, 401, 403}:
+            return API_KEY_REJECTED_MESSAGE.format(code=code)
+    return GENERATION_FAILED_MESSAGE
 
 
 def _default_persist_generations() -> str:
@@ -311,21 +334,20 @@ class Orchestrator:
             self._set_job(
                 job_id,
                 status="COMPLETED",
-                stage="saved",
+                stage="saved",  # the dashboard keys its final step off this value
                 generation_id=result.get("generation_id"),
                 result=result,
-                message="Generation saved.",
+                message=(
+                    "Generation saved."
+                    if self.persist_generations
+                    else "Generation completed. Not stored on this server; download the full bundle to keep it."
+                ),
             )
-        except Exception:
+        except Exception as exc:
             # Details stay in server logs; SDK errors can include request internals.
             logger.exception("Generation job %s failed", job_id)
-            self._set_job(
-                job_id,
-                status="FAILED",
-                stage="failed",
-                error=GENERATION_FAILED_MESSAGE,
-                message=GENERATION_FAILED_MESSAGE,
-            )
+            message = public_error_message(exc)
+            self._set_job(job_id, status="FAILED", stage="failed", error=message, message=message)
 
     def execute_pipeline(self, request: GenerateNpcRequest, progress_callback=None) -> dict:
         started_at = time.perf_counter()
@@ -446,6 +468,9 @@ class Orchestrator:
         payload["summary"] = self._build_result_summary(payload)
         bundle = {"input": self._safe_request_dump(request), **payload}
         if progress_callback:
-            progress_callback("saved", "Saving generation bundle.")
+            progress_callback(
+                "saved",
+                "Saving generation bundle." if self.persist_generations else "Finalizing generation bundle.",
+            )
         self._save_generation(generation_id, bundle)
         return payload

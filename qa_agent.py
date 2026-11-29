@@ -5,35 +5,124 @@ from typing import Any
 
 CODE_FENCE_RE = re.compile(r"^```(?:csharp|cs|c#)?\s*|\s*```$", re.IGNORECASE)
 FENCED_BLOCK_RE = re.compile(r"```[^\n`]*\n(.*?)(?:```|\Z)", re.DOTALL)
-
-# C# string/char literals (verbatim, interpolated, regular) and comments, matched in one pass
-# so that a quote inside a comment or a "//" inside a string is handled correctly.
-_CSHARP_TOKEN_RE = re.compile(
-    r'(?P<comment>//[^\n]*|/\*.*?\*/)'
-    r'|(?P<string>\$?@"(?:""|[^"])*"|@\$"(?:""|[^"])*"|\$?"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])+\')',
-    re.DOTALL,
-)
+_UNITY_BLOCK_HINT_RE = re.compile(r"\busing\s+UnityEngine\s*;|:\s*MonoBehaviour\b")
 
 
 def strip_code_fence(value: str) -> str:
-    """Return only the C# source, dropping markdown fences and any prose around them."""
+    """Return only the C# source, dropping markdown fences and any prose around them.
+
+    When the model emits several fenced blocks (e.g. a usage example and the controller),
+    prefer the block that looks like the Unity controller, then the longest one."""
     text = str(value or "")
-    match = FENCED_BLOCK_RE.search(text)
-    if match:
-        return match.group(1).strip()
+    blocks = [block.strip() for block in FENCED_BLOCK_RE.findall(text)]
+    if blocks:
+        unity_blocks = [block for block in blocks if _UNITY_BLOCK_HINT_RE.search(block)]
+        return max(unity_blocks or blocks, key=len)
     return CODE_FENCE_RE.sub("", text).strip()
+
+
+def _literal_end(code: str, start: int) -> tuple[int, str] | None:
+    """If a comment or string/char literal starts at `start`, return (end_index, kind)."""
+    n = len(code)
+    if code.startswith("//", start):
+        newline = code.find("\n", start)
+        return (n if newline == -1 else newline), "comment"
+    if code.startswith("/*", start):
+        close = code.find("*/", start + 2)
+        return (n if close == -1 else close + 2), "comment"
+
+    prefix_len = 0
+    while prefix_len < 2 and start + prefix_len < n and code[start + prefix_len] in "$@":
+        prefix_len += 1
+    quote = start + prefix_len
+    if quote < n and code[quote] == '"':
+        prefix = code[start:quote]
+        if len(set(prefix)) != len(prefix):  # "$$" / "@@" are not valid prefixes here
+            return None
+        return _string_end(code, quote + 1, verbatim="@" in prefix, interpolated="$" in prefix), "string"
+
+    if code[start] == "'":
+        j = start + 1
+        if j < n and code[j] == "\\":
+            j += 2
+        else:
+            j += 1
+        if j < n and code[j] == "'":
+            return j + 1, "string"
+    return None
+
+
+def _string_end(code: str, j: int, verbatim: bool, interpolated: bool) -> int:
+    n = len(code)
+    while j < n:
+        char = code[j]
+        nxt = code[j + 1] if j + 1 < n else ""
+        if interpolated and char == "{":
+            if nxt == "{":
+                j += 2
+                continue
+            j = _hole_end(code, j + 1)
+            continue
+        if interpolated and char == "}" and nxt == "}":
+            j += 2
+            continue
+        if verbatim:
+            if char == '"':
+                if nxt == '"':
+                    j += 2
+                    continue
+                return j + 1
+        else:
+            if char == "\\":
+                j += 2
+                continue
+            if char == '"':
+                return j + 1
+            if char == "\n":  # unterminated regular string
+                return j
+        j += 1
+    return n
+
+
+def _hole_end(code: str, j: int) -> int:
+    """Skip an interpolation hole `{ ... }`, including nested strings such as {(ok ? "a" : "")}."""
+    n = len(code)
+    depth = 1
+    while j < n:
+        literal = _literal_end(code, j)
+        if literal:
+            j = literal[0]
+            continue
+        if code[j] == "{":
+            depth += 1
+        elif code[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return n
 
 
 def _strip_literals(code: str, keep_comments: bool) -> str:
     """Blank out string/char literals (and optionally comments) so that dialogue text such as
-    "그건... 잊혀진 기록이야" or ":)" does not trigger placeholder or delimiter checks."""
-
-    def replace(match: re.Match) -> str:
-        if match.group("comment") is not None:
-            return match.group(0) if keep_comments else " "
-        return '""'
-
-    return _CSHARP_TOKEN_RE.sub(replace, code)
+    "그건... 잊혀진 기록이야" or ":)" does not trigger placeholder or delimiter checks.
+    Interpolated strings are replaced whole, including their holes."""
+    out: list[str] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        literal = _literal_end(code, i)
+        if literal:
+            end, kind = literal
+            if kind == "comment":
+                out.append(code[i:end] if keep_comments else " ")
+            else:
+                out.append('""')
+            i = end
+            continue
+        out.append(code[i])
+        i += 1
+    return "".join(out)
 
 
 def _parse_json(value: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -144,8 +233,13 @@ def _validate_code(code: str) -> list[str]:
         if not re.search(pattern, code_only):
             issues.append(f"Missing {label} in generated C# code.")
 
-    # Comments are kept here on purpose: "// TODO" or "// ..." describes missing work.
-    if re.search(r"\b(TODO|placeholder)\b|\.\.\.", code_without_strings, re.IGNORECASE):
+    # TODO/placeholder words count anywhere outside strings (comments included). "..." counts
+    # only as code or as a comment that is nothing but an ellipsis ("// ..."), so ordinary doc
+    # comments like "/// Waits for player..." are not flagged.
+    has_placeholder_word = re.search(r"\b(TODO|placeholder)\b", code_without_strings, re.IGNORECASE)
+    has_code_ellipsis = "..." in code_only
+    has_ellipsis_comment = re.search(r"(//+|/\*)\s*(\.\.\.|…)\s*(\*/)?\s*$", code_without_strings, re.MULTILINE)
+    if has_placeholder_word or has_code_ellipsis or has_ellipsis_comment:
         issues.append("Generated C# code contains placeholder text.")
 
     return issues

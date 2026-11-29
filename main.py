@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from orchestrator import GENERATION_FAILED_MESSAGE, ActiveJobLimitError, Orchestrator
+from orchestrator import GENERATION_FAILED_MESSAGE, ActiveJobLimitError, Orchestrator, public_error_message
 from schemas import GenerateNpcRequest
 
 logger = logging.getLogger("npc_simulator")
@@ -53,9 +53,11 @@ def generate_npc_assets(body: GenerateNpcRequest):
         return orchestrator.run_pipeline_with_limit(body)
     except ActiveJobLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
-    except Exception:
+    except Exception as exc:
         logger.exception("Synchronous generation failed")
-        raise HTTPException(status_code=500, detail=GENERATION_FAILED_MESSAGE)
+        message = public_error_message(exc)
+        status_code = 502 if message != GENERATION_FAILED_MESSAGE else 500
+        raise HTTPException(status_code=status_code, detail=message)
 
 
 @app.post("/api/v1/generation-jobs", status_code=202)
