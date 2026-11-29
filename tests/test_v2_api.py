@@ -1,12 +1,16 @@
+import asyncio
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from fastapi.testclient import TestClient
 
+from api_limits import V2Limits
 from main import app
 from storage.documents import MEMORY_POLICY, DocumentStore, MemoryBackend
 from tests.test_product_regression import SAMPLE_BLUEPRINT
@@ -19,11 +23,12 @@ def v1_bundle(conditions=None) -> dict:
     return {"blueprint": blueprint}
 
 
-class V2ApiTests(unittest.TestCase):
+class V2ApiTestCase(unittest.TestCase):
     def setUp(self):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         self.use(DocumentStore(Path(tmpdir.name)))
+        self.use_limits(V2Limits())
         self.client = TestClient(app)
         self.other = TestClient(app)
 
@@ -31,6 +36,12 @@ class V2ApiTests(unittest.TestCase):
         store_patch = patch.object(app.state, "v2_store", store)
         store_patch.start()
         self.addCleanup(store_patch.stop)
+
+    def use_limits(self, limits):
+        limits_patch = patch.object(app.state, "v2_limits", limits)
+        limits_patch.start()
+        self.addCleanup(limits_patch.stop)
+        return limits
 
     def create_project(self) -> str:
         response = self.client.post("/api/v2/projects", json={"name": "town", "world_spec": world_spec_data()})
@@ -43,6 +54,8 @@ class V2ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201, response.text)
         return pid, response.json()
 
+
+class V2ApiTests(V2ApiTestCase):
     def test_another_session_gets_404_everywhere(self):
         pid, imported = self.imported()
         base = f"/api/v2/projects/{pid}"
@@ -202,6 +215,133 @@ class V2ApiTests(unittest.TestCase):
             for body in bodies:
                 with self.subTest(path=path, body=body):
                     self.assertLess(self.client.post(path, content=body, headers=headers).status_code, 500)
+
+
+class V2LimitTests(V2ApiTestCase):
+    EMPTY = {"world_spec": {}, "npc_document": {}}
+
+    def validate(self, client=None):
+        return (client or self.client).post("/api/v2/validate", json=self.EMPTY)
+
+    def assert_limited(self, response, status, retry_after):
+        self.assertEqual(response.status_code, status, response.text)
+        self.assertEqual(response.headers["retry-after"], str(retry_after))
+
+    def test_default_limits_match_the_design(self):
+        limits = V2Limits()
+
+        self.assertEqual(
+            {name: (item.limit, item.window_seconds) for name, item in limits.rates.items()},
+            {"validate": (30, 60), "imports": (10, 3600), "world_spec": (10, 60)},
+        )
+        self.assertEqual(limits.max_cpu_tasks, 2)
+
+    def test_validate_limit_is_per_session_and_the_window_slides(self):
+        now = [1000.0]
+        self.use_limits(V2Limits(rates={"validate": 2}, clock=lambda: now[0]))
+        self.assertEqual([self.validate().status_code for _ in range(2)], [200, 200])
+        now[0] += 15
+
+        self.assert_limited(self.validate(), 429, 45)
+        self.assertEqual(self.validate(self.other).status_code, 200)
+        now[0] += 45
+        self.assertEqual(self.validate().status_code, 200)
+
+    def test_import_and_world_spec_limits_and_free_get_routes(self):
+        self.use_limits(V2Limits(rates={"imports": 1, "world_spec": 1}, clock=lambda: 50.0))
+        pid, _ = self.imported()
+        self.assert_limited(self.client.post(f"/api/v2/projects/{pid}/imports", json=v1_bundle()), 429, 3600)
+        project = self.client.get(f"/api/v2/projects/{pid}").json()
+        url = f"/api/v2/projects/{pid}/world-spec"
+        headers = {"If-Match": project["world_spec_revision"]}
+        self.assertEqual(self.client.put(url, json=project["world_spec"], headers=headers).status_code, 200)
+        self.assert_limited(self.client.put(url, json=project["world_spec"], headers=headers), 429, 60)
+        for _ in range(50):
+            self.assertEqual(self.client.get(f"/api/v2/projects/{pid}").status_code, 200)
+
+    def test_a_full_memory_store_answers_503_with_retry_after(self):
+        self.use(DocumentStore(backend=MemoryBackend(max_total_bytes=10)))
+
+        response = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": world_spec_data()})
+
+        self.assert_limited(response, 503, 60)
+
+    def test_a_cpu_slot_is_released_after_every_kind_of_outcome(self):
+        limits = self.use_limits(V2Limits(max_cpu_tasks=1))
+        for body in (b"{", b"[1]", b"{}"):
+            self.client.post("/api/v2/validate", content=body, headers={"Content-Type": "application/json"})
+        with patch("api_v2.validate_npc", side_effect=RuntimeError("boom")), self.assertLogs("npc_simulator"):
+            self.assertEqual(self.validate().status_code, 500)
+
+        self.assertEqual(self.validate().status_code, 200)
+        self.assertTrue(limits.cpu.acquire(blocking=False))
+        limits.cpu.release()
+
+
+class V2CpuCapTests(unittest.IsolatedAsyncioTestCase):
+    BODY = {"world_spec": {}, "npc_document": {}}
+
+    def use_limits(self, limits):
+        limits_patch = patch.object(app.state, "v2_limits", limits)
+        limits_patch.start()
+        self.addCleanup(limits_patch.stop)
+
+    def client(self):
+        return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+
+    async def test_two_tasks_run_and_the_third_gets_503_without_using_its_quota(self):
+        self.use_limits(V2Limits(rates={"validate": 1}))
+        release = threading.Event()
+        running = threading.Semaphore(0)
+
+        def slow_validate(*args, **kwargs):
+            running.release()
+            if not release.wait(timeout=10):
+                raise TimeoutError("not released")
+            return {"production_readiness": "FAILED"}
+
+        with patch("api_v2.validate_npc", side_effect=slow_validate):
+            async with self.client() as first, self.client() as second, self.client() as third:
+                tasks = [asyncio.create_task(client.post("/api/v2/validate", json=self.BODY))
+                         for client in (first, second)]
+                try:
+                    for _ in range(2):
+                        self.assertTrue(await asyncio.to_thread(running.acquire, True, 5))
+                    busy = await third.post("/api/v2/validate", json=self.BODY)
+                finally:
+                    release.set()
+                finished = await asyncio.gather(*tasks)
+                # The refused session still has its one call.
+                retried = await third.post("/api/v2/validate", json=self.BODY)
+
+        self.assertEqual(busy.status_code, 503)
+        self.assertEqual(busy.headers["retry-after"], "2")
+        self.assertEqual([response.status_code for response in finished], [200, 200])
+        self.assertEqual(retried.status_code, 200)
+
+    async def test_an_unfinished_upload_does_not_hold_a_cpu_slot(self):
+        self.use_limits(V2Limits(max_cpu_tasks=1))
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow_body():
+            yield b'{"world_spec": {}, '
+            started.set()
+            await finish.wait()
+            yield b'"npc_document": {}}'
+
+        async with self.client() as slow, self.client() as quick:
+            upload = asyncio.create_task(
+                slow.post("/api/v2/validate", content=slow_body(), headers={"Content-Type": "application/json"})
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                during = await quick.post("/api/v2/validate", json=self.BODY)
+            finally:
+                finish.set()
+            completed = await upload
+
+        self.assertEqual(during.status_code, 200, during.text)
+        self.assertEqual(completed.status_code, 200, completed.text)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
+from api_limits import CPU_RETRY_AFTER_SECONDS, env_int
 from npcdoc.convert_v1 import ConversionError, convert_v1
 from npcdoc.losses import ImportLoss
 from npcdoc.models import ID_PATTERN, NpcDocument, WorldSpec, find_reference_problems
@@ -51,6 +52,15 @@ logger = logging.getLogger("npc_simulator")
 UNEXPECTED_ERROR_MESSAGE = "Unexpected server error."
 STORAGE_FAILURE_MESSAGE = "Stored data could not be read or written."
 _SECRET_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "SESSION_SECRET")
+# Routes with a per-session rate limit and a CPU slot. GET routes have neither. Edit and
+# export routes get their buckets when they are added.
+_CPU_ROUTES = {
+    ("POST", "/api/v2/validate"): "validate",
+    ("POST", "/api/v2/projects/{project_id}/imports"): "imports",
+    ("PUT", "/api/v2/projects/{project_id}/world-spec"): "world_spec",
+}
+# A full memory store frees room as idle sessions expire; the sweep runs about once a minute.
+_STORAGE_FULL_RETRY_AFTER_SECONDS = 60
 # Google API keys, wherever they come from.
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
 
@@ -87,6 +97,40 @@ def log_failure(context: str, exc: BaseException, body: Any = None) -> None:
     logger.error("%s\n%s", context, _API_KEY_PATTERN.sub("[REDACTED]", text).rstrip())
 
 
+def _too_many_requests(wait: int) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=f"Too many requests for this operation. Retry in {wait} seconds.",
+        headers={"Retry-After": str(wait)},
+    )
+
+
+async def _run_limited(bucket: str, request: Request, handle) -> Response:
+    limits = request.app.state.v2_limits
+    limiter = limits.rates[bucket]
+    session = request.state.owner_id
+    wait = limiter.retry_after(session)
+    if wait is not None:
+        raise _too_many_requests(wait)
+    # Receive the whole body before taking a slot, so that a slow upload cannot hold one.
+    # Parsing and the work itself happen while the slot is held.
+    await request.body()
+    if not limits.cpu.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503,
+            detail="The server is busy with other validation work. Retry shortly.",
+            headers={"Retry-After": str(CPU_RETRY_AFTER_SECONDS)},
+        )
+    try:
+        # Counted only now, so that a "busy" answer does not use up the session's quota.
+        wait = limiter.take(session)
+        if wait is not None:
+            raise _too_many_requests(wait)
+        return await handle(request)
+    finally:
+        limits.cpu.release()
+
+
 async def _cached_json(request: Request) -> Any:
     try:
         return await request.json()
@@ -99,9 +143,13 @@ class V2Route(APIRoute):
 
     def get_route_handler(self):
         handle = super().get_route_handler()
+        path = self.path
 
         async def guarded(request: Request) -> Response:
             try:
+                bucket = _CPU_ROUTES.get((request.method, path))
+                if bucket:
+                    return await _run_limited(bucket, request, handle)
                 return await handle(request)
             except (StarletteHTTPException, RequestValidationError, ClientDisconnect):
                 raise
@@ -133,32 +181,21 @@ _QUICK_CONFIGURATIONS = 1_000
 # --- Storage selection -----------------------------------------------------------------
 
 
-def _env_int(name: str, default: int, minimum: int) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(minimum, int(raw))
-    except ValueError:
-        logger.warning("Ignoring invalid %s; using %s.", name, default)
-        return default
-
-
 def create_store(persist: bool) -> DocumentStore:
     """File storage when generations are persisted, otherwise memory (the Cloud Run default)."""
     base = FILE_POLICY if persist else MEMORY_POLICY
     policy = StoragePolicy(
-        max_projects=_env_int("V2_MAX_PROJECTS", base.max_projects, 1),
-        max_npcs_per_project=_env_int("V2_MAX_NPCS_PER_PROJECT", base.max_npcs_per_project, 1),
-        max_revisions=_env_int("V2_MAX_REVISIONS", base.max_revisions, 2),
-        max_owner_bytes=_env_int("V2_MAX_OWNER_BYTES", base.max_owner_bytes, 1024),
-        max_document_bytes=_env_int("V2_MAX_DOCUMENT_BYTES", base.max_document_bytes, 1024),
+        max_projects=env_int("V2_MAX_PROJECTS", base.max_projects, 1),
+        max_npcs_per_project=env_int("V2_MAX_NPCS_PER_PROJECT", base.max_npcs_per_project, 1),
+        max_revisions=env_int("V2_MAX_REVISIONS", base.max_revisions, 2),
+        max_owner_bytes=env_int("V2_MAX_OWNER_BYTES", base.max_owner_bytes, 1024),
+        max_document_bytes=env_int("V2_MAX_DOCUMENT_BYTES", base.max_document_bytes, 1024),
     )
     if persist:
         return DocumentStore(policy=policy)
     backend = MemoryBackend(
-        ttl_seconds=_env_int("V2_MEMORY_TTL_SECONDS", MEMORY_TTL_SECONDS, 60),
-        max_total_bytes=_env_int("V2_MEMORY_TOTAL_BYTES", MEMORY_TOTAL_BYTES, 1024),
+        ttl_seconds=env_int("V2_MEMORY_TTL_SECONDS", MEMORY_TTL_SECONDS, 60),
+        max_total_bytes=env_int("V2_MEMORY_TOTAL_BYTES", MEMORY_TOTAL_BYTES, 1024),
     )
     return DocumentStore(policy=policy, backend=backend)
 
@@ -203,7 +240,11 @@ def _storage_errors():
     except DocumentTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from None
     except StorageFullError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers={"Retry-After": str(_STORAGE_FULL_RETRY_AFTER_SECONDS)},
+        ) from None
     except RevisionConflictError as exc:
         raise HTTPException(
             status_code=412,
