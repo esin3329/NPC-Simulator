@@ -1,0 +1,207 @@
+import json
+import os
+import re
+import subprocess
+import sys
+import unittest
+
+from pydantic import ValidationError
+
+from npcdoc import ids
+from npcdoc.models import ID_PATTERN, NpcDocument
+from tests.v2_fixtures import node, npc_data, option
+
+
+def raw_document(nodes, root) -> dict:
+    return {**npc_data(), "root_node": root, "nodes": nodes}
+
+
+class AssignIdTests(unittest.TestCase):
+    def test_valid_ids_are_kept_unchanged(self):
+        self.assertEqual(ids.assign_ids(npc_data()), npc_data())
+
+    def test_invalid_ids_are_normalized_and_links_follow(self):
+        data = raw_document(
+            [
+                node("시작", [option("첫 선택", "node-2"), option("b", "작별")]),
+                node("node-2", is_end=True),
+                node("작별", is_end=True),
+            ],
+            root="시작",
+        )
+        original = json.dumps(data, ensure_ascii=False)
+
+        result = ids.assign_ids(data)
+
+        node_ids = [item["id"] for item in result["nodes"]]
+        for value in node_ids + [item["id"] for item in result["nodes"][0]["options"]]:
+            self.assertRegex(value, ID_PATTERN)
+        self.assertEqual(len(set(node_ids)), 3)
+        self.assertEqual(result["root_node"], node_ids[0])
+        self.assertEqual([item["next_node_id"] for item in result["nodes"][0]["options"]], node_ids[1:])
+        self.assertEqual(json.dumps(data, ensure_ascii=False), original, "input must not be modified")
+        NpcDocument.model_validate(result)
+
+    def test_different_raw_ids_that_normalize_alike_stay_distinct(self):
+        data = raw_document([node("a b", is_end=True), node("a-b", is_end=True), node("a_b", is_end=True)], "a_b")
+
+        result = [item["id"] for item in ids.assign_ids(data)["nodes"]]
+
+        self.assertEqual(len(set(result)), 3)
+        self.assertEqual(result[2], "a_b")
+
+    def test_duplicate_raw_ids_remain_duplicates_for_the_model_to_reject(self):
+        for duplicate in ("same", "같음"):
+            with self.subTest(duplicate=duplicate):
+                data = raw_document([node(duplicate, is_end=True), node(duplicate, is_end=True)], duplicate)
+                with self.assertRaisesRegex(ValidationError, "duplicate node id"):
+                    NpcDocument.model_validate(ids.assign_ids(data))
+
+    def test_missing_ids_are_assigned_without_capturing_broken_links(self):
+        data = raw_document(
+            [
+                node("root", [option("", "node_2"), option("opt_1", "root")]),
+                {"speaker": "npc", "state_context": "Idle", "text": "id 없음", "is_end": True},
+            ],
+            "root",
+        )
+
+        result = ids.assign_ids(data)
+
+        self.assertEqual(result["nodes"][1]["id"], "node_3", "node_2 is already referenced")
+        self.assertEqual(result["nodes"][0]["options"][0]["next_node_id"], "node_2")
+        option_ids = [item["id"] for item in result["nodes"][0]["options"]]
+        self.assertEqual(option_ids, ["opt_2", "opt_1"])
+
+    def test_normalizing_a_broken_link_does_not_connect_it(self):
+        target = ids.normalize_id("없는 곳", "node")
+        data = raw_document([node("root", [option("a", "없는 곳")]), node(target, is_end=True)], "root")
+
+        result = ids.assign_ids(data)
+
+        self.assertNotIn(result["nodes"][0]["options"][0]["next_node_id"], {"root", target})
+
+    def test_long_ids_are_cut_but_stay_distinct(self):
+        first, second = (ids.normalize_id("x" * 200 + tail, "node") for tail in "ab")
+
+        self.assertEqual((len(first), len(second)), (128, 128))
+        self.assertNotEqual(first, second)
+
+    def test_malformed_shapes_are_left_for_the_model(self):
+        for data in ({}, {"nodes": "no"}, {"nodes": [1, None]}, {"nodes": [{"options": "no"}]}):
+            with self.subTest(data=data):
+                with self.assertRaises(ValidationError):
+                    NpcDocument.model_validate(ids.assign_ids(data))
+
+
+class LocKeyTests(unittest.TestCase):
+    def test_loc_keys_come_from_ids_and_are_unique(self):
+        data = npc_data()
+        # A node called "ambient" with option "line" must not collide with an ambient line.
+        data["nodes"].append(node("ambient", [option("line", "bye")]))
+        data["ambient_lines"] = [{"id": "line", "text": "혼잣말"}]
+        document = NpcDocument.model_validate(data)
+
+        result = ids.assign_loc_keys(document)
+
+        self.assertEqual(result.nodes[0].loc_key, "npc.guard_kim.root")
+        self.assertEqual(result.nodes[0].options[0].loc_key, "npc.guard_kim.root.opt_greet")
+        self.assertEqual(result.ambient_lines[0].loc_key, "bark.guard_kim.line")
+        keys = [item.loc_key for item in result.nodes]
+        keys += [choice.loc_key for item in result.nodes for choice in item.options]
+        keys += [line.loc_key for line in result.ambient_lines]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertIsNone(document.nodes[0].loc_key, "input must not be modified")
+        self.assertEqual(ids.assign_loc_keys(result), result)
+
+    def test_longest_ids_fit_the_model_limit(self):
+        longest = "a" * 128
+        data = raw_document([node(longest, [option(longest, longest)])], longest)
+        data["npc_id"] = longest
+
+        result = ids.assign_loc_keys(NpcDocument.model_validate(data))
+
+        NpcDocument.model_validate(result.model_dump())
+
+
+class CSharpNameTests(unittest.TestCase):
+    IDENTIFIER = r"^[A-Z_][A-Za-z0-9_]*$"
+
+    def test_pascal_case(self):
+        self.assertEqual(
+            ids.csharp_identifiers(["player.reputation", "quest.incinerator_key", "guard kim", "NPC"]),
+            {"NPC": "NPC", "guard kim": "GuardKim", "player.reputation": "PlayerReputation",
+             "quest.incinerator_key": "QuestIncineratorKey"},
+        )
+
+    def test_keywords_digits_korean_and_symbols_give_legal_identifiers(self):
+        names = ["class", "int", "namespace", "3rd_guard", "경비병", "경비대장", "guard 경비", "---", "", "__x"]
+
+        result = ids.csharp_identifiers(names)
+
+        for name, identifier in result.items():
+            with self.subTest(name=name):
+                self.assertRegex(identifier, self.IDENTIFIER)
+                self.assertLessEqual(len(identifier), 128)
+        self.assertEqual(result["class"], "Class")
+        self.assertEqual(result["3rd_guard"], "_3rdGuard")
+        self.assertEqual(len(set(result.values())), len(names))
+
+    def test_collisions_and_reserved_names_do_not_depend_on_order(self):
+        names = ["player.gold", "player_gold", "PlayerGold", "ToString", "NpcSimIds", "x" * 200, "x" * 201]
+
+        forward = ids.csharp_identifiers(names, reserved={"NpcSimIds"})
+        backward = ids.csharp_identifiers(reversed(names), reserved={"NpcSimIds"})
+
+        self.assertEqual(forward, backward)
+        self.assertEqual(len(set(forward.values())), len(names))
+        self.assertNotIn("ToString", forward.values())
+        self.assertNotIn("NpcSimIds", forward.values())
+        for identifier in forward.values():
+            self.assertRegex(identifier, self.IDENTIFIER)
+            self.assertLessEqual(len(identifier), 128)
+
+
+class YarnNameTests(unittest.TestCase):
+    def test_titles_are_unique_across_npcs(self):
+        keys = [("guard", "root"), ("merchant", "root"), ("a_b", "c"), ("a", "b_c")]
+
+        titles = ids.yarn_node_titles(keys)
+
+        self.assertEqual(titles[("guard", "root")], "npc_guard_root")
+        self.assertEqual(len(set(titles.values())), 4)
+        self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9_]+", title) for title in titles.values()))
+        self.assertEqual(titles, ids.yarn_node_titles(reversed(keys)))
+
+    def test_line_tag(self):
+        self.assertEqual(ids.yarn_line_tag("npc.guard.root"), "#line:npc.guard.root")
+        for bad in ("has space", "a#b", "", "a..b"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ids.yarn_line_tag(bad)
+
+
+class DeterminismTests(unittest.TestCase):
+    def test_output_is_identical_in_processes_with_different_hash_seeds(self):
+        script = (
+            "import json; from npcdoc import ids;"
+            "names=['경비병','a b','a-b','player.gold','player_gold'];"
+            "data={'root_node':'시작','nodes':[{'id':'시작','options':[{'next_node_id':'끝 1'}]},{'id':'끝 1'},{}]};"
+            "print(json.dumps([ids.assign_ids(data), ids.csharp_identifiers(set(names))], ensure_ascii=True))"
+        )
+        outputs = {
+            subprocess.run(
+                [sys.executable, "-c", script],
+                capture_output=True,
+                text=True,
+                check=True,
+                env={**os.environ, "PYTHONHASHSEED": seed},
+            ).stdout
+            for seed in ("1", "2", "3")
+        }
+
+        self.assertEqual(len(outputs), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
