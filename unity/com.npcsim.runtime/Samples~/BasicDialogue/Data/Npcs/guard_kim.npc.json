@@ -1,0 +1,64 @@
+{
+  "schema_version": "2.0",
+  "npc_id": "guard_kim",
+  "profile": {
+    "system_name": "guard_kim",
+    "display_name": "경비병 김",
+    "personality_tags": [
+      "신중함"
+    ],
+    "faction": "authority"
+  },
+  "root_node": "root",
+  "nodes": [
+    {
+      "id": "root",
+      "speaker": "npc",
+      "state_context": "Idle",
+      "text": "root 대사",
+      "options": [
+        {
+          "id": "opt_greet",
+          "text": "opt_greet 선택지",
+          "next_node_id": "bye",
+          "conditions": [],
+          "effects": []
+        },
+        {
+          "id": "opt_key",
+          "text": "opt_key 선택지",
+          "next_node_id": "trust",
+          "conditions": [
+            {
+              "var": "quest.incinerator_key",
+              "op": "==",
+              "value": "true"
+            }
+          ],
+          "effects": [
+            {
+              "action": "set_state",
+              "state": "Trusting"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bye",
+      "speaker": "npc",
+      "state_context": "Idle",
+      "text": "bye 대사",
+      "options": [],
+      "is_end": true
+    },
+    {
+      "id": "trust",
+      "speaker": "npc",
+      "state_context": "Trusting",
+      "text": "trust 대사",
+      "options": [],
+      "is_end": true
+    }
+  ]
+}
