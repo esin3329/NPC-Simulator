@@ -24,6 +24,8 @@ from npcdoc.losses import ImportLoss
 from npcdoc.models import (
     END_NODE_TEXT,
     MAX_EFFECTS,
+    MAX_NODES,
+    MAX_OPTIONS_PER_NODE,
     ORDERING_OPERATORS,
     VARIABLE_KEY_PATTERN,
     NpcDocument,
@@ -288,8 +290,9 @@ def _apply_conditions(nodes: list[dict], order: list[str], collected: dict, type
     new_variables: dict[str, str] = {}
     used: set[str] = set()
     converted = dropped = 0
+    node_positions = {node_id: index for index, node_id in enumerate(order)}
     for (node_id, position), entries in collected.items():
-        option = nodes[order.index(node_id)]["options"][position]
+        option = nodes[node_positions[node_id]]["options"][position]
         for name, operator, _, text, where, original in entries:
             kind = types[name]
             problem = None
@@ -325,6 +328,10 @@ def _read_nodes(blueprint: dict) -> tuple[str, dict]:
     raw_nodes = _object(dialogue.get("nodes"), "dialogue_system.nodes")
     if not raw_nodes:
         raise ConversionError("dialogue_system.nodes is empty")
+    # Checked before any other work: the v2 model would reject these anyway, but only after
+    # the whole input had been converted.
+    if len(raw_nodes) > MAX_NODES:
+        raise ConversionError(f"the blueprint has {len(raw_nodes)} nodes; the limit is {MAX_NODES}")
     nodes = {}
     for node_id, node in raw_nodes.items():
         node = _object(node, f"node '{node_id}'")
@@ -332,6 +339,10 @@ def _read_nodes(blueprint: dict) -> tuple[str, dict]:
         options = [] if options is None else options
         if not isinstance(options, list) or not all(isinstance(item, dict) for item in options):
             raise ConversionError(f"node '{node_id}' options must be a list of objects")
+        if len(options) > MAX_OPTIONS_PER_NODE:
+            raise ConversionError(
+                f"node '{node_id}' has {len(options)} options; the limit is {MAX_OPTIONS_PER_NODE}"
+            )
         nodes[str(node_id)] = {**node, "options": options}
     return _text(dialogue.get("root_node")), nodes
 
@@ -471,8 +482,9 @@ def _build_world_spec(
 
 def _import_losses(document: NpcDocument, order: list[str], log: _Log) -> list[ImportLoss]:
     losses = []
+    node_positions = {node_id: index for index, node_id in enumerate(order)}
     for (node_id, position), entries in log.losses.items():
-        node = document.nodes[order.index(node_id)]
+        node = document.nodes[node_positions[node_id]]
         option = node.options[position]
         if len(entries) > _MAX_LOSSES_PER_OPTION:
             hidden = len(entries) - _MAX_LOSSES_PER_OPTION + 1

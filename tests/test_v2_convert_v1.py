@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import orchestrator as orchestrator_module
+from npcdoc import convert_v1 as convert_v1_module
 from npcdoc.convert_v1 import ConversionError, convert_v1, convert_v1_file
 from npcdoc.models import END_NODE_TEXT, Condition, NpcDocument, WorldSpec
 from orchestrator import Orchestrator
@@ -560,6 +561,18 @@ class BadInputTests(unittest.TestCase):
         with self.assertRaises(ConversionError) as raised:
             convert_v1(broken)
         str(raised.exception).encode("utf-8")
+
+    def test_oversized_blueprints_are_rejected_before_any_conversion_work(self):
+        too_many_nodes = sample()
+        too_many_nodes["dialogue_system"]["nodes"] = {f"n{i}": v1_node("Idle") for i in range(501)}
+        too_many_options = sample()
+        too_many_options["dialogue_system"]["nodes"]["root"]["options"] = [v1_option("trust")] * 101
+        for blueprint, expected in ((too_many_nodes, "501 nodes"), (too_many_options, "101 options")):
+            with self.subTest(expected=expected), patch.object(
+                convert_v1_module, "_build_nodes", side_effect=AssertionError("conversion started")
+            ):
+                with self.assertRaisesRegex(ConversionError, expected):
+                    convert_v1(blueprint)
 
     def test_unconvertible_input_raises_conversion_error_with_a_reason(self):
         too_long = sample()

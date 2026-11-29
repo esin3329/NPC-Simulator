@@ -30,6 +30,8 @@ from pydantic import (
 
 SCHEMA_VERSION = "2.0"
 MAX_EFFECTS = 20
+MAX_NODES = 500
+MAX_OPTIONS_PER_NODE = 100
 # Line of the end nodes the v1 converter adds. Players would see it, so lint keeps reporting it.
 END_NODE_TEXT = "(대화 종료)"
 
@@ -194,7 +196,7 @@ class Node(_Model):
     state_context: str = Field(min_length=1, max_length=128)
     text: str = Field(min_length=1, max_length=4000)
     is_end: bool = False
-    options: list[Option] = Field(default_factory=list, max_length=100)
+    options: list[Option] = Field(default_factory=list, max_length=MAX_OPTIONS_PER_NODE)
     loc_key: str | None = Field(default=None, max_length=400, pattern=LOC_KEY_PATTERN)
 
     @model_validator(mode="after")
@@ -224,7 +226,7 @@ class NpcDocument(_Model):
     profile: NpcProfile
     root_node: str = Field(min_length=1, max_length=128)
     # Arrays instead of v1's id-keyed object, so a response_schema can describe them.
-    nodes: list[Node] = Field(min_length=1, max_length=500)
+    nodes: list[Node] = Field(min_length=1, max_length=MAX_NODES)
     ambient_lines: list[AmbientLine] = Field(default_factory=list, max_length=100)
 
     @model_validator(mode="after")
