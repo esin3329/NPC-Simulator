@@ -223,9 +223,34 @@ def yarn_node_titles(node_keys: Iterable[tuple[str, str]]) -> dict[tuple[str, st
     }
 
 
-def yarn_line_tag(loc_key: str) -> str:
-    """The #line tag for a loc key. A tag may not contain whitespace or "#". Whether ysc
-    accepts dots in a hand-written tag still has to be checked (design-v2.md 3.2)."""
+_HASHED_LINE_TAG_LENGTH = 12
+
+
+def _require_loc_key(loc_key: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*", loc_key):
         raise ValueError(f"'{loc_key}' is not a valid loc key")
-    return f"#line:{loc_key}"
+    return loc_key
+
+
+def yarn_line_tag(loc_key: str) -> str:
+    """The #line tag for a loc key. A tag may not contain whitespace or "#". Whether ysc
+    accepts dots in a hand-written tag still has to be checked (design-v2.md 3.2). If it
+    does not, use hashed_yarn_line_tags instead."""
+    return f"#line:{_require_loc_key(loc_key)}"
+
+
+def hashed_yarn_line_tags(loc_keys: Iterable[str]) -> dict[str, str]:
+    """Fallback tags without dots (design-v2.md 1.3.2): "#line:" plus the first 12 hex digits
+    of the loc key's sha256. Returns {loc_key: tag}; the export puts this table in its
+    manifest. Dots are not replaced with "_", which would merge npc.a_b.c with npc.a.b_c."""
+    result: dict[str, str] = {}
+    owners: dict[str, str] = {}
+    for loc_key in sorted(set(loc_keys)):
+        digest = hashlib.sha256(_require_loc_key(loc_key).encode("ascii")).hexdigest()
+        tag = f"#line:{digest[:_HASHED_LINE_TAG_LENGTH]}"
+        if tag in owners:
+            # 48 bits make this practically impossible, but a shared tag would mix translations.
+            raise ValueError(f"loc keys '{owners[tag]}' and '{loc_key}' share the tag {tag}")
+        owners[tag] = loc_key
+        result[loc_key] = tag
+    return result

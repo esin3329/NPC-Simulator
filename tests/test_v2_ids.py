@@ -1,9 +1,11 @@
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
@@ -195,6 +197,23 @@ class YarnNameTests(unittest.TestCase):
         self.assertTrue(all(re.fullmatch(r"[A-Za-z0-9_]+", title) for title in titles.values()))
         self.assertEqual(titles, ids.yarn_node_titles(reversed(keys)))
 
+    def test_hashed_line_tags_are_the_sha256_prefix_and_keep_similar_keys_apart(self):
+        keys = ["npc.a_b.c", "npc.a.b_c", "bark.guard.line"]
+
+        tags = ids.hashed_yarn_line_tags(keys)
+
+        for key in keys:
+            self.assertEqual(tags[key], "#line:" + hashlib.sha256(key.encode()).hexdigest()[:12])
+        self.assertEqual(len(set(tags.values())), 3)
+        self.assertEqual(tags, ids.hashed_yarn_line_tags(reversed(keys + keys)))
+        with self.assertRaises(ValueError):
+            ids.hashed_yarn_line_tags(["has space"])
+
+    def test_a_hash_collision_is_an_error_not_a_shared_tag(self):
+        with patch.object(ids, "_HASHED_LINE_TAG_LENGTH", 0):
+            with self.assertRaisesRegex(ValueError, "share the tag"):
+                ids.hashed_yarn_line_tags(["npc.a.b", "npc.a.c"])
+
     def test_line_tag(self):
         self.assertEqual(ids.yarn_line_tag("npc.guard.root"), "#line:npc.guard.root")
         for bad in ("has space", "a#b", "", "a..b"):
@@ -204,6 +223,29 @@ class YarnNameTests(unittest.TestCase):
 
 
 class DeterminismTests(unittest.TestCase):
+    def test_hash_suffixes_come_from_sha256_in_every_process(self):
+        script = (
+            "import json; from npcdoc import ids;"
+            "print(json.dumps([ids.csharp_base_identifier('\\uacbd\\ube44\\ubcd1'),"
+            "ids.hashed_yarn_line_tags(['npc.guard.root'])]))"
+        )
+        outputs = [
+            json.loads(
+                subprocess.run(
+                    [sys.executable, "-c", script],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    env={**os.environ, "PYTHONHASHSEED": seed},
+                ).stdout
+            )
+            for seed in ("1", "999")
+        ]
+
+        suffix = hashlib.sha256("경비병".encode()).hexdigest()[:8]
+        tag = "#line:" + hashlib.sha256(b"npc.guard.root").hexdigest()[:12]
+        self.assertEqual(outputs, [[f"Id_{suffix}", {"npc.guard.root": tag}]] * 2)
+
     def test_output_is_identical_in_processes_with_different_hash_seeds(self):
         script = (
             "import json; from npcdoc import ids;"
