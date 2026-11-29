@@ -856,6 +856,37 @@ class ProductRegressionTests(unittest.TestCase):
         self.assertEqual(result["status"], "NEEDS_REVIEW")
         self.assertEqual(result["metrics"]["healing_attempts"], 0)
 
+    def test_client_api_key_never_reaches_server_logs(self):
+        secret = "client-secret-key-for-logs"
+        failure = RuntimeError(f"provider rejected key {secret}")
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            test_orchestrator.persist_job_state = False
+            with patch("main.orchestrator", test_orchestrator), patch.object(
+                orchestrator_module, "run_design_agent", side_effect=failure
+            ):
+                with self.assertLogs("npc_simulator", level="ERROR") as sync_logs:
+                    with self.assertRaises(HTTPException):
+                        generate_npc_assets(
+                            GenerateNpcRequest(user_prompt="테스트 NPC", client_api_key=secret), api_request()
+                        )
+
+                with self.assertLogs("npc_simulator", level="ERROR") as job_logs:
+                    job = test_orchestrator.create_generation_job(
+                        GenerateNpcRequest(user_prompt="테스트 NPC", client_api_key=secret)
+                    )
+                    for _ in range(100):
+                        current = test_orchestrator.get_generation_job(job["job_id"])
+                        if current["status"] == "FAILED":
+                            break
+                        time.sleep(0.02)
+
+        for output in (sync_logs.output, job_logs.output):
+            text = "\n".join(output)
+            self.assertIn("[REDACTED]", text)
+            self.assertIn("Traceback", text)
+            self.assertNotIn(secret, text)
+
     def test_persistence_defaults_off_on_cloud_run(self):
         env = {key: value for key, value in os.environ.items() if key != "PERSIST_GENERATIONS"}
         with patch.dict(os.environ, {**env, "K_SERVICE": "npc-simulator"}, clear=True):

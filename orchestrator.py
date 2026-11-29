@@ -5,6 +5,7 @@ import os
 import re
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
@@ -62,6 +63,17 @@ def public_error_message(exc: BaseException) -> str:
         if code in {400, 401, 403}:
             return API_REQUEST_REJECTED_MESSAGE.format(code=code)
     return GENERATION_FAILED_MESSAGE
+
+
+def log_generation_failure(context: str, exc: BaseException, secret: str | None) -> None:
+    """Log a failure with its traceback, with the user's API key removed from every line.
+
+    SDK and transport errors can echo request details, and the README promises that client
+    API keys never reach logs."""
+    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    if secret:
+        text = text.replace(secret, "[REDACTED]")
+    logger.error("%s\n%s", context, text.rstrip())
 
 
 def _default_persist_generations() -> str:
@@ -557,7 +569,7 @@ class Orchestrator:
             )
         except Exception as exc:
             # Details stay in server logs; SDK errors can include request internals.
-            logger.exception("Generation job %s failed", job_id)
+            log_generation_failure(f"Generation job {job_id} failed", exc, request.client_api_key)
             message = public_error_message(exc)
             self._set_job(job_id, status="FAILED", stage="failed", error=message, message=message)
         finally:

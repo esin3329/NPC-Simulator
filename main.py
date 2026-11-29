@@ -1,4 +1,3 @@
-import logging
 import os
 from pathlib import Path
 
@@ -7,10 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from api_security import RequestBodyLimitMiddleware, SessionCookieMiddleware
-from orchestrator import GENERATION_FAILED_MESSAGE, QUOTA_EXCEEDED_MESSAGE, Orchestrator, public_error_message
+from orchestrator import GENERATION_FAILED_MESSAGE, QUOTA_EXCEEDED_MESSAGE, Orchestrator, log_generation_failure, public_error_message
 from schemas import GenerateNpcRequest
 
-logger = logging.getLogger("npc_simulator")
 app = FastAPI(title="XPRIZE NPC Multi-Agent Server")
 orchestrator = Orchestrator()
 BASE_DIR = Path(__file__).resolve().parent
@@ -87,7 +85,7 @@ def generate_npc_assets(body: GenerateNpcRequest, request: Request):
     try:
         return orchestrator.execute_pipeline(body, owner_id=owner_id)
     except Exception as exc:
-        logger.exception("Synchronous generation failed")
+        log_generation_failure("Synchronous generation failed", exc, body.client_api_key)
         message = public_error_message(exc)
         if message == QUOTA_EXCEEDED_MESSAGE:
             raise HTTPException(status_code=429, detail=message)

@@ -99,9 +99,9 @@ CORS_ORIGINS=*
 
 배포에서는 `PERSIST_GENERATIONS=false`, `PERSIST_GENERATION_JOBS=false`, 필요한 `SESSION_SECRET`, 명시적인 `CORS_ORIGINS`를 설정하세요. 사용자 API 키는 요청 본문으로만 전송되며 response, 로그, 저장 bundle에는 포함하지 않습니다. 세션 rate limit은 process-local best effort라서 강한 사용자별 quota 또는 결제 한도가 아닙니다.
 
-`K_SERVICE` 환경 변수가 있으면(Cloud Run) `PERSIST_GENERATIONS` 기본값은 `false`입니다. 명시적으로 설정하면 그 값을 따릅니다.
+`K_SERVICE` 환경 변수가 있으면(Cloud Run) `PERSIST_GENERATIONS` 기본값은 `false`입니다. 명시적으로 설정하면 그 값을 따릅니다. `PERSIST_GENERATION_JOBS` 기본값은 `PERSIST_GENERATIONS`를 따르므로 Cloud Run에서는 job 상태 영속화도 함께 꺼집니다(Cloud Run 파일시스템은 인스턴스별 메모리라 재시작 후 남지 않습니다).
 
-사용자에게는 Gemini 할당량 초과(429)와 API 키/요청 거부(400/401/403)만 구체적인 고정 메시지로 보여 주고, 그 밖의 오류 상세는 서버 로그에만 남깁니다.
+사용자에게는 Gemini 할당량 초과(429)와 API 키/요청 거부(400/401/403)만 구체적인 고정 메시지로 보여 주고, 그 밖의 오류 상세는 서버 로그에만 남기며, 로그에 남길 때도 사용자 API 키는 `[REDACTED]`로 치환합니다.
 
 본문이 `MAX_REQUEST_BODY_BYTES`를 넘으면 API가 `413`을 반환합니다. 동시 생성 또는 세션 시간당 제한은 `429`와 `Retry-After` 헤더로 반환됩니다.
 
