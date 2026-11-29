@@ -1,0 +1,502 @@
+# NPC Simulator v2 설계: 실무 투입 가능한 NPC 파이프라인
+
+- 상태: **v0.4** (사용자 결정 D1~D4 확정, 2차 리서치 반영, 1단계 구현 작업 목록 추가: 6절)
+- 기준 코드: `claude/project-evaluation-bfa680` (PR #1, 머지 커밋 `5b5b4fe`)
+- 작성: 설계 담당 세션
+- 범위: 아키텍처, 반복 편집 흐름과 API, export 형식, 단계별 로드맵
+
+> `[R-n]` 표시는 리서치 결과에 근거한 결정입니다(부록 B). 그중 **미확인**으로 남은 항목은 PoC나 후속 조사를 거쳐 확정합니다.
+
+---
+
+## 0. 요약
+
+| 항목 | v1 (현재) | v2 (제안) |
+|---|---|---|
+| Unity 코드 | NPC마다 LLM이 C#을 새로 생성 | **고정 Unity 런타임 패키지** 1개 + NPC는 **데이터만** 생성 |
+| 컴파일 보장 | 정규식 검사, 보장 없음 | 런타임은 CI에서 Unity로 컴파일·테스트, 생성물은 데이터라 컴파일 대상이 아님 |
+| NPC 간 일관성 | 없음 (NPC마다 클래스·API가 다름) | 프로젝트 단위 **World Spec**(상태 어휘, 변수, 팩션)을 모든 NPC가 공유 |
+| 수정 | 전체 재생성 | 노드 단위 편집과 **범위를 정한 부분 재생성**, 버전 관리 |
+| 검증 | LLM이 지어낸 `runtime_simulation_sandbox` | **결정적 그래프 검증 + 시뮬레이터**(도달 가능성, 막다른 길, 조건 변수) |
+| LLM 출력 강제 | 프롬프트 계약만 사용(`nodes`가 동적 키 dict라 `response_schema`를 못 씀) | `nodes`를 **배열 `[{id, ...}]`**로 바꾸고 `response_schema`로 강제 |
+| export | JSON 번들 1개 | Unity zip(데이터 .json, 선택적 상수 .cs, README) + **Yarn Spinner(.yarn) 1순위 어댑터** |
+| 인프라 | 인메모리 job, 인증 없음 | DB + 작업 큐, 워크스페이스 API 키 인증 |
+
+핵심 결정: **LLM은 C#을 쓰지 않는다. LLM은 스키마가 정해진 데이터만 쓰고, 코드는 사람이 관리하는 런타임과 결정적 템플릿이 만든다.**
+
+---
+
+## 1. 권장 아키텍처
+
+### 1.1 선택지 비교
+
+| | A. 현재 방식 (NPC별 LLM C#) | B. 고정 런타임 + 생성 데이터 (**권장**) | C. 외부 대화 엔진 (Yarn Spinner/Ink) 에 위임 |
+|---|---|---|---|
+| 컴파일 보장 | 없음. NPC마다 검증해야 함 | 런타임은 한 번 검증. 데이터는 스키마로 검증 | 엔진 컴파일러가 보장 |
+| 일관성 | NPC마다 API가 다름 | 모든 NPC가 같은 컴포넌트·API | 엔진 규약을 따름 |
+| 게임 쪽 통합 | 매번 다른 클래스에 연결 | `NpcController` 하나에 데이터 에셋만 교체 | 엔진 사용법 학습이 필요 |
+| 상태(FSM) 표현 | 코드에 하드코딩 | 데이터(상태 목록, 전이 규칙) | 대화는 강하지만 NPC 상태 FSM은 직접 만들어야 함 |
+| 부분 수정 | 코드 전체 재생성 | 데이터 필드 수정, 재임포트 | 스크립트 텍스트 수정 |
+| LLM 비용 | 코드 생성과 self-healing 반복으로 큼 | 데이터 생성만 해서 작음 | 스크립트 생성만 해서 작음 |
+| 우리 제품의 차별점 | "코드를 써 준다"뿐 | 설계부터 검증, 편집, 임포트까지 이어지는 워크플로 | 엔진에 종속됨 |
+
+**결정: B를 기본으로 하고, C는 export 어댑터로 지원한다(Yarn Spinner 1순위).** `[R-1]`
+- 근거: LLM이 생성한 Unity C#이 주로 실패하는 원인은 존재하지 않는 API를 지어내는 것(API 환각)과 통합 실패라는 연구가 있다(부록 B). B는 이 두 원인을 구조적으로 없앤다. 단, A와 B를 직접 비교한 벤치마크는 찾지 못했다. 그래서 1단계 완료 기준에 우리 데이터로 측정하는 항목을 넣었다.
+- 이미 Yarn Spinner를 쓰거나 쓸 의향이 있는 팀은 `.yarn` export로 대화를 Yarn 런타임에서 돌리고, NPC 프로필과 수치는 JSON(ScriptableObject 호환)으로 함께 받는다.
+- 그 밖의 팀은 우리 런타임 패키지를 쓴다.
+- A는 v2에서 제거한다. 커스텀 동작 스텁만 결정적 템플릿으로 생성한다(1.4).
+- 검토한 중간안: C#을 LLM으로 **오프라인 생성**하고, 사람이 검토하고 컴파일 검증한 다음 커밋하는 방식. 런타임 패키지 자체를 개발할 때 개발 보조로만 쓰고, 최종 사용자 생성 흐름에는 넣지 않는다.
+
+트레이드오프:
+- 런타임 패키지를 직접 유지보수해야 한다(Unity 버전 호환, 패키지 버전 관리).
+- 표현력이 런타임 기능 범위로 제한된다. 대신 확장 지점(조건 평가기와 액션 핸들러 인터페이스)을 둬서 게임 고유 로직은 사용자 코드로 연결한다.
+- Yarn 경로와 자체 런타임 경로 두 가지를 지원하는 비용이 든다. 대신 **원본(single source of truth)은 항상 우리 v2 JSON 문서**로 두고, Yarn은 그 문서에서 단방향으로 변환한다. Yarn을 원본으로 삼지 않는 이유는 노드·옵션 단위 안정 ID, 부분 재생성 잠금, 타입 있는 조건 검증을 구조화된 JSON에서 하는 편이 훨씬 단순하기 때문이다.
+
+### 1.2 전체 구조
+
+```text
+                       ┌─────────────────────────── 서버 (Cloud Run) ───────────────────────────┐
+Browser / Unity Editor │  FastAPI  ──►  DB (projects, npcs, revisions, jobs)                     │
+  ─ 인증된 API 호출 ─► │     │                                                                   │
+                       │     └─► 작업 큐 ─► Worker                                               │
+                       │                   ├─ Generate  (LLM: blueprint 데이터 생성)              │
+                       │                   ├─ Regenerate(LLM: 범위 지정 부분 재생성)              │
+                       │                   ├─ Validate  (결정적: 스키마 + 그래프 + 시뮬레이션)    │
+                       │                   └─ Export    (결정적: zip, Yarn, Ink 변환)             │
+                       └─────────────────────────────────────────────────────────────────────────┘
+                                                   │ zip
+                                                   ▼
+Unity 프로젝트:  com.npcsim.runtime (UPM 패키지, 고정 코드)
+                 ├─ NpcDefinition (ScriptableObject)  ◄── JSON 임포터 (ScriptedImporter)
+                 ├─ NpcController (MonoBehaviour: 상태 머신 + 대화 실행)
+                 ├─ IConditionEvaluator / IActionHandler (게임 쪽 확장 지점)
+                 └─ NpcSimVariables (World Spec 변수 저장소)
+```
+
+### 1.3 데이터 모델 (v2 스키마)
+
+v1 `NpcBlueprint`에서 바뀌는 점:
+
+1. **World Spec (프로젝트 단위, 신규).** 모든 NPC가 공유한다.
+   ```json
+   {
+     "schema_version": "2.0",
+     "project_id": "prj_...",
+     "states": ["Idle", "Guarded", "Trusting", "Hostile"],
+     "variables": [
+       {"key": "player.reputation", "type": "int", "default": 0},
+       {"key": "quest.incinerator_key", "type": "bool", "default": false}
+     ],
+     "factions": ["scavengers", "authority"],
+     "actions": ["give_item", "start_quest", "set_variable"]
+   }
+   ```
+2. **조건은 자유 dict가 아니라 타입이 있는 식으로 바꾼다.**
+   - `required_conditions: {}`를 `conditions: [{"var": "player.reputation", "op": ">=", "value": 10}]`로 바꾼다.
+   - `op`는 `== != > >= < <=`로 제한하고, 여러 조건은 AND로 묶는다. OR가 필요하면 옵션을 나눈다.
+   - `var`는 World Spec에 선언된 키여야 한다(검증 대상).
+3. **옵션에 효과를 추가한다.** `anyOf`를 피하려고 액션마다 다른 `args` 대신 **평평한 단일 객체**를 쓴다: `effects: [{"action": "set_variable", "key": "player.reputation", "value": "5"}, {"action": "set_state", "state": "Trusting"}]`. `action`은 enum이고 `key`, `value`, `state`, `item_id`는 모두 선택 필드다. 액션마다 필요한 필드는 서버가 검증한다. 조건의 `value`도 같은 이유로 문자열로 받고, 서버가 변수 타입에 맞게 변환한다.
+4. **상태 전이를 명시한다.** 현재는 상태가 노드의 `state_context`에서 암묵적으로 정해진다. v2에서는 `set_state` 효과로 명시하고, 노드의 `state_context`는 "이 노드가 이 상태에서만 열린다"는 진입 조건으로 쓴다.
+5. **ID를 안정적으로 유지한다.** 노드 ID는 생성 후 바뀌지 않는다. 부분 재생성과 diff의 기준이 된다.
+5-1. **`nodes`를 dict에서 배열로 바꾼다.** `[R-4]`
+   - v1: `"nodes": {"root": {...}, "node_2": {...}}`. 지금은 `response_schema` 없이 프롬프트 계약에만 의존한다(`design_agent.py`는 `response_mime_type`만 씀).
+   - v2: `"nodes": [{"id": "root", ...}, {"id": "node_2", ...}]`, 옵션도 `[{"id": "opt_1", ...}]`
+   - 결정: **LLM 출력 스키마와 저장 문서 모두 배열 형식**으로 통일한다. 서버는 `id` 중복을 오류로 처리하고, 내부 계산에서만 dict 인덱스를 만든다.
+   - 2차 리서치 결과, 공식 문서는 `additionalProperties`를 지원 목록에 올려 두었다. 1차 때 들은 "동적 키 맵은 거부된다"는 보고와 어긋난다. 그래도 배열을 유지하는 이유:
+     ① 2.5-flash에서 실제로 동작하는지는 실측 전까지 모른다.
+     ② `maxItems`/`minItems`는 강제되므로 노드·옵션 수 상한을 스키마로 걸 수 있다.
+     ③ 순서가 보존되어 편집 연산과 diff가 `id` 기준으로 단순해진다.
+     ④ 옵션과 노드가 같은 표현 방식(배열 + `id`)을 쓴다.
+   - 스키마 작성 규칙(공식 지원 범위 기준):
+     - 쓴다: `enum`(상태, 변수 키, 연산자, 액션 ID는 World Spec 값으로 enum을 만든다), `minItems`/`maxItems`, `minimum`/`maximum`
+     - **무시되므로 서버에서 검증한다:** `minLength`/`maxLength`, `uniqueItems`(id 고유성), `min/maxProperties`, `contains`. 기준 코드 `schemas.py`의 Pydantic 길이 제한(`max_length`)을 그대로 이어받는다.
+     - **피한다:** `anyOf`(분기 수만큼 복잡도가 곱해짐), 깊은 중첩(400 INVALID_ARGUMENT, 상한 미공개)
+     - 중첩 깊이 목표: 루트에서 리프까지 **4단계 이하**(`root → nodes[] → options[] → conditions[]/effects[]`의 원소 객체). 실측(6절 T0)으로 확정한다.
+   - 서버 검증기가 계속 맡는 것: 링크 무결성, 상태 일치, 도달성, 순환, 깊이. 스키마로는 표현할 수 없다.
+6. **로컬라이즈 키를 둔다.** `text`와 함께 `loc_key`(예: `npc.guard_kim.n_root`)를 결정적으로 부여해 Unity Localization이나 CSV export에 연결한다.
+7. **`runtime_simulation_sandbox`는 제거한다.** LLM이 지어낸 대화 로그 대신, 서버가 그래프를 직접 실행하는 결정적 시뮬레이션(2.4)으로 바꾼다.
+8. **`schema_version`을 모든 문서에 둔다.** 런타임 임포터는 지원하지 않는 버전을 명시적으로 거부한다.
+
+### 1.4 C# 코드가 생기는 곳 (전부 결정적)
+
+| 산출물 | 생성 주체 | 컴파일 검증 |
+|---|---|---|
+| `com.npcsim.runtime` 패키지 | 사람이 작성, 버전 관리 | Unity CI(버전 매트릭스)에서 컴파일과 PlayMode 테스트 |
+| `NpcSimIds.g.cs` (상태, 변수, 노드 ID 상수, 선택 사항) | 서버의 **템플릿**(LLM 아님) | 템플릿 단위 테스트. 식별자 정규화(C# 키워드, 숫자 시작, 한글)를 테스트로 확인하고, 생성 결과 샘플을 Unity CI에서 컴파일 |
+| 커스텀 액션 스텁 (`partial class` + `IActionHandler` 구현 뼈대) | 템플릿 | 위와 같음 |
+
+LLM이 만든 C#은 v2에 존재하지 않는다. 그래서 self-healing 루프(코드 수리)는 없어지고, 데이터 검증 실패 시 **데이터 재생성**(design agent의 `previous_error` 재시도, 이미 v1에 있음)만 남는다.
+
+**컴파일 검증 전략** `[R-3]`
+- 런타임이 고정이므로, 컴파일 검증은 **런타임 패키지를 릴리스할 때 Unity CI에서 한 번** 하면 된다. 요청마다 하는 검증은 필요 없다.
+- 템플릿 출력은 입력이 식별자 문자열뿐이다. 그래서 식별자 정규화 테스트와 대표 샘플 CI 컴파일로 충분하다고 본다.
+- 서버에서 요청마다 하는 헤드리스 컴파일(dotnet SDK Docker 이미지 + 직접 만든 UnityEngine 스텁 어셈블리 + Roslyn)은 2차 리서치에서도 근거를 찾지 못했다(netstandard 참조 세트를 명시해야 할 가능성 있음). LLM이 만든 C#이 없어진 v2에서는 필요성도 낮다. **보류**로 두고 로드맵에서 뺀다. 사용자 C# 생성 기능을 다시 검토할 때만 재개한다.
+
+### 1.5 인프라
+
+- **저장소:** Cloud SQL(Postgres)이나 Firestore. 테이블은 `workspaces`, `api_keys`(해시로 저장), `projects`(World Spec), `npcs`, `npc_revisions`(전체 문서 스냅샷과 부모 리비전, 변경 사유), `jobs`.
+- **작업 실행:** Cloud Tasks나 Pub/Sub로 job을 넣고 worker 엔드포인트가 처리한다. job 상태는 DB에 둔다. 인스턴스 수와 상관없이 조회되고, 서버가 재시작돼도 유지된다.
+- **동시성 제한:** 현재 `MAX_ACTIVE_JOBS`(프로세스 메모리)를 워크스페이스 단위 쿼터(DB 카운터나 큐 동시성 설정)로 바꾼다.
+- **인증:** 워크스페이스 API 키(`Authorization: Bearer nps_...`)를 쓰고, 대시보드는 같은 키로 로그인하거나 OAuth를 붙인다(2단계).
+- **사용자 Gemini 키 (D3 확정):** v1 원칙(저장하지 않고 job 1회에만 사용)을 유지한다. 1~2단계에는 사용자 키 job을 요청을 받은 인스턴스 안에서 실행한다(현재 방식). 3단계에서 큐를 도입할 때 **KMS 봉투 암호화 + TTL 15분 이하**로 job payload에 넣고, 처리 직후 폐기한다.
+
+**기준 코드(`5b5b4fe`)에 이미 있는 것 → 1단계는 이 위에 짓는다**
+- 서명 세션 쿠키(`api_security.SessionCookieMiddleware`, `SESSION_SECRET`)와 `owner_id`별 job·결과 격리
+- 요청 본문 한도 413(`RequestBodyLimitMiddleware`, 기본 64KB)
+- 세션당 시간당 생성 한도(`MAX_GENERATIONS_PER_HOUR`, 기본 10)와 `MAX_ACTIVE_JOBS`
+- 파일 기반 job 상태 영속화(인스턴스 1개 전제). Cloud Run에서는 `PERSIST_GENERATIONS` 기본값이 꺼짐
+- 엄격한 blueprint 의미 검증(base_states 중복, 도달성, **순환 금지**, `max_dialogue_depth`)
+
+따라서 1단계의 "소유자" 개념은 **세션 `owner_id`**로 한다. 3단계에서 워크스페이스 키 인증을 붙이면 `owner_id`를 워크스페이스 ID로 바꾸고, 세션 쿠키 방식은 익명 체험 모드로 남긴다.
+
+---
+
+## 2. 반복 편집 흐름
+
+### 2.1 사용자 시나리오
+
+1. 프로젝트를 만들고 World Spec을 설정한다(템플릿에서 시작하거나 LLM 초안을 받아 편집).
+2. 컨셉을 입력해 NPC를 생성한다. 리비전 r1이 생기고 검증 리포트가 붙는다.
+3. 대시보드 그래프 편집기에서 노드 텍스트를 직접 고친다. **LLM 호출 없이** r2가 생기고 즉시 재검증된다.
+4. "이 노드 아래 분기 2개 추가", "이 NPC를 더 적대적으로" 같은 지시로 **범위를 정해 재생성**한다. r3가 diff 미리보기와 함께 생긴다.
+5. 사용자가 diff를 승인하거나 되돌린다.
+6. export로 zip을 받아 Unity에 넣는다. 다시 export하면 같은 ID라 에셋이 덮어써진다(씬 참조 유지).
+
+### 2.2 편집 연산 (서버가 결정적으로 적용)
+
+모든 편집은 **연산 목록**으로 표현한다. JSON Patch보다 도메인에 맞고 검증하기 쉽다.
+
+| op | 인자 | 비고 |
+|---|---|---|
+| `update_node` | `node_id`, `fields{text, speaker, state_context}` | |
+| `add_node` / `remove_node` | `node`, `node_id` | 삭제하면 그 노드를 가리키는 옵션은 검증 오류로 표시 |
+| `add_option` / `update_option` / `remove_option` | `node_id`, `option_id`, ... | 옵션에도 안정 ID(`opt_...`) 부여 |
+| `rename_state` | `from`, `to` | World Spec에서 하면 프로젝트의 모든 NPC에 전파 |
+| `update_profile` | `fields` | |
+
+### 2.3 부분 재생성 범위
+
+| scope | LLM 입력 | LLM이 바꿀 수 있는 것 |
+|---|---|---|
+| `node_text` | 노드와 주변 문맥(부모, 자식 노드) | 해당 노드의 텍스트만 |
+| `subtree` | 대상 노드와 지시문 | 대상 아래의 노드와 옵션 추가·수정(바깥은 잠금) |
+| `tone` | 전체 문서와 지시문 | 텍스트만(구조와 ID 고정) |
+| `ambient_lines` | 프로필 | 보너스 대사(v1 bulk_generator를 대체) |
+| `full` | 컨셉 | 전체(새 리비전, ID 새로 부여) |
+
+원칙: **LLM 출력은 연산 목록이나 잠긴 영역 밖만 채운 부분 문서로 받는다.** 서버가 적용한 다음 검증한다. 잠긴 ID를 건드리거나 범위를 벗어나면 그 출력은 거부하고 재시도한다. 각 scope마다 전용 `response_schema`를 둔다(배열 형식이라 가능, 1.3의 5-1).
+
+**모델 배정과 비용** `[R-4]` (가격은 1M 토큰당 입력/출력, 제3자 집계, 확인 필요)
+- `full`, `subtree`: Gemini 2.5 Flash($0.30 / $2.50). 구조 생성 품질이 중요하다.
+- `node_text`, `tone`, `ambient_lines`: Flash-Lite(약 $0.10 / $0.40)를 기본으로 하고, 품질이 떨어지면 Flash로 올린다. 모델은 설정값으로 바꿀 수 있게 한다.
+- 1단계에서 생성 1회의 평균 입력·출력 토큰을 기록해 실제 단가를 계산한다(완료 기준에 포함).
+
+### 2.4 검증 (결정적, 매 리비전)
+
+- **스키마:** Pydantic v2 모델로 검증한다(현재 `schemas.py`를 확장).
+- **그래프:** root에서 모든 노드에 도달할 수 있는지, 끊긴 링크와 의도하지 않은 막다른 노드가 있는지(종료 노드는 `is_end`로 명시) 본다.
+- **순환 정책:** 1단계는 기준 코드와 같이 **순환을 금지**한다(DAG). 깊이 계산과 v1 호환이 단순하다. 2단계에 "다른 질문 있어?"처럼 허브로 돌아가는 대화를 허용한다. 대신 그 노드에 `is_hub: true`를 명시해야 하고, 모든 순환에서 종료 노드로 빠져나갈 수 있어야 한다는 규칙을 둔다. 이때 깊이는 허브를 지나지 않는 경로 기준으로 잰다.
+- **조건과 효과:** 변수가 선언돼 있는지, 타입에 맞는 비교인지, 어떤 조건으로도 열리지 않는 옵션이 있는지, 선언된 액션인지 본다.
+- **시뮬레이션:** 변수 기본값과 사용자가 정한 시나리오(변수 프리셋)로 그래프를 BFS 탐색해 도달 경로 수, 최장 깊이, 상태 전이 표를 리포트한다. v1의 LLM 대화 로그를 대체한다.
+- **콘텐츠 린트:** 빈 텍스트, 너무 긴 대사(설정 가능), 로컬라이즈 키 중복을 본다.
+- 리포트 등급(`READY / NEEDS_REVIEW / FAILED`)은 v1 UI와 호환되게 유지한다.
+
+### 2.5 API (v2)
+
+모든 엔드포인트에 `Authorization: Bearer <workspace_key>`가 필요하다. 쓰기 요청은 `If-Match: <revision_id>`로 낙관적 동시성을 처리한다.
+
+```text
+# 프로젝트 / World Spec
+POST   /api/v2/projects
+GET    /api/v2/projects/{project_id}
+PUT    /api/v2/projects/{project_id}/world-spec          (리비전 생성, 영향받는 NPC 재검증)
+
+# NPC
+POST   /api/v2/projects/{pid}/npcs                        {concept, options} → 202 {job_id}
+GET    /api/v2/projects/{pid}/npcs
+GET    /api/v2/npcs/{npc_id}                              (최신 리비전 + 검증 리포트)
+GET    /api/v2/npcs/{npc_id}/revisions
+GET    /api/v2/npcs/{npc_id}/revisions/{rev_id}
+GET    /api/v2/npcs/{npc_id}/diff?from=r1&to=r3
+
+# 편집
+POST   /api/v2/npcs/{npc_id}/edits                        {base_revision, ops[]} → 200 {revision, validation}  (동기, LLM 없음)
+POST   /api/v2/npcs/{npc_id}/regenerations                {base_revision, scope, target, instruction} → 202 {job_id}
+POST   /api/v2/npcs/{npc_id}/revisions/{rev_id}:revert
+
+# 검증
+POST   /api/v2/validate                                   {world_spec, npc_document} → 리포트 (저장 없이 검사. CI나 에디터 플러그인용)
+
+# Export
+POST   /api/v2/projects/{pid}/exports                     {npc_ids|all, format: unity|yarn|ink|csv, runtime_version} → 202 {job_id}
+GET    /api/v2/exports/{export_id}/download                (서명된 URL로 리다이렉트)
+
+# Job
+GET    /api/v2/jobs/{job_id}                              {status, stage, result_ref, error}
+
+# 가져오기
+POST   /api/v2/projects/{pid}/imports                     (v1 full bundle JSON → v2 문서 변환)
+```
+
+v1 엔드포인트(`/api/v1/*`)는 1단계 동안 유지하고 이후 deprecated로 표시한다.
+
+---
+
+## 3. Export 형식
+
+### 3.1 Unity zip (기본)
+
+```text
+npcsim-export-{project_slug}-{yyyyMMdd-HHmm}.zip
+├─ README.md                         설치 방법, 런타임 버전 요구사항, 씬 연결 3단계
+├─ manifest.json                     schema_version, runtime_version 범위, 생성 시각, 파일 해시, 리비전 ID
+├─ Packages/
+│  └─ (선택) com.npcsim.runtime-{ver}.tgz   런타임을 같이 받는 옵션. 기본은 git URL이나 OpenUPM 안내
+└─ Assets/NpcSim/{ProjectName}/
+   ├─ WorldSpec.npcworld.json         ScriptedImporter가 WorldSpec ScriptableObject로 변환
+   ├─ Npcs/
+   │  ├─ guard_kim.npc.json           NpcDefinition ScriptableObject로 임포트
+   │  └─ ...
+   ├─ Localization/
+   │  └─ strings.ko.csv               loc_key, ko(, en ...): Unity Localization에서 임포트 가능
+   ├─ Generated/
+   │  ├─ NpcSimIds.g.cs               (선택) 상수: 상태, 변수, NPC ID
+   │  └─ Actions/                     (선택) 커스텀 액션 partial 스텁
+   └─ Reports/
+      └─ validation.json              export 시점 검증 리포트
+```
+
+- `.json`을 직접 넣는 방식(ScriptedImporter)을 기본으로 한다. `.asset`(YAML)을 서버에서 만드는 방식은 GUID 관리와 Unity 버전 직렬화 차이 때문에 피한다.
+- 같은 프로젝트를 다시 export해도 파일 경로와 ID가 같다. 덮어쓰면 임포터가 기존 에셋을 갱신해 씬 참조가 깨지지 않는다.
+- `.meta` 파일은 넣지 않는다. GUID는 Unity가 만들고, 덮어쓰기로 유지된다.
+
+### 3.2 어댑터
+
+| 우선순위 | 포맷 | 대상 | 변환 방식과 손실 |
+|---|---|---|---|
+| 1 | `yarn` (.yarn + Yarn Project) | Yarn Spinner 사용 팀 (무료·오픈소스, 3.x는 Unity 2022.3 이상) | 노드는 Yarn 노드(`title: npc_{id}`), 옵션은 `->`, 조건은 `<<if>>`나 옵션 뒤 조건, 효과는 `<<set>>`과 커스텀 커맨드. 상태 FSM은 변수 `$npc_{name}_state`로 표현. 프로필과 수치는 같은 zip의 JSON으로 제공. Yarn 현지화 기능(스프레드시트)과 `loc_key`를 연결 |
+| 2 | `json` (원본) | 자체 엔진, Godot 등 | 없음 |
+| 3 | `csv` | 번역과 기획 검토 | 텍스트만 |
+| 미정 | `ink`, articy, Pixel Crushers Dialogue System | 해당 도구 사용 팀 | 포맷 세부를 확인하지 못했다. 수요가 확인되면 조사부터 한다 |
+
+Yarn export zip 구성:
+
+```text
+Assets/NpcSim/{ProjectName}/Yarn/
+├─ {ProjectName}.yarnproject
+├─ guard_kim.yarn
+└─ ...
+Assets/NpcSim/{ProjectName}/Data/   (WorldSpec, NPC 프로필 JSON: 위 3.1과 동일)
+```
+
+**대상 버전:** Yarn Spinner Core **v3.3.x**, Unity 패키지 **v3.2.x** 기준(2차 리서치 시점). export `manifest.json`에 `yarn_target_version`을 기록한다.
+
+**문법 대응 (확인됨):**
+- 옵션 조건: `-> 텍스트 <<if $var >= 10>>`. 여러 조건은 `and`로 묶는다.
+- 한 번만 나오는 대사나 옵션: `<<once>>`. v2 스키마에 `once: bool`을 둘지는 2단계에 정한다.
+
+**`#line` 태그 결정:** 리서치는 "생성 단계에서 넣지 말고 컴파일러에 맡기라"고 권했다. 하지만 **우리는 `loc_key`에서 결정적으로 만든 `#line:` 태그를 직접 넣는다.**
+- 이유: 컴파일러나 에디터가 자동으로 붙인 태그는 우리가 파일을 다시 export하면 사라지거나 바뀐다. 그러면 기존 번역 연결이 깨진다. 우리 문서에서 만든 `loc_key`는 노드 ID 기반이라 export를 반복해도 같고 고유하다.
+- 조건: 태그 문자 규칙과 고유성은 서버에서 검증하고, ysc 샘플 컴파일(6절 2단계 작업)로 확인한다. 직접 넣은 태그가 거부되면 리서치 권고대로 바꾼다.
+
+**미확인:**
+- 커스텀 커맨드 선언 방식(Unity 문서 "Creating Commands and Functions")
+- ysc CLI의 최신 버전 동작, 라이선스, 이미지 크기. ysc가 `.yarnc`와 Lines/Metadata CSV를 만든다는 것은 공식 README로 확인했다.
+
+2단계 착수 전에 확인한다.
+
+검증: 공식 컴파일러(ysc)로 export 결과를 CI에서 컴파일한다. 서버 안에서 export 직전에 컴파일할지는 ysc 라이선스와 이미지 크기를 확인한 다음 정한다.
+
+### 3.3 런타임 패키지 공개 API (초안)
+
+```csharp
+namespace NpcSim {
+  public class NpcController : MonoBehaviour {
+    public NpcDefinition definition;
+    public string CurrentState { get; }
+    public DialogueView CurrentNode { get; }               // 텍스트, speaker, 사용 가능한 옵션
+    public event Action<DialogueView> NodeEntered;
+    public event Action<string, string> StateChanged;      // from, to
+    public event Action DialogueEnded;
+    public void StartDialogue();
+    public void ChooseOption(int index);                    // v1 API 이름 유지
+    public void SetState(string state);
+  }
+  public interface IConditionEvaluator { bool Evaluate(Condition c, INpcVariables vars); }
+  public interface IActionHandler { string ActionId { get; } void Execute(ActionCall call, NpcController npc); }
+  public interface INpcVariables { object Get(string key); void Set(string key, object value); }
+}
+```
+
+UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예제 대화창을 넣는다.
+
+---
+
+## 4. 단계별 로드맵
+
+### 1단계: MVP "Unity에 바로 들어가는 NPC" (약 3~4주)
+
+범위:
+- v2 데이터 스키마(World Spec, 타입 있는 조건과 효과, 안정 ID, `schema_version`)와 Pydantic 모델
+- design agent를 v2 스키마로 전환하고 developer agent, self-healing, LLM sandbox를 제거
+- 결정적 검증기(스키마, 그래프, 조건, 시뮬레이션)
+- `com.npcsim.runtime` 0.1: `NpcController`, `NpcDefinition`, JSON 임포터, 변수 저장소, 기본 조건·액션, 샘플 씬
+- Unity zip export(3.1. 선택 항목 제외)
+- v1 번들 → v2 변환기
+- 인증과 영속화는 기준 코드를 그대로 쓴다: 서명 세션 쿠키 `owner_id`, 파일 기반 job 상태, 413 한도, 시간당 한도. v2 문서(프로젝트, NPC 리비전)도 같은 방식으로 owner 단위 파일에 저장한다(인스턴스 1개 전제)
+- 런타임 패키지 공개(D1): 이 저장소의 `unity/com.npcsim.runtime/`에 두고 git URL UPM(`...git?path=/unity/com.npcsim.runtime#runtime-v0.1.0`)으로 배포한다. zip export에 `.tgz` 동봉 옵션을 둔다
+
+완료 기준:
+- [ ] Unity 2022.3 LTS와 Unity 6에서 런타임 패키지가 경고 없이 컴파일되고 PlayMode 테스트가 CI에서 통과한다
+- [ ] `nodes` 배열 형식 + `response_schema`로 생성할 때 JSON 파싱과 형태 오류로 재시도하는 비율을 v1 대비 수치로 기록한다
+- [ ] 샘플 컨셉 20개로 생성한 NPC 20개가 모두 서버 검증 `READY`이거나 사람이 읽을 수 있는 오류를 낸다(이상 종료 0건)
+- [ ] 같은 컨셉 20개를 v1(LLM C#)으로 생성해 Unity에서 바로 컴파일된 비율을 측정하고, v2의 성공률과 함께 기록한다(직접 비교 근거 확보)
+- [ ] 새 Unity 프로젝트에서 zip을 풀고, 패키지를 추가하고, NPC를 씬에 배치해 대화를 끝까지 진행하기까지 README만 보고 **10분 안에** 할 수 있다(사내 테스터 3명)
+- [ ] 같은 NPC를 다시 export해서 덮어써도 씬에 있는 `NpcController.definition` 참조가 유지된다
+- [ ] 생성 1회의 LLM 호출이 평균 2회 이하다(v1 대비 비용 감소를 수치로 기록)
+- [ ] v1 회귀 테스트 중 남는 범위(키 처리, 비용 방어)가 통과한다
+
+### 2단계: "고치면서 쓰는 도구" (약 3~4주)
+
+범위:
+- 리비전 저장, diff, revert
+- 편집 연산 API(`/edits`)와 대시보드 그래프 편집기(노드 텍스트, 옵션 연결, 조건 편집)
+- 범위 지정 부분 재생성(`node_text`, `subtree`, `tone`, `ambient_lines`)과 diff 미리보기 승인
+- 프로젝트 단위 World Spec 편집과 영향받는 NPC 일괄 재검증
+- 착수 전 확인: Yarn 커스텀 커맨드 문서, ysc 라이선스·이미지 크기, 직접 넣은 `#line` 태그가 ysc를 통과하는지
+- **Yarn Spinner export 어댑터**(Core v3.3.x / Unity v3.2.x)와 ysc CI 검증. FSM은 Yarn 변수로 표현한다(D2)
+- 허브 순환 허용(2.4 순환 정책)
+- `NpcSimIds.g.cs` 템플릿 생성
+- 로컬라이즈 CSV export
+
+완료 기준:
+- [ ] 샘플 NPC 20개의 `.yarn` export가 ysc에서 오류 0건이고, Unity 2022.3 + Yarn Spinner 3.2 샘플 씬에서 대화를 끝까지 진행할 수 있다
+- [ ] 같은 NPC를 다시 export해도 `#line` 태그가 바뀌지 않는다(번역 연결 유지)
+- [ ] 노드 텍스트 수정이 LLM 호출 없이 1초 안에 리비전을 만들고 재검증한다
+- [ ] `subtree` 재생성이 잠긴 영역을 바꾼 비율이 0%다(서버 거부로 보장, 100회 테스트)
+- [ ] World Spec에서 상태 이름을 바꾸면 프로젝트의 모든 NPC에 전파되고 검증이 통과한다
+- [ ] 테스터 과제("기존 NPC에 퀘스트 분기 추가 후 Unity 반영")를 전체 재생성 없이 끝낸다
+
+### 3단계: "팀과 운영" (이후)
+
+범위:
+- 멀티 인스턴스: Postgres, Cloud Tasks, 워크스페이스별 쿼터
+- 워크스페이스, 멤버, API 키 발급·폐기, 대시보드 OAuth 로그인
+- (수요가 확인되면) Ink, articy, Pixel Crushers 어댑터 조사와 구현
+- (선택) Unity Editor 확장: 에디터 안에서 프로젝트 동기화(pull)와 검증 API 호출
+- 관측성: job 지연, 실패율, LLM 토큰 사용량 대시보드
+
+완료 기준:
+- [ ] 인스턴스 2개 이상에서 job 생성과 조회가 일관되고, 인스턴스가 재시작돼도 job이 사라지지 않는다
+- [ ] 인증 없는 요청은 전부 401을 받고, 키를 폐기하면 즉시 반영된다
+- [ ] 사용자 Gemini 키가 DB, 큐, 로그 어디에도 평문으로 남지 않는다(감사 테스트)
+
+---
+
+## 5. 결정 사항
+
+### 5.1 확정 (사용자 결정, 2026-11-29)
+
+| ID | 결정 | 적용 시점 |
+|---|---|---|
+| D1 | 런타임 패키지를 **오픈소스로 공개**한다. 기본 배포는 git URL UPM(태그로 버전 고정)이고 zip 안 `.tgz`는 옵션이다. OpenUPM은 1.0 이후에 등록한다 | 1단계 |
+| D2 | Yarn 경로의 NPC 상태는 **Yarn 변수**(`$npc_{name}_state`)로 시작한다. 대화 밖 상태 연동이 필요한 사례가 2건 이상 나오면 `com.npcsim.yarn` 브리지를 추가한다 | 2단계 |
+| D3 | 사용자 키 job은 1~2단계에 요청을 받은 인스턴스 안에서 실행한다. 3단계에서 큐를 도입할 때 **KMS 봉투 암호화 + TTL 15분 이하**로 바꾼다 | 1~3단계 |
+| D4 | 2단계까지 **BYOK 무료 + 제한된 데모 키**를 유지한다. 1단계에서 측정한 생성 비용으로 3단계 전에 크레딧 방식과 구독 방식 중 하나를 고른다 | 3단계 전 |
+
+설계 결정:
+- 원본은 v2 JSON이고, Yarn은 단방향 1순위 export다.
+- `nodes`와 `options`는 배열 형식으로 바꾸고 `response_schema`로 강제한다. `anyOf`와 깊은 중첩은 피한다.
+- 컴파일 검증은 런타임 릴리스 CI에서 한 번 한다. 헤드리스 Roslyn은 보류한다.
+- 지원 Unity 하한은 2022.3 LTS다.
+- 1단계는 순환 금지(DAG), 2단계에 허브 순환을 허용한다.
+- Yarn `#line` 태그는 `loc_key`에서 결정적으로 생성한다(ysc로 검증한 뒤 확정).
+
+### 5.2 남은 확인 사항 (리서치·PoC)
+
+| 항목 | 막는 작업 | 방법 |
+|---|---|---|
+| 2.5-flash / flash-lite가 배열 스키마(중첩 4단계, enum, minItems/maxItems)를 받는지 | 1단계 T2 | 6절 T0 실측 |
+| Yarn 커스텀 커맨드 선언 방식 | 2단계 Yarn 어댑터 | Unity 문서 "Creating Commands and Functions" 확인 |
+| ysc 최신 동작, 라이선스, 이미지 크기, 직접 넣은 `#line` 허용 여부 | 2단계 Yarn CI | ysc로 샘플 컴파일 |
+| Unity CI 라이선스(game-ci는 Unity 라이선스 secret 필요) | 1단계 T11 | **사용자 조치 필요:** Unity Personal 라이선스 파일이나 계정을 GitHub secret으로 등록 |
+
+---
+
+## 6. 1단계 구현 작업 목록
+
+전제:
+- 기준 브랜치는 PR #1(`5b5b4fe`)이다.
+- v1 API(`/api/v1/*`)와 v1 모듈은 1단계 동안 **그대로 두고**, v2는 새 모듈과 `/api/v2/*`로 나란히 추가한다. 기존 테스트 43개는 계속 통과해야 한다.
+- 파일 경로는 제안이다. 구현 세션이 기존 구조에 맞게 조정할 수 있다.
+
+| ID | 작업 | 파일 (신규 ★) | 선행 | 완료 기준 |
+|---|---|---|---|---|
+| **T0** | Gemini 배열 스키마 실측 PoC | ★`scripts/poc_gemini_schema.py`, ★`docs/poc/gemini-schema.md` | 없음 | 2.5-flash와 flash-lite 각각에 v2 스키마(중첩 4단계, World Spec enum)로 20회 호출한다. 400 INVALID_ARGUMENT 비율, 파싱 실패율, 서버 검증 통과율, 평균 토큰을 표로 기록한다. 실패하면 단순화한 스키마 대안과 결과도 기록한다 |
+| **T1** | v2 문서 모델 | ★`npcdoc/models.py` (WorldSpec, NpcDocument, Node, Option, Condition, Effect, `schema_version`) | 없음 | Pydantic 모델의 길이 제한은 기존 `schemas.py`의 `max_length` 값을 이어받는다. `id` 중복, 선언되지 않은 상태·변수·액션, 액션별 필수 필드 누락을 거부한다. 단위 테스트에 정상 3건, 오류 10건 이상 |
+| **T1b** | Gemini `response_schema` 생성기 | ★`npcdoc/gemini_schema.py` | T1 | World Spec을 받아 enum이 채워진 스키마 dict를 만든다. 무시되는 키워드(`minLength` 등)와 `anyOf`가 없다는 것을 테스트로 확인한다. 중첩 깊이 4 이하 |
+| **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다 |
+| **T3** | 결정적 검증기 | ★`validation/graph.py`, ★`validation/rules.py`, ★`validation/simulate.py`, ★`validation/report.py` | T1 | 기준 `schemas.NpcBlueprint.validate_semantics`의 도달성·순환·깊이 규칙을 이식한다. 조건 변수와 타입, 효과, 막다른 노드(`is_end`), BFS 시뮬레이션(경로 수, 최장 깊이, 상태 전이 표)을 추가한다. 리포트는 v1 형식(`production_readiness`, `issues_by_severity`, `overall_score`)과 호환된다. v1 의미 검증 테스트를 v2 형식으로 모두 이식해 통과 |
+| **T4** | ID·loc_key·C# 식별자 정규화 | ★`npcdoc/ids.py` | T1 | 노드·옵션 ID를 결정적으로 부여한다. `loc_key = npc.{npc_id}.{node_id}`. C# 식별자 변환(키워드, 숫자 시작, 한글, 중복)과 Yarn 노드·`#line` 문자 규칙을 지킨다. 같은 입력이면 같은 출력임을 테스트 |
+| **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
+| **T6** | v2 파이프라인 | ★`pipeline_v2.py` (기존 `orchestrator`의 job·owner·한도 로직 재사용) | T2, T3 | 생성 → 검증 → (실패 시 재시도) → 저장. developer_agent와 self-healing을 호출하지 않는다. metrics에 LLM 호출 수와 입력·출력 토큰을 기록한다. mock 기준 생성 1회당 LLM 호출 평균 2회 이하 |
+| **T7** | v2 저장소 (owner 단위 파일) | ★`storage/documents.py` | T1 | 프로젝트, World Spec, NPC 리비전(부모 리비전 ID 포함)을 owner별 디렉터리에 원자적으로 쓴다. 다른 owner의 문서에 접근할 수 없음을 테스트 |
+| **T8** | v2 API (최소) | `main.py` (라우터 추가), ★`api_v2.py` | T6, T7, T9 | 2.5절 중 `POST/GET projects`, `PUT world-spec`, `POST npcs`(job), `GET npcs/{id}`, `POST validate`, `POST exports` + 다운로드, `GET jobs/{id}`, `POST imports`를 구현한다. 세션 owner 격리, 413, 시간당 한도가 v2 라우트에도 적용됨을 테스트. v1 테스트 43개 회귀 없음 |
+| **T9** | Unity zip export | ★`export/unity_zip.py`, ★`export/templates/README.md.tmpl`, ★`export/templates/NpcSimIds.g.cs.tmpl`(1단계에서는 비활성 옵션) | T1, T4 | 3.1의 구조를 따른다: manifest(파일 해시, `runtime_version` 범위), WorldSpec/NPC JSON, `strings.ko.csv`, validation 리포트. `.meta`는 넣지 않는다. 같은 입력이면 manifest의 시각 외에 바이트가 같음을 테스트. 다시 export해도 경로가 같음을 테스트 |
+| **T10** | Unity 런타임 패키지 0.1 | ★`unity/com.npcsim.runtime/` (`package.json`, `Runtime/NpcController.cs`, `NpcDefinition.cs`, `WorldSpecAsset.cs`, `Conditions/`, `Actions/`, `Variables/`, `Editor/NpcJsonImporter.cs`, `Tests/Runtime/`, `Samples~/BasicDialogue/`) | T1 (JSON 계약만) | 3.3 API를 구현한다. ScriptedImporter가 `*.npc.json`과 `*.npcworld.json`을 임포트한다. PlayMode 테스트: 대화 진행, 조건 분기, `set_state`, 변수 효과, 지원하지 않는 `schema_version` 거부. 샘플 씬에 uGUI 대화창 |
+| **T11** | Unity CI | ★`.github/workflows/unity-runtime.yml` (game-ci) | T10, **사용자 Unity 라이선스 secret** | Unity 2022.3 LTS와 Unity 6에서 컴파일 경고 0, PlayMode 테스트 통과. T9 export 샘플을 임포트하는 테스트 포함. 태그 `runtime-v*`를 push하면 `.tgz` 아티팩트를 만든다 |
+| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8 | 프로젝트와 World Spec 입력, NPC 생성과 진행 상태, 검증 리포트, zip 다운로드. v1 화면은 유지. 수동 테스트 체크리스트를 `TEST_REPORT.md`에 추가 |
+| **T13** | 측정: v1 vs v2 | ★`scripts/bench_v1_v2.py`, ★`docs/poc/bench-v1-v2.md` | T6, T11 | 같은 컨셉 20개로 v1 C#의 Unity 컴파일 성공률(T11 CI 프로젝트에서 일괄 컴파일)과 v2의 검증 `READY` 비율·임포트 성공률을 잰다. 생성 1회의 LLM 호출 수, 토큰, 비용 추정을 기록한다(D4 입력) |
+| **T14** | 문서 | `README.md`, ★`unity/com.npcsim.runtime/README.md`, `docs/design-v2.md` | T8~T11 | 설치(git URL), 10분 퀵스타트, v1 deprecated 일정. 1단계 완료 기준(4절)을 체크한 결과를 기록 |
+
+**권장 순서와 병렬화**
+- 트랙 A (Python 서버): T0 → T1 → T1b·T3·T4·T7 (병렬) → T2 → T5·T6 → T9 → T8 → T12
+- 트랙 B (Unity): T10 → T11. T1의 JSON 계약이 정해지면 트랙 A와 따로 진행할 수 있다. **별도 구현 세션 1개로 분리하기를 권장한다.**
+- 마무리: T13 → T14. 1단계 완료 기준(4절)을 판정한다.
+
+**1단계 범위 밖** (2단계로): 리비전 diff와 revert UI, `/edits`와 `/regenerations`, Yarn export, 허브 순환, `NpcSimIds.g.cs` 활성화.
+
+## 부록 A. v1 → v2 모듈 대응 (제거·유지 목록)
+
+기준: PR #1 최신 커밋 `20d2502`(QA 스캐너 교체, Gemini 오류 매핑, 저장 꺼짐 안내).
+
+| v1 | v2 처리 | 비고 |
+|---|---|---|
+| `design_agent.py` | **유지·개편:** `agents/generate.py`(v2 스키마 + `response_schema`), `agents/regenerate.py`(범위 재생성) | `previous_error` 재시도 루프는 그대로 유지 |
+| `developer_agent.py` | **제거:** `export/templates/*.cs.tmpl`(결정적)로 대체 | |
+| `qa_agent.py` C# 검사: 리터럴·보간 스캐너(`_literal_end`, `_string_end`, `_hole_end`, `_strip_literals`), 코드 펜스 선택, 필수 패턴·괄호 균형·placeholder 검사 | **제거** | 검사할 LLM C#이 없어진다. 관련 회귀 테스트도 함께 정리한다 |
+| `qa_agent._validate_blueprint` (링크, `state_context`, root 검사) | **유지·이전:** `validation/graph.py`로 옮기고 v2 규칙(도달성, 조건 변수, 효과)으로 확장 | 기존 테스트 케이스를 v2 형식으로 이식 |
+| `qa_agent` 리포트 형식(`production_readiness`, `issues_by_severity`, `overall_score`) | **유지** | 대시보드 호환. 점수 산식은 v2 검사 항목에 맞게 다시 정함 |
+| `run_self_healing_agent` | **제거** | 데이터 재시도만 남음 |
+| `bulk_generator.py` | **대체:** `regenerate(scope=ambient_lines)` + `response_schema` | |
+| `orchestrator.public_error_message` (429 → 할당량 안내, 400/401/403 → 키 오류 안내, 그 밖은 일반 메시지) | **유지** | 모든 LLM job 공통 오류 매핑으로 사용 |
+| 사용자 키 비저장 원칙, `MAX_ACTIVE_JOBS` 비용 방어 | **유지** | 3단계에 워크스페이스 쿼터로 확장 |
+| 저장 꺼짐(`PERSIST_GENERATIONS=false`) 안내 UX, full bundle 다운로드·업로드 복원 | **1단계 유지, 2단계 재검토** | 2단계에 리비전을 서버에 저장하면 "저장 안 함" 모드의 의미를 다시 정해야 함(익명 체험 모드로 남길 수 있음) |
+| `orchestrator.py` 인메모리 job | **대체:** `jobs/` (DB와 큐) | 아래 "메인 체크아웃 변경과 겹치는 부분" 참고 |
+| `index.html` | **대체:** 대시보드 v2(프로젝트 목록, NPC 그래프 편집기, diff 보기, export) | |
+
+**기준 코드에 머지된 보안·영속화 변경 (확정, `5b5b4fe`)**
+
+메인 체크아웃 작업이 PR #1에 머지되었다. v2는 다음처럼 이어받는다.
+- 파일 기반 job 상태 영속화를 1단계 "최소 영속화"로 그대로 쓴다. v2 문서 저장(T7)도 같은 원자적 쓰기 방식을 따른다. 3단계에서 Postgres와 Cloud Tasks로 바꾼다.
+- 413 본문 한도(`RequestBodyLimitMiddleware`)를 v2 라우트 전체에 적용한다. `/imports`는 번들 크기를 고려해 별도 한도를 둘 수 있다.
+- 세션당 시간당 한도(`MAX_GENERATIONS_PER_HOUR`)를 v2 생성과 재생성 job에 공통으로 적용한다. 3단계에서는 인증된 요청을 워크스페이스 키 쿼터로 넘기고, 세션 한도는 익명 체험 모드에 남긴다.
+- 서명 세션 쿠키 `owner_id`가 1단계 소유자 단위다. `SESSION_SECRET`은 3단계 OAuth 세션 서명에도 재사용한다.
+- 엄격한 blueprint 의미 검증(도달성, 순환, 깊이)은 T3에서 `validation/`으로 이식한다. v1 `schemas.py`는 v1 API가 남아 있는 동안 유지한다.
+
+## 부록 B. 리서치 근거 (1·2차, 리서치 담당 세션 제공)
+
+| 태그 | 내용 | 확인 수준 |
+|---|---|---|
+| R-1 | LLM이 생성한 Unity C#의 주 실패 원인은 API 환각과 통합 실패다. GROMIT(arXiv 2510.16952), arXiv 2603.07101, arXiv 2509.08847 | 논문 근거 있음. A와 B를 직접 비교한 벤치마크는 찾지 못함 |
+| R-1 | Yarn Spinner: 무료·오픈소스, 평문 `.yarn`과 Yarn Project 구성, 3.x는 Unity 2022.3 이상, 스프레드시트 현지화 지원. 평문이라 LLM 출력을 검증하기 쉬움 | 확인됨 |
+| R-1 | Ink, articy, Pixel Crushers 포맷 세부 | 미확인 |
+| R-1 | Yarn: 옵션 조건 `-> 텍스트 <<if $x>>`, `<<once>>` 확인. `#line` 태그는 고유해야 하고 없으면 자동 부여(리서치 권고: 컴파일러에 맡김. 설계는 재export 안정성 때문에 결정적 태그를 직접 넣기로 함, 3.2). 최신 Core v3.3.x, Unity/Godot용 v3.2 | 확인됨 |
+| R-1 | ysc CLI가 `.yarnc`와 Lines/Metadata CSV를 만듦(공식 README). 최신 동작, 라이선스, 이미지 크기, 커스텀 커맨드 선언 문서 | 일부 확인, 나머지 미확인 |
+| R-3 | Docker + UnityEngine 스텁 + Roslyn 헤드리스 컴파일 | 1·2차 모두 근거를 찾지 못함(netstandard 참조 세트를 명시해야 할 가능성). **보류** |
+| R-4 | (1차) 동적 키 맵(dditionalProperties)은 거부된다는 보고 → (2차) 공식 문서는 dditionalProperties를 지원 목록에 올림. 2.5-flash 실제 동작은 실측 필요(T0) | 상충, 실측 필요 |
+| R-4 | 공식 지원: enum, minItems/maxItems(강제), additionalProperties, anyOf, $ref/$defs, prefixItems, minimum/maximum. 무시: minLength/maxLength, min/maxProperties, uniqueItems, contains. 깊은 중첩은 400 INVALID_ARGUMENT(상한 미공개). anyOf는 복잡도가 곱해짐. propertyOrdering 키워드는 미확인(정의 순서는 유지된다고 함) | 공식 페이지 요약본으로 확인(원문 전체는 미확인) |
+| R-4 | 가격(1M 토큰당 입력/출력): 2.5 Flash $0.30 / $2.50, Flash-Lite 약 $0.10 / $0.40 | 제3자 집계 |
+| R-5 | 기존 도구(Dialog Generate AI, LoreCraft, NPCPilot, Inworld, Convai 등)는 텍스트 생성이나 런타임 대화 중 한쪽에 치우쳐 있다. 컨셉부터 검증, Yarn·데이터 export까지 한 흐름으로 묶은 도구는 검색에서 보이지 않았다 | 단정은 아님 |
+
+**제품 포지셔닝 (R-5 반영):** v2의 차별점은 생성 품질 자체보다 **"생성 → 결정적 검증 → 부분 편집 → 엔진에 바로 반영"으로 이어지는 반복 워크플로**에 있다. 그래서 로드맵 우선순위는 이 흐름을 끝까지 잇는 기능(검증기, export, 편집 API)을 생성 품질 개선보다 앞에 둔다. 런타임 대화(Inworld, Convai 방식)는 범위 밖이다. 출시하는 게임에 LLM 호출이 들어가지 않는다는 점을 비용과 심사 측면의 장점으로 내세운다.
