@@ -81,6 +81,7 @@ GOOGLE_API_KEY=optional_demo_key
 GEMINI_MODEL=gemini-2.5-flash
 GEMINI_TIMEOUT_SECONDS=120 # 호출 1회당 timeout(초). 최소 10
 GEMINI_MAX_RETRIES=2       # 첫 호출 뒤 추가 재시도 횟수. 0이면 재시도 안 함
+SYNC_GENERATION_DEADLINE_SECONDS=240 # 동기 /generate 전체 시간 제한(초). 0이면 제한 없음
 MAX_ACTIVE_JOBS=2
 MAX_GENERATIONS_PER_HOUR=10
 MAX_REQUEST_BODY_BYTES=65536
@@ -113,7 +114,9 @@ CORS_ORIGINS=*
 
 Gemini API 버전은 `v1beta`를 사용합니다(`google-genai` 3.x의 SDK 기본값은 `v1`). 바꾸려면 SDK 환경 변수 `GOOGLE_GENAI_API_VERSION=v1`을 설정하세요.
 
-네 에이전트(design, developer, self-healing, bonus dialogue)의 Gemini 호출은 모두 `gemini_client.py`를 거칩니다. 재시도는 HTTP 408, 429, 5xx와 timeout, 연결 끊김 같은 일시 오류에만 적용하며, 대기 시간은 약 1초, 2초, 4초로 늘어납니다(최대 30초). 잘못된 API 키처럼 다시 보내도 결과가 같은 오류는 바로 실패합니다. timeout은 시도마다 적용되므로 호출 하나가 최대 `timeout x (1 + 재시도 횟수)`에 대기 시간을 더한 만큼 걸릴 수 있습니다. 동기 `/api/v1/generate`는 이 시간이 Cloud Run의 요청 timeout을 넘을 수 있습니다. 응답의 `model_calls`는 재시도를 세지 않으며, 재시도한 요청은 API 사용량이 추가될 수 있습니다.
+네 에이전트(design, developer, self-healing, bonus dialogue)의 Gemini 호출은 모두 `gemini_client.py`를 거칩니다. 재시도는 HTTP 408, 429, 5xx와 timeout, 연결 끊김 같은 일시 오류에만 적용하며, 대기 시간은 약 1초, 2초, 4초로 늘어납니다(최대 30초). 잘못된 API 키처럼 다시 보내도 결과가 같은 오류는 바로 실패합니다. timeout은 시도마다 적용되므로 호출 하나가 최대 `timeout x (1 + 재시도 횟수)`에 대기 시간을 더한 만큼 걸릴 수 있습니다. 응답의 `model_calls`는 재시도를 세지 않으며, 재시도한 요청은 API 사용량이 추가될 수 있습니다.
+
+동기 `/api/v1/generate`는 파이프라인 전체에 `SYNC_GENERATION_DEADLINE_SECONDS`(기본 240초, Cloud Run 예시의 `--timeout 300`보다 짧게) 제한을 둡니다. 파이프라인은 Gemini를 여러 번 호출하므로 호출별 설정만으로는 전체 시간을 제한할 수 없습니다. 남은 시간에 맞춰 각 시도의 timeout을 줄이고, 시간 안에 끝낼 수 없는 재시도는 건너뜁니다. 새 호출에 10초 미만이 남으면 `504`를 반환합니다(429 등 이미 받은 HTTP 오류는 기존 메시지 그대로). 이때 앞 단계에서 만든 결과도 반환하지 않습니다. HTTP timeout은 연결·읽기 단계별로 적용되므로 이 제한은 근사치입니다. 비동기 job에는 적용하지 않으며, 긴 생성에는 `/api/v1/generation-jobs`를 사용하세요.
 
 ## 테스트
 

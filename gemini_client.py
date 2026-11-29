@@ -9,6 +9,8 @@ import math
 import os
 import random
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from google import genai
 from google.genai import errors, types
@@ -36,6 +38,8 @@ MIN_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_RETRIES = 2
 RETRY_BASE_DELAY_SECONDS = 1.0
 RETRY_MAX_DELAY_SECONDS = 30.0
+# Leaves headroom under the 300s request timeout used for Cloud Run.
+DEFAULT_SYNC_DEADLINE_SECONDS = 240.0
 
 # Timeouts, dropped connections, and servers that hang up. Other transport errors
 # (bad URL, illegal header value) fail the same way every time, so they are excluded.
@@ -45,6 +49,32 @@ _TRANSIENT_TRANSPORT_ERRORS = (ConnectionError, TimeoutError) + tuple(
     if module is not None
     for name in ("TimeoutException", "NetworkError", "RemoteProtocolError")
 )
+
+
+class GenerationDeadlineExceeded(TimeoutError):
+    """The time budget set with deadline() ran out."""
+
+
+_deadline_at: ContextVar[float | None] = ContextVar("gemini_deadline_at", default=None)
+
+
+@contextmanager
+def deadline(seconds: float | None):
+    """Share one time budget across every Gemini call made inside this block. None or 0 means
+    no limit. A pipeline makes several calls, so per-call limits cannot bound a request."""
+    if not seconds or seconds <= 0:
+        yield
+        return
+    token = _deadline_at.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _deadline_at.reset(token)
+
+
+def _remaining_seconds() -> float | None:
+    deadline_at = _deadline_at.get()
+    return None if deadline_at is None else deadline_at - time.monotonic()
 
 
 def get_model_name() -> str:
@@ -73,6 +103,12 @@ def get_max_retries() -> int:
     return int(_env_number("GEMINI_MAX_RETRIES", DEFAULT_MAX_RETRIES, 0))
 
 
+def get_sync_deadline_seconds() -> float:
+    """Budget for the synchronous /api/v1/generate request. 0 disables it."""
+    seconds = _env_number("SYNC_GENERATION_DEADLINE_SECONDS", DEFAULT_SYNC_DEADLINE_SECONDS, 0)
+    return max(MIN_TIMEOUT_SECONDS, seconds) if seconds else 0
+
+
 def is_transient_error(exc: BaseException) -> bool:
     if isinstance(exc, errors.APIError):
         code = exc.code
@@ -80,8 +116,8 @@ def is_transient_error(exc: BaseException) -> bool:
     return isinstance(exc, _TRANSIENT_TRANSPORT_ERRORS)
 
 
-def _http_options() -> types.HttpOptions:
-    options = {"timeout": int(get_timeout_seconds() * 1000)}
+def _http_options(timeout_seconds: float) -> types.HttpOptions:
+    options = {"timeout": int(timeout_seconds * 1000)}
     # A version set in code overrides the SDK's own variable, so only set it when that is unset.
     if not os.getenv("GOOGLE_GENAI_API_VERSION", "").strip():
         options["api_version"] = DEFAULT_API_VERSION
@@ -104,25 +140,43 @@ def generate_text(
     GEMINI_MAX_RETRIES times. GEMINI_TIMEOUT_SECONDS applies to each attempt. The last
     error is re-raised unchanged (HTTP failures stay google.genai errors.APIError), which
     orchestrator.public_error_message relies on.
+
+    Inside deadline(), attempts are shortened to the remaining budget and retries that
+    cannot fit are skipped. When the budget runs out, GenerationDeadlineExceeded is raised,
+    except that an HTTP error already received is still re-raised as APIError.
     """
-    client_options = {"http_options": _http_options()}
-    if api_key:
-        client_options["api_key"] = api_key
-    # Keep the client referenced until the call returns: it closes its connection when collected.
-    client = genai.Client(**client_options)
     model = get_model_name()
     max_retries = get_max_retries()
 
     retries = 0
     while True:
+        timeout = get_timeout_seconds()
+        remaining = _remaining_seconds()
+        if remaining is not None:
+            if remaining < MIN_TIMEOUT_SECONDS:
+                raise GenerationDeadlineExceeded("No time left to start another Gemini call.")
+            timeout = min(timeout, remaining)
+        client_options = {"http_options": _http_options(timeout)}
+        if api_key:
+            client_options["api_key"] = api_key
         try:
+            # Keep the client referenced until the call returns: it closes its connection when collected.
+            client = genai.Client(**client_options)
             response = client.models.generate_content(model=model, contents=contents, config=config)
             return response.text or ""
         except Exception as exc:
-            if retries >= max_retries or not is_transient_error(exc):
+            if not is_transient_error(exc):
                 raise
+            remaining = _remaining_seconds()
+            out_of_time = remaining is not None and remaining < MIN_TIMEOUT_SECONDS
+            if retries >= max_retries and not out_of_time:
+                raise
+            delay = _retry_delay(retries + 1)
+            if out_of_time or (remaining is not None and remaining - delay < MIN_TIMEOUT_SECONDS):
+                if isinstance(exc, errors.APIError):
+                    raise
+                raise GenerationDeadlineExceeded("Gemini did not answer within the time budget.") from exc
             retries += 1
-            delay = _retry_delay(retries)
             # Only the type and status code are logged: SDK error text can include request internals.
             logger.warning(
                 "Transient Gemini error (%s, code=%s). Retry %s/%s in %.1fs.",

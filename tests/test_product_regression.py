@@ -1237,6 +1237,93 @@ class GeminiClientTests(unittest.TestCase):
             self.assertIs(raised.exception, error)
             self.assertIn(str(code), orchestrator_module.public_error_message(raised.exception))
 
+    def fake_clock(self, seconds_per_call):
+        """Advance a fake clock on each Gemini call and each backoff sleep."""
+        now = [1000.0]
+        clock_patch = patch.object(gemini_client.time, "monotonic", side_effect=lambda: now[0])
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        self.sleep.side_effect = lambda delay: now.__setitem__(0, now[0] + delay)
+
+        class SlowGemini(FakeGemini):
+            def generate_content(self, **kwargs):
+                now[0] += seconds_per_call
+                return super().generate_content(**kwargs)
+
+        return SlowGemini
+
+    def test_deadline_is_shared_by_calls_and_shortens_their_timeout(self):
+        fake = self.fake_clock(seconds_per_call=100)("ok")
+        with patch.object(gemini_client.genai, "Client", fake), gemini_client.deadline(240):
+            gemini_client.generate_text("prompt", None)
+            gemini_client.generate_text("prompt", None)
+            gemini_client.generate_text("prompt", None)
+            with self.assertRaises(gemini_client.GenerationDeadlineExceeded):
+                gemini_client.generate_text("prompt", None)
+
+        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [120_000, 120_000, 40_000])
+
+    def test_deadline_skips_retries_that_cannot_fit(self):
+        slow_gemini = self.fake_clock(seconds_per_call=55)
+        cases = (
+            (gemini_client.httpx2.ReadTimeout("slow"), gemini_client.GenerationDeadlineExceeded),
+            # An HTTP error already received keeps its type so the 429 message still applies.
+            (api_error(429), errors.APIError),
+        )
+        for error, expected in cases:
+            fake = slow_gemini(error)
+            with patch.object(gemini_client.genai, "Client", fake), gemini_client.deadline(60):
+                with self.assertRaises(expected):
+                    gemini_client.generate_text("prompt", None)
+            self.assertEqual(len(fake.calls), 1, repr(error))
+
+    def test_no_deadline_applies_outside_the_block_or_when_disabled(self):
+        fake = self.fake_clock(seconds_per_call=1000)("ok")
+        with patch.object(gemini_client.genai, "Client", fake):
+            with gemini_client.deadline(0):
+                gemini_client.generate_text("prompt", None)
+                gemini_client.generate_text("prompt", None)
+            with gemini_client.deadline(30):
+                pass
+            gemini_client.generate_text("prompt", None)
+
+        self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [120_000] * 3)
+
+    def test_sync_deadline_setting(self):
+        for configured, expected in (("", 240), ("0", 0), ("3", 10), ("90", 90)):
+            os.environ["SYNC_GENERATION_DEADLINE_SECONDS"] = configured
+            with patch.dict(os.environ, {}):
+                if not configured:
+                    os.environ.pop("SYNC_GENERATION_DEADLINE_SECONDS")
+                self.assertEqual(gemini_client.get_sync_deadline_seconds(), expected, configured)
+
+    def test_only_the_synchronous_route_runs_under_a_deadline_and_returns_504(self):
+        observed = []
+
+        def pipeline(*args, **kwargs):
+            observed.append(gemini_client._remaining_seconds())
+            raise gemini_client.GenerationDeadlineExceeded("out of time")
+
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            os.environ["GEMINI_API_KEY"] = "test-key"
+            with patch("main.orchestrator", test_orchestrator), patch.object(
+                test_orchestrator, "execute_pipeline", side_effect=pipeline
+            ), self.assertLogs("npc_simulator", level="WARNING"):
+                with self.assertRaises(HTTPException) as raised:
+                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
+                job = create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
+                test_orchestrator._job_executor.shutdown(wait=True)
+
+        self.assertEqual(raised.exception.status_code, 504)
+        self.assertIn("generation-jobs", raised.exception.detail)
+        self.assertEqual(test_orchestrator._active_generations, 0)
+        self.assertIsNotNone(job["job_id"])
+        self.assertTrue(0 < observed[0] <= 240)
+        self.assertIsNone(observed[1])
+        self.assertIsNone(gemini_client._remaining_seconds())
+
     def test_empty_model_response_becomes_empty_text(self):
         with patch.object(gemini_client.genai, "Client", FakeGemini(None)):
             self.assertEqual(gemini_client.generate_text("prompt", None), "")
