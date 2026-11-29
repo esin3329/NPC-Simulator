@@ -12,7 +12,7 @@ namespace NpcSim.Editor
     /// Imports *.npcworld.json as a <see cref="WorldSpecAsset"/> and *.npc.json as an
     /// <see cref="NpcDefinition"/>. The main object always has the identifier "main", so
     /// overwriting the JSON and reimporting keeps the asset's GUID and file ID and every scene
-    /// or prefab reference to it.
+    /// or prefab reference to it. Unity names the asset after the file ("guard_kim.npc").
     ///
     /// An NPC embeds the nearest WorldSpec: the first *.npcworld.json (by name) in the NPC's
     /// folder, else in the closest parent folder. Changing that file reimports the NPC.
@@ -62,7 +62,6 @@ namespace NpcSim.Editor
 
             var asset = ScriptableObject.CreateInstance<WorldSpecAsset>();
             asset.data = data;
-            asset.name = BaseName(path, WorldExtension);
             ctx.AddObjectToAsset(MainIdentifier, asset);
             ctx.SetMainObject(asset);
         }
@@ -81,7 +80,6 @@ namespace NpcSim.Editor
                 ctx.LogImportError($"{path}: {exc.Message}");
                 return;
             }
-            definition.name = BaseName(path, NpcExtension);
 
             string worldPath = FindWorldSpec(path);
             if (worldPath == null)
@@ -136,12 +134,6 @@ namespace NpcSim.Editor
         {
             int slash = assetPath.LastIndexOf('/');
             return slash > 0 ? assetPath.Substring(0, slash) : null;
-        }
-
-        private static string BaseName(string path, string extension)
-        {
-            string name = Path.GetFileName(path);
-            return name.Substring(0, name.Length - extension.Length - 1);
         }
     }
 }

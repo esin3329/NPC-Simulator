@@ -25,7 +25,9 @@ from npcdoc.models import NpcDocument, WorldSpec, parse_npc_document  # noqa: E4
 from tests.v2_fixtures import node, npc_data, option, world_spec_data  # noqa: E402
 from validation.simulate import simulate  # noqa: E402
 
-OUT = REPO / "unity" / "com.npcsim.runtime" / "Tests" / "Runtime" / "Fixtures"
+PACKAGE = REPO / "unity" / "com.npcsim.runtime"
+OUT = PACKAGE / "Tests" / "Runtime" / "Fixtures"
+SAMPLE = PACKAGE / "Samples~" / "BasicDialogue" / "Data"
 
 
 def variable_effects() -> dict:
@@ -103,9 +105,9 @@ SCENARIOS = {
 }
 
 
-def write(name: str, data: dict) -> None:
+def write(name: str, data: dict, folder: Path = OUT) -> None:
     text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    (OUT / name).write_text(text, encoding="utf-8", newline="\n")
+    (folder / name).write_text(text, encoding="utf-8", newline="\n")
 
 
 def main() -> None:
@@ -137,6 +139,13 @@ def main() -> None:
     write("unsupported_version.json", unsupported_version(npc_data()))
     write("world_unsupported_version.json", unsupported_version(world_data))
     print(f"wrote {len(list(OUT.glob('*.json')))} files to {OUT.relative_to(REPO)}")
+
+    # The sample uses the same documents under the extensions the importer handles.
+    (SAMPLE / "Npcs").mkdir(parents=True, exist_ok=True)
+    write("WorldSpec.npcworld.json", world_data, SAMPLE)
+    write("guard_kim.npc.json", npcs[0], SAMPLE / "Npcs")
+    write("merchant_park.npc.json", npcs[1], SAMPLE / "Npcs")
+    print(f"updated the sample data in {SAMPLE.relative_to(REPO)}")
 
 
 if __name__ == "__main__":
