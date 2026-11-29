@@ -37,6 +37,7 @@ from storage.documents import (
     InvalidRequestError,
     MemoryBackend,
     NotFoundError,
+    PreconditionRequiredError,
     Project,
     QuotaExceededError,
     Revision,
@@ -235,6 +236,11 @@ def _storage_errors():
     except NotFoundError:
         # Also what another session's documents look like.
         raise HTTPException(status_code=404, detail="Not found") from None
+    except PreconditionRequiredError as exc:
+        raise HTTPException(
+            status_code=428,
+            detail=f'Send If-Match with the current WorldSpec revision, for example "r1": {exc}.',
+        ) from None
     except (AlreadyExistsError, QuotaExceededError) as exc:
         raise HTTPException(status_code=409, detail=_encodable(str(exc))) from None
     except DocumentTooLargeError as exc:
@@ -355,6 +361,23 @@ def _revalidate(store: DocumentStore, owner: str, project_id: str) -> list[dict]
     return results
 
 
+def _if_match(request: Request) -> frozenset[str] | None:
+    """The revisions If-Match accepts, or None without the header (RFC 9110 13.1.1).
+
+    The comparison is strong, so a weak tag (W/"r1") matches nothing. "*" accepts any
+    existing revision, and a list accepts any of its entries."""
+    values = request.headers.getlist("if-match")
+    if not any(value.strip() for value in values):
+        return None
+    accepted = set()
+    for item in ",".join(values).split(","):
+        tag = item.strip()
+        if tag and not tag.startswith("W/"):
+            # Unquoted revision ids are accepted for hand-written requests.
+            accepted.add(tag[1:-1] if len(tag) >= 2 and tag[0] == tag[-1] == '"' else tag)
+    return frozenset(accepted)
+
+
 def _etag(response: Response, revision_id: str) -> None:
     response.headers["ETag"] = f'"{revision_id}"'
 
@@ -398,8 +421,8 @@ def delete_project(project_id: str, request: Request):
 
 @router.put("/projects/{project_id}/world-spec")
 def put_world_spec(project_id: str, request: Request, response: Response, body: Any = Body(...)):
-    if_match = request.headers.get("if-match", "").strip().removeprefix("W/").strip('"')
-    if not if_match:
+    if_match = _if_match(request)
+    if if_match is None:
         raise HTTPException(
             status_code=428, detail="Send If-Match with the WorldSpec revision you edited, for example \"r1\"."
         )
@@ -492,7 +515,9 @@ def _restore_bundle(request: Request, project_id: str, body: dict) -> dict:
         document.npc_id: item.import_losses for document, item in zip(documents, bundle.npcs)
     }
     store, owner = _store(request), _owner(request)
-    project = store.restore_project(owner, spec, bundle.project_name, documents, losses)
+    project = store.restore_project(
+        owner, spec, bundle.project_name, documents, losses, expected_revision=_if_match(request)
+    )
     return {
         "restored": True,
         "project": _project_detail(project),

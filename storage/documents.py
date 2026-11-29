@@ -71,6 +71,10 @@ class RevisionConflictError(StorageError):
         self.latest_revision_id = latest_revision_id
 
 
+class PreconditionRequiredError(StorageError):
+    """Overwriting needs the revision the caller expects to replace (the HTTP If-Match header)."""
+
+
 class CorruptDocumentError(StorageError):
     pass
 
@@ -111,6 +115,14 @@ MEMORY_TTL_SECONDS = 24 * 60 * 60
 MEMORY_TOTAL_BYTES = 256 * _MB
 
 Key = tuple[str, ...]
+# The revision a caller expects to replace: one id, any of several, or "*" for "whatever
+# exists". An empty set matches nothing.
+Expected = str | set[str] | frozenset[str]
+
+
+def _matches(expected: Expected, latest: str) -> bool:
+    accepted = {expected} if isinstance(expected, str) else set(expected)
+    return latest in accepted or "*" in accepted
 
 
 @dataclass(frozen=True)
@@ -598,14 +610,14 @@ class DocumentStore:
         return revision
 
     def _prepare_world_spec(
-        self, owner: str, project_id: str, world_spec: WorldSpec, base_revision: str, reason: str
+        self, owner: str, project_id: str, world_spec: WorldSpec, base_revision: Expected, reason: str
     ) -> _Pending:
         spec = WorldSpec.model_validate(world_spec.model_dump())
         if spec.project_id != project_id:
             raise InvalidRequestError("world_spec.project_id does not match the project")
         project = self._get_project(owner, project_id)
         latest = project.world_spec.revision_id
-        if base_revision != latest:
+        if base_revision is None or not _matches(base_revision, latest):
             raise RevisionConflictError(latest)
         return self._prepare(
             self._spec_key(owner, project_id),
@@ -617,7 +629,7 @@ class DocumentStore:
         )
 
     def save_world_spec(
-        self, owner_id: str, project_id: str, world_spec: WorldSpec, base_revision: str, reason: str
+        self, owner_id: str, project_id: str, world_spec: WorldSpec, base_revision: Expected, reason: str
     ) -> Revision:
         """Add a WorldSpec revision. Existing NPCs are not changed or re-validated here."""
         reason = _check_text(reason, "reason", MAX_REASON_LENGTH, required=False)
@@ -641,9 +653,12 @@ class DocumentStore:
         name: str,
         documents: list[NpcDocument],
         import_losses: dict[str, list[ImportLoss]] | None = None,
+        expected_revision: Expected | None = None,
     ) -> Project:
         """Recreate a project from a downloaded bundle: into a new project id, or into an
-        existing project that has no NPCs. Everything is written, or nothing.
+        existing project that has no NPCs. Everything is written, or nothing. Restoring into
+        an existing project replaces its name and WorldSpec, so it needs `expected_revision`,
+        the WorldSpec revision being replaced.
 
         `import_losses` maps npc_id to the losses the bundle recorded for it.
 
@@ -664,6 +679,12 @@ class DocumentStore:
                         "the project already has NPCs; delete it or restore into a new project id"
                     )
                 latest = self._get_project(owner, spec.project_id).world_spec.revision_id
+                if expected_revision is None:
+                    raise PreconditionRequiredError(
+                        "restoring into an existing project replaces its name and WorldSpec"
+                    )
+                if not _matches(expected_revision, latest):
+                    raise RevisionConflictError(latest)
                 spec_pending = self._prepare(
                     spec_key, int(latest[1:]) + 1, spec, "restored from a bundle", None, {"project_name": name}
                 )

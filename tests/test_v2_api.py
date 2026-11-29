@@ -95,6 +95,44 @@ class V2ApiTests(V2ApiTestCase):
         self.assertEqual(current.status_code, 200, current.text)
         self.assertEqual(len(current.json()["npcs"]), 2)
 
+    def test_if_match_uses_strong_comparison_lists_and_wildcard(self):
+        pid = self.create_project()
+        url = f"/api/v2/projects/{pid}/world-spec"
+        spec = self.client.get(f"/api/v2/projects/{pid}").json()["world_spec"]
+
+        def put(value):
+            return self.client.put(url, json=spec, headers={"If-Match": value}).status_code
+
+        self.assertEqual(put('W/"r1"'), 412)
+        self.assertEqual(put('"r7", W/"r1"'), 412)
+        self.assertEqual(put('"r7", "r1"'), 200)  # now r2
+        self.assertEqual(put("*"), 200)  # now r3
+        self.assertEqual(put("r3"), 200)
+        missing = self.client.put(
+            "/api/v2/projects/prj_none/world-spec", json={**spec, "project_id": "prj_none"}, headers={"If-Match": "*"}
+        )
+        self.assertEqual(missing.status_code, 404)
+
+    def test_restoring_over_an_existing_project_needs_if_match(self):
+        pid = self.create_project()
+        spec = self.client.get(f"/api/v2/projects/{pid}").json()["world_spec"]
+        bundle = {"bundle_type": "npcsim.project", "schema_version": "2.0", "project_name": "replacement",
+                  "world_spec": {**spec, "states": ["Idle"]}, "npcs": []}
+        url = f"/api/v2/projects/{pid}/imports"
+
+        self.assertEqual(self.client.post(url, json=bundle).status_code, 428)
+        for stale in ('"r9"', 'W/"r1"'):
+            response = self.client.post(url, json=bundle, headers={"If-Match": stale})
+            self.assertEqual(response.status_code, 412, stale)
+            self.assertEqual(response.json()["detail"]["latest_revision_id"], "r1")
+        unchanged = self.client.get(f"/api/v2/projects/{pid}").json()
+        self.assertEqual((unchanged["name"], unchanged["world_spec"]), ("town", spec))
+
+        self.assertEqual(self.client.post(url, json=bundle, headers={"If-Match": '"r1"'}).status_code, 201)
+        self.assertEqual(self.client.get(f"/api/v2/projects/{pid}").json()["name"], "replacement")
+        # A new project id needs no header.
+        self.assertEqual(self.client.post("/api/v2/projects/prj_fresh/imports", json=bundle).status_code, 201)
+
     def test_import_losses_survive_a_bundle_round_trip(self):
         pid, imported = self.imported({"items": ["key"]})
         bundle = self.client.get(f"/api/v2/projects/{pid}/bundle")

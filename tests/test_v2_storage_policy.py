@@ -209,7 +209,13 @@ class _Contract:
         store = self.store()
         store.create_project(ALICE, spec(), "empty")
 
-        project = store.restore_project(ALICE, spec(), "restored", [npc()])
+        with self.assertRaises(documents.PreconditionRequiredError):
+            store.restore_project(ALICE, spec(), "restored", [npc()])
+        with self.assertRaises(RevisionConflictError):
+            store.restore_project(ALICE, spec(), "restored", [npc()], expected_revision="r9")
+        self.assertEqual(store.get_project(ALICE, PROJECT).name, "empty")
+
+        project = store.restore_project(ALICE, spec(), "restored", [npc()], expected_revision="r1")
 
         self.assertEqual((project.name, project.world_spec.revision_id), ("restored", "r2"))
         with self.assertRaises(AlreadyExistsError):
