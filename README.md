@@ -12,7 +12,8 @@ NPC 제작은 기획 문서, 대화 트리, 런타임 코드, QA 검증이 분�
 
 ## 주요 기능
 
-- Gemini 2.5 Flash 기반 NPC design agent
+- Gemini 기반 NPC design agent (기본 모델 Gemini 2.5 Flash, 환경 변수로 변경 가능)
+- Gemini 호출 timeout과 일시 오류 자동 재시도
 - Unity C# FSM controller를 생성하는 developer agent
 - schema, dialogue tree, Unity code를 확인하는 QA agent
 - self-healing loop를 통한 코드 재생성
@@ -67,6 +68,9 @@ curl http://127.0.0.1:8000/api/v1/health
 ```bash
 GEMINI_API_KEY=optional_demo_key
 GOOGLE_API_KEY=optional_demo_key
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_TIMEOUT_SECONDS=120 # 호출 1회당 timeout(초). 최소 10
+GEMINI_MAX_RETRIES=2       # 첫 호출 뒤 추가 재시도 횟수. 0이면 재시도 안 함
 MAX_ACTIVE_JOBS=2
 MAX_HEALING_ATTEMPTS=3
 BONUS_DIALOGUE_COUNT=10
@@ -75,6 +79,10 @@ JOB_TTL_SECONDS=3600       # 완료된 job 결과를 메모리에 보관하는 �
 MAX_FINISHED_JOBS=50       # 메모리에 보관하는 완료 job 최대 개수
 CORS_ORIGINS=*
 ```
+
+Gemini API 버전은 `v1beta`를 사용합니다(`google-genai` 3.x의 SDK 기본값은 `v1`). 바꾸려면 SDK 환경 변수 `GOOGLE_GENAI_API_VERSION=v1`을 설정하세요.
+
+네 에이전트(design, developer, self-healing, bonus dialogue)의 Gemini 호출은 모두 `gemini_client.py`를 거칩니다. 재시도는 HTTP 408, 429, 5xx와 timeout, 연결 끊김 같은 일시 오류에만 적용하며, 대기 시간은 약 1초, 2초, 4초로 늘어납니다(최대 30초). 잘못된 API 키처럼 다시 보내도 결과가 같은 오류는 바로 실패합니다. timeout은 시도마다 적용되므로 호출 하나가 최대 `timeout x (1 + 재시도 횟수)`에 대기 시간을 더한 만큼 걸릴 수 있습니다. 동기 `/api/v1/generate`는 이 시간이 Cloud Run의 요청 timeout을 넘을 수 있습니다. 응답의 `model_calls`는 재시도를 세지 않으며, 재시도한 요청은 API 사용량이 추가될 수 있습니다.
 
 배포 공개 모드에서는 비용 방어를 위해 `PERSIST_GENERATIONS=false`, `MAX_ACTIVE_JOBS=6`, `CORS_ORIGINS=https://your-domain.example`처럼 환경별로 조정하세요. 사용자 API 키는 요청 본문에만 포함되며 response, log, saved bundle에는 저장하지 않습니다.
 
