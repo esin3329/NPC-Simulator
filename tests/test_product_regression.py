@@ -1571,6 +1571,25 @@ class PackagingTests(unittest.TestCase):
         names = {line.split("==")[0] for line in lines}
         self.assertEqual(names, {"google-genai", "pydantic", "fastapi", "httpx", "uvicorn"})
 
+    def test_constraints_pin_every_dependency_consistently(self):
+        def pins(path):
+            result = {}
+            for line in Path(path).read_text(encoding="utf-8").splitlines():
+                if line.strip() and not line.startswith("#"):
+                    self.assertRegex(line, r"^[A-Za-z0-9._-]+==\d+(\.\d+)+$")
+                    name, version = line.split("==")
+                    result[name.lower().replace("_", "-")] = version
+            return result
+
+        constraints = pins("constraints.txt")
+        for name, version in pins("requirements.txt").items():
+            self.assertEqual(constraints.get(name), version, name)
+        # Transitive dependencies are listed too.
+        self.assertIn("starlette", constraints)
+        for path in ("Dockerfile", ".github/workflows/test.yml"):
+            self.assertIn("-r requirements.txt -c constraints.txt", Path(path).read_text(encoding="utf-8"))
+        self.assertIn("COPY requirements.txt constraints.txt ./", Path("Dockerfile").read_text(encoding="utf-8"))
+
     def test_dockerfile_does_not_install_a_compiler_toolchain(self):
         dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
 

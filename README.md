@@ -56,7 +56,7 @@ Browser dashboard
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 export GEMINI_API_KEY="YOUR_API_KEY"
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
@@ -72,6 +72,8 @@ curl http://127.0.0.1:8000/api/v1/health
 ```
 
 `status`가 `degraded`이고 `gemini_api_key`가 `false`이면 서버 데모 키가 없다는 뜻입니다. 대시보드에서 사용자 Gemini API 키를 입력하거나 서버에 `GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`를 설정해야 NPC 생성 API를 사용할 수 있습니다.
+
+의존성 버전은 직접 의존성은 `requirements.txt`, 전이 의존성까지는 `constraints.txt`에 고정합니다. 갱신할 때는 `requirements.txt`의 버전을 바꾼 뒤, 새 Python 3.11 venv에서 `pip install -r requirements.txt`를 실행하고 `pip freeze` 결과로 `constraints.txt`를 교체하세요(파일 위 주석은 유지).
 
 ## 운영 환경 변수
 

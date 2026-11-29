@@ -17,5 +17,8 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - run: pip install -r requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            constraints.txt
+      - run: pip install -r requirements.txt -c constraints.txt
       - run: python -m unittest discover -s tests -v
