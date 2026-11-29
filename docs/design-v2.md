@@ -343,7 +343,8 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 - `com.npcsim.runtime` 0.1: `NpcController`, `NpcDefinition`, JSON 임포터, 변수 저장소, 기본 조건·액션, 샘플 씬
 - Unity zip export(3.1. 선택 항목 제외)
 - v1 번들 → v2 변환기
-- 인증과 영속화는 최소한으로: 환경 변수에 둔 단일 워크스페이스 키, job과 문서는 SQLite나 Firestore에 저장(인스턴스 1개 전제)
+- 인증과 영속화는 기준 코드를 그대로 쓴다: 서명 세션 쿠키 `owner_id`, 파일 기반 job 상태, 413 한도, 시간당 한도. v2 문서(프로젝트, NPC 리비전)도 같은 방식으로 owner 단위 파일에 저장한다(인스턴스 1개 전제)
+- 런타임 패키지 공개(D1): 이 저장소의 `unity/com.npcsim.runtime/`에 두고 git URL UPM(`...git?path=/unity/com.npcsim.runtime#runtime-v0.1.0`)으로 배포한다. zip export에 `.tgz` 동봉 옵션을 둔다
 
 완료 기준:
 - [ ] Unity 2022.3 LTS와 Unity 6에서 런타임 패키지가 경고 없이 컴파일되고 PlayMode 테스트가 CI에서 통과한다
@@ -362,14 +363,15 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 - 편집 연산 API(`/edits`)와 대시보드 그래프 편집기(노드 텍스트, 옵션 연결, 조건 편집)
 - 범위 지정 부분 재생성(`node_text`, `subtree`, `tone`, `ambient_lines`)과 diff 미리보기 승인
 - 프로젝트 단위 World Spec 편집과 영향받는 NPC 일괄 재검증
-- **Yarn Spinner export 어댑터**와 Yarn 컴파일러 CI 검증 `[R-1]`
+- 착수 전 확인: Yarn 커스텀 커맨드 문서, ysc 라이선스·이미지 크기, 직접 넣은 `#line` 태그가 ysc를 통과하는지
+- **Yarn Spinner export 어댑터**(Core v3.3.x / Unity v3.2.x)와 ysc CI 검증. FSM은 Yarn 변수로 표현한다(D2)
+- 허브 순환 허용(2.4 순환 정책)
 - `NpcSimIds.g.cs` 템플릿 생성
-- 헤드리스 컴파일 PoC(dotnet SDK 이미지 + UnityEngine 스텁 + Roslyn) 평가 보고서 `[R-3]`
 - 로컬라이즈 CSV export
 
 완료 기준:
-- [ ] 샘플 NPC 20개의 `.yarn` export가 Yarn 컴파일러에서 오류 0건이고, Unity 2022.3 + Yarn Spinner 3.x 샘플 씬에서 대화를 끝까지 진행할 수 있다
-- [ ] 헤드리스 컴파일 PoC가 이미지 크기, 콜드 스타트, 1회 컴파일 시간을 측정하고 도입 여부 결정을 문서로 남긴다
+- [ ] 샘플 NPC 20개의 `.yarn` export가 ysc에서 오류 0건이고, Unity 2022.3 + Yarn Spinner 3.2 샘플 씬에서 대화를 끝까지 진행할 수 있다
+- [ ] 같은 NPC를 다시 export해도 `#line` 태그가 바뀌지 않는다(번역 연결 유지)
 - [ ] 노드 텍스트 수정이 LLM 호출 없이 1초 안에 리비전을 만들고 재검증한다
 - [ ] `subtree` 재생성이 잠긴 영역을 바꾼 비율이 0%다(서버 거부로 보장, 100회 테스트)
 - [ ] World Spec에서 상태 이름을 바꾸면 프로젝트의 모든 NPC에 전파되고 검증이 통과한다
@@ -391,55 +393,68 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 
 ---
 
-## 5. 열린 질문과 결정 필요 사항
+## 5. 결정 사항
 
-결정됨:
-- 원본은 v2 JSON, Yarn은 1순위 export 어댑터(2단계). 1.1 참고
-- `nodes`와 `options`는 배열 형식으로 바꾸고 `response_schema`로 강제한다. 1.3 참고
-- 컴파일 검증은 런타임 릴리스 CI에서 한 번 한다. 요청마다 하는 헤드리스 컴파일은 PoC 결과를 본 다음 결정한다. 1.4 참고
-- 지원 Unity 하한은 **2022.3 LTS**로 한다(Yarn Spinner 3.x 요구사항과 맞춤).
+### 5.1 확정 (사용자 결정, 2026-11-29)
 
-열림 (사용자 결정 요청, 추천안 표시):
-
-**D1. 런타임 패키지 배포 경로** (1단계 시작 전 결정)
-| 선택지 | 장점 | 단점 |
+| ID | 결정 | 적용 시점 |
 |---|---|---|
-| **(a) git URL UPM** (`https://github.com/.../npcsim-runtime.git#v0.1.0`) **← 추천 (기본)** | 인프라가 필요 없고, 태그로 버전을 고정할 수 있음 | 저장소가 공개돼야 함(비공개면 사용자에게 git 인증 필요) |
-| (b) OpenUPM | 검색으로 찾을 수 있고, 패키지 매니저에서 업데이트 알림 | 공개 저장소와 등록 절차 필요. 1.0 전에는 이름을 선점하는 효과만 있음 |
-| (c) zip에 `.tgz` 동봉 | 오프라인·비공개 환경에서도 동작 | 업데이트를 사용자가 직접 해야 함 |
+| D1 | 런타임 패키지를 **오픈소스로 공개**한다. 기본 배포는 git URL UPM(태그로 버전 고정)이고 zip 안 `.tgz`는 옵션이다. OpenUPM은 1.0 이후에 등록한다 | 1단계 |
+| D2 | Yarn 경로의 NPC 상태는 **Yarn 변수**(`$npc_{name}_state`)로 시작한다. 대화 밖 상태 연동이 필요한 사례가 2건 이상 나오면 `com.npcsim.yarn` 브리지를 추가한다 | 2단계 |
+| D3 | 사용자 키 job은 1~2단계에 요청을 받은 인스턴스 안에서 실행한다. 3단계에서 큐를 도입할 때 **KMS 봉투 암호화 + TTL 15분 이하**로 바꾼다 | 1~3단계 |
+| D4 | 2단계까지 **BYOK 무료 + 제한된 데모 키**를 유지한다. 1단계에서 측정한 생성 비용으로 3단계 전에 크레딧 방식과 구독 방식 중 하나를 고른다 | 3단계 전 |
 
-추천: 1단계는 (a)를 기본으로 하고 (c)를 export 옵션으로 둔다. 1.0을 내면 (b)를 추가한다. 전제: 런타임 패키지를 공개(오픈소스)해도 되는지 사용자 확인이 필요하다.
+설계 결정:
+- 원본은 v2 JSON이고, Yarn은 단방향 1순위 export다.
+- `nodes`와 `options`는 배열 형식으로 바꾸고 `response_schema`로 강제한다. `anyOf`와 깊은 중첩은 피한다.
+- 컴파일 검증은 런타임 릴리스 CI에서 한 번 한다. 헤드리스 Roslyn은 보류한다.
+- 지원 Unity 하한은 2022.3 LTS다.
+- 1단계는 순환 금지(DAG), 2단계에 허브 순환을 허용한다.
+- Yarn `#line` 태그는 `loc_key`에서 결정적으로 생성한다(ysc로 검증한 뒤 확정).
 
-**D2. Yarn 경로의 NPC 상태(FSM) 표현** (2단계 시작 전 결정)
-| 선택지 | 장점 | 단점 |
+### 5.2 남은 확인 사항 (리서치·PoC)
+
+| 항목 | 막는 작업 | 방법 |
 |---|---|---|
-| **(a) Yarn 변수만** (`$npc_{name}_state`, 전이는 `<<set>>`) **← 추천 (먼저)** | 추가 코드가 없고 Yarn 사용자에게 익숙함 | 대화 밖에서 상태에 반응하려면(애니메이션, AI) 사용자가 변수를 직접 구독해야 함 |
-| (b) 얇은 브리지 패키지 `com.npcsim.yarn` (`<<set_state>>` 커맨드, `NpcController` 상태 이벤트 연동) | 두 경로가 같은 `StateChanged` 이벤트를 씀 | 관리할 패키지가 하나 늘어남. Yarn 버전을 따라가야 함 |
+| 2.5-flash / flash-lite가 배열 스키마(중첩 4단계, enum, minItems/maxItems)를 받는지 | 1단계 T2 | 6절 T0 실측 |
+| Yarn 커스텀 커맨드 선언 방식 | 2단계 Yarn 어댑터 | Unity 문서 "Creating Commands and Functions" 확인 |
+| ysc 최신 동작, 라이선스, 이미지 크기, 직접 넣은 `#line` 허용 여부 | 2단계 Yarn CI | ysc로 샘플 컴파일 |
+| Unity CI 라이선스(game-ci는 Unity 라이선스 secret 필요) | 1단계 T11 | **사용자 조치 필요:** Unity Personal 라이선스 파일이나 계정을 GitHub secret으로 등록 |
 
-추천: (a)로 시작하고, 테스터 중 대화 밖 상태 연동이 필요한 사례가 2건 이상 나오면 (b)를 추가한다.
+---
 
-**D3. 사용자 Gemini 키를 작업 큐로 넘기는 방식** (3단계 큐 도입 전 결정)
-| 선택지 | 장점 | 단점 |
-|---|---|---|
-| (a) 사용자 키 job은 큐를 거치지 않고, 요청을 받은 인스턴스 안에서 실행 (현재 방식과 같음) | 키가 메모리 밖으로 나가지 않음 | 인스턴스가 죽으면 job이 실패함(재시도 불가). 해당 인스턴스가 응답할 때까지 살아 있어야 함 |
-| (b) KMS 봉투 암호화 + 짧은 TTL(15분 이하)로 job payload에 포함, 처리 후 즉시 폐기 | 멀티 인스턴스와 재시도가 가능 | KMS 의존성과 비용. 감사 테스트가 필요 |
-| (c) job마다 Secret Manager 항목을 만들고 처리 후 삭제 | 접근 로그가 남음 | 호출이 많고 느림. 남은 항목을 정리해야 함 |
+## 6. 1단계 구현 작업 목록
 
-추천: 1~2단계는 (a)(인스턴스 1개 전제라 손해가 없음), 3단계 큐를 도입할 때 (b). (c)는 비용 대비 이득이 적다.
+전제:
+- 기준 브랜치는 PR #1(`5b5b4fe`)이다.
+- v1 API(`/api/v1/*`)와 v1 모듈은 1단계 동안 **그대로 두고**, v2는 새 모듈과 `/api/v2/*`로 나란히 추가한다. 기존 테스트 43개는 계속 통과해야 한다.
+- 파일 경로는 제안이다. 구현 세션이 기존 구조에 맞게 조정할 수 있다.
 
-**D4. 요금제와 쿼터** (3단계 전 결정, 사업 판단)
-| 선택지 | 내용 |
-|---|---|
-| **(a) BYOK 무료 + 제한된 데모 키 (현재) ← 추천 (2단계까지)** | 사용자 키로 무제한, 서버 데모 키는 세션·IP 단위로 제한 |
-| (b) 프리미엄 크레딧 | 무료 크레딧을 준 다음 유료 충전. 1단계 토큰 비용 측정값으로 단가를 정함 |
-| (c) 좌석 구독 | 팀 단위 월 구독. 편집기·버전 기능의 가치가 확인된 다음 검토 |
+| ID | 작업 | 파일 (신규 ★) | 선행 | 완료 기준 |
+|---|---|---|---|---|
+| **T0** | Gemini 배열 스키마 실측 PoC | ★`scripts/poc_gemini_schema.py`, ★`docs/poc/gemini-schema.md` | 없음 | 2.5-flash와 flash-lite 각각에 v2 스키마(중첩 4단계, World Spec enum)로 20회 호출한다. 400 INVALID_ARGUMENT 비율, 파싱 실패율, 서버 검증 통과율, 평균 토큰을 표로 기록한다. 실패하면 단순화한 스키마 대안과 결과도 기록한다 |
+| **T1** | v2 문서 모델 | ★`npcdoc/models.py` (WorldSpec, NpcDocument, Node, Option, Condition, Effect, `schema_version`) | 없음 | Pydantic 모델의 길이 제한은 기존 `schemas.py`의 `max_length` 값을 이어받는다. `id` 중복, 선언되지 않은 상태·변수·액션, 액션별 필수 필드 누락을 거부한다. 단위 테스트에 정상 3건, 오류 10건 이상 |
+| **T1b** | Gemini `response_schema` 생성기 | ★`npcdoc/gemini_schema.py` | T1 | World Spec을 받아 enum이 채워진 스키마 dict를 만든다. 무시되는 키워드(`minLength` 등)와 `anyOf`가 없다는 것을 테스트로 확인한다. 중첩 깊이 4 이하 |
+| **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다 |
+| **T3** | 결정적 검증기 | ★`validation/graph.py`, ★`validation/rules.py`, ★`validation/simulate.py`, ★`validation/report.py` | T1 | 기준 `schemas.NpcBlueprint.validate_semantics`의 도달성·순환·깊이 규칙을 이식한다. 조건 변수와 타입, 효과, 막다른 노드(`is_end`), BFS 시뮬레이션(경로 수, 최장 깊이, 상태 전이 표)을 추가한다. 리포트는 v1 형식(`production_readiness`, `issues_by_severity`, `overall_score`)과 호환된다. v1 의미 검증 테스트를 v2 형식으로 모두 이식해 통과 |
+| **T4** | ID·loc_key·C# 식별자 정규화 | ★`npcdoc/ids.py` | T1 | 노드·옵션 ID를 결정적으로 부여한다. `loc_key = npc.{npc_id}.{node_id}`. C# 식별자 변환(키워드, 숫자 시작, 한글, 중복)과 Yarn 노드·`#line` 문자 규칙을 지킨다. 같은 입력이면 같은 출력임을 테스트 |
+| **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
+| **T6** | v2 파이프라인 | ★`pipeline_v2.py` (기존 `orchestrator`의 job·owner·한도 로직 재사용) | T2, T3 | 생성 → 검증 → (실패 시 재시도) → 저장. developer_agent와 self-healing을 호출하지 않는다. metrics에 LLM 호출 수와 입력·출력 토큰을 기록한다. mock 기준 생성 1회당 LLM 호출 평균 2회 이하 |
+| **T7** | v2 저장소 (owner 단위 파일) | ★`storage/documents.py` | T1 | 프로젝트, World Spec, NPC 리비전(부모 리비전 ID 포함)을 owner별 디렉터리에 원자적으로 쓴다. 다른 owner의 문서에 접근할 수 없음을 테스트 |
+| **T8** | v2 API (최소) | `main.py` (라우터 추가), ★`api_v2.py` | T6, T7, T9 | 2.5절 중 `POST/GET projects`, `PUT world-spec`, `POST npcs`(job), `GET npcs/{id}`, `POST validate`, `POST exports` + 다운로드, `GET jobs/{id}`, `POST imports`를 구현한다. 세션 owner 격리, 413, 시간당 한도가 v2 라우트에도 적용됨을 테스트. v1 테스트 43개 회귀 없음 |
+| **T9** | Unity zip export | ★`export/unity_zip.py`, ★`export/templates/README.md.tmpl`, ★`export/templates/NpcSimIds.g.cs.tmpl`(1단계에서는 비활성 옵션) | T1, T4 | 3.1의 구조를 따른다: manifest(파일 해시, `runtime_version` 범위), WorldSpec/NPC JSON, `strings.ko.csv`, validation 리포트. `.meta`는 넣지 않는다. 같은 입력이면 manifest의 시각 외에 바이트가 같음을 테스트. 다시 export해도 경로가 같음을 테스트 |
+| **T10** | Unity 런타임 패키지 0.1 | ★`unity/com.npcsim.runtime/` (`package.json`, `Runtime/NpcController.cs`, `NpcDefinition.cs`, `WorldSpecAsset.cs`, `Conditions/`, `Actions/`, `Variables/`, `Editor/NpcJsonImporter.cs`, `Tests/Runtime/`, `Samples~/BasicDialogue/`) | T1 (JSON 계약만) | 3.3 API를 구현한다. ScriptedImporter가 `*.npc.json`과 `*.npcworld.json`을 임포트한다. PlayMode 테스트: 대화 진행, 조건 분기, `set_state`, 변수 효과, 지원하지 않는 `schema_version` 거부. 샘플 씬에 uGUI 대화창 |
+| **T11** | Unity CI | ★`.github/workflows/unity-runtime.yml` (game-ci) | T10, **사용자 Unity 라이선스 secret** | Unity 2022.3 LTS와 Unity 6에서 컴파일 경고 0, PlayMode 테스트 통과. T9 export 샘플을 임포트하는 테스트 포함. 태그 `runtime-v*`를 push하면 `.tgz` 아티팩트를 만든다 |
+| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8 | 프로젝트와 World Spec 입력, NPC 생성과 진행 상태, 검증 리포트, zip 다운로드. v1 화면은 유지. 수동 테스트 체크리스트를 `TEST_REPORT.md`에 추가 |
+| **T13** | 측정: v1 vs v2 | ★`scripts/bench_v1_v2.py`, ★`docs/poc/bench-v1-v2.md` | T6, T11 | 같은 컨셉 20개로 v1 C#의 Unity 컴파일 성공률(T11 CI 프로젝트에서 일괄 컴파일)과 v2의 검증 `READY` 비율·임포트 성공률을 잰다. 생성 1회의 LLM 호출 수, 토큰, 비용 추정을 기록한다(D4 입력) |
+| **T14** | 문서 | `README.md`, ★`unity/com.npcsim.runtime/README.md`, `docs/design-v2.md` | T8~T11 | 설치(git URL), 10분 퀵스타트, v1 deprecated 일정. 1단계 완료 기준(4절)을 체크한 결과를 기록 |
 
-추천: 2단계까지 (a)를 유지하면서 1단계에서 생성 1회의 비용을 측정한다. 그 수치로 3단계 전에 (b)와 (c) 중 하나를 고른다. 이 항목은 기술 결정이 아니라 사용자(사업) 판단이다.
+**권장 순서와 병렬화**
+- 트랙 A (Python 서버): T0 → T1 → T1b·T3·T4·T7 (병렬) → T2 → T5·T6 → T9 → T8 → T12
+- 트랙 B (Unity): T10 → T11. T1의 JSON 계약이 정해지면 트랙 A와 따로 진행할 수 있다. **별도 구현 세션 1개로 분리하기를 권장한다.**
+- 마무리: T13 → T14. 1단계 완료 기준(4절)을 판정한다.
 
-리서치에 추가로 요청할 항목:
-- Yarn Spinner 3.x 문법 명세: 옵션 조건 문법, 커스텀 커맨드 선언 방식, 현지화 라인 태그(`#line:`) 생성 규칙. 서버에서 `YarnSpinner.Compiler`로 헤드리스 컴파일할 수 있는지와 라이선스
-- Gemini `response_schema` 공식 지원 범위: 배열 `minItems`, `enum`, 중첩 깊이 제한, `additionalProperties`를 거부하는지 공식 확인
-- 헤드리스 Roslyn PoC는 2단계 작업으로 넘겨도 된다(우선순위 낮음)
+**1단계 범위 밖** (2단계로): 리비전 diff와 revert UI, `/edits`와 `/regenerations`, Yarn export, 허브 순환, `NpcSimIds.g.cs` 활성화.
 
 ## 부록 A. v1 → v2 모듈 대응 (제거·유지 목록)
 
@@ -460,23 +475,27 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | `orchestrator.py` 인메모리 job | **대체:** `jobs/` (DB와 큐) | 아래 "메인 체크아웃 변경과 겹치는 부분" 참고 |
 | `index.html` | **대체:** 대시보드 v2(프로젝트 목록, NPC 그래프 편집기, diff 보기, export) | |
 
-**메인 체크아웃 변경과 겹치는 부분 (보존 여부 미확정)**
+**기준 코드에 머지된 보안·영속화 변경 (확정, `5b5b4fe`)**
 
-메인 체크아웃에 커밋되지 않은 변경이 있다: job 영속화, 413 본문 크기 한도, 세션 쿠키 기반 rate limit, `SESSION_SECRET`. 보존이 확정되면 다음처럼 반영한다.
-- job 영속화는 1단계의 "최소 영속화(인스턴스 1개)"를 그 구현으로 대체할 수 있다. 저장 형식이 v2 `jobs` 테이블 구조(1.5)와 맞는지만 확인한다.
-- 본문 크기 한도(413)는 v2 API 전체에 그대로 적용한다. 특히 `/imports`와 `/validate`.
-- 세션 쿠키 rate limit은 익명 체험 모드의 제한으로 유지하고, 3단계 워크스페이스 키 인증과 쿼터가 들어오면 인증된 요청은 키 단위 쿼터로 넘긴다. 두 방식은 공존한다.
-- `SESSION_SECRET`은 3단계 OAuth 대시보드 세션 서명 키로 재사용한다.
+메인 체크아웃 작업이 PR #1에 머지되었다. v2는 다음처럼 이어받는다.
+- 파일 기반 job 상태 영속화를 1단계 "최소 영속화"로 그대로 쓴다. v2 문서 저장(T7)도 같은 원자적 쓰기 방식을 따른다. 3단계에서 Postgres와 Cloud Tasks로 바꾼다.
+- 413 본문 한도(`RequestBodyLimitMiddleware`)를 v2 라우트 전체에 적용한다. `/imports`는 번들 크기를 고려해 별도 한도를 둘 수 있다.
+- 세션당 시간당 한도(`MAX_GENERATIONS_PER_HOUR`)를 v2 생성과 재생성 job에 공통으로 적용한다. 3단계에서는 인증된 요청을 워크스페이스 키 쿼터로 넘기고, 세션 한도는 익명 체험 모드에 남긴다.
+- 서명 세션 쿠키 `owner_id`가 1단계 소유자 단위다. `SESSION_SECRET`은 3단계 OAuth 세션 서명에도 재사용한다.
+- 엄격한 blueprint 의미 검증(도달성, 순환, 깊이)은 T3에서 `validation/`으로 이식한다. v1 `schemas.py`는 v1 API가 남아 있는 동안 유지한다.
 
-## 부록 B. 리서치 근거 (1차, 리서치 담당 세션 제공)
+## 부록 B. 리서치 근거 (1·2차, 리서치 담당 세션 제공)
 
 | 태그 | 내용 | 확인 수준 |
 |---|---|---|
 | R-1 | LLM이 생성한 Unity C#의 주 실패 원인은 API 환각과 통합 실패다. GROMIT(arXiv 2510.16952), arXiv 2603.07101, arXiv 2509.08847 | 논문 근거 있음. A와 B를 직접 비교한 벤치마크는 찾지 못함 |
 | R-1 | Yarn Spinner: 무료·오픈소스, 평문 `.yarn`과 Yarn Project 구성, 3.x는 Unity 2022.3 이상, 스프레드시트 현지화 지원. 평문이라 LLM 출력을 검증하기 쉬움 | 확인됨 |
 | R-1 | Ink, articy, Pixel Crushers 포맷 세부 | 미확인 |
-| R-3 | Docker + UnityEngine 스텁 + Roslyn 헤드리스 컴파일 | 근거와 비용 모두 미확인. PoC 필요 |
-| R-4 | Gemini 구조화 출력은 동적 키 맵(`additionalProperties`)을 거부한다 | 보고는 있으나 공식 문서 확인 필요 |
+| R-1 | Yarn: 옵션 조건 `-> 텍스트 <<if $x>>`, `<<once>>` 확인. `#line` 태그는 고유해야 하고 없으면 자동 부여(리서치 권고: 컴파일러에 맡김. 설계는 재export 안정성 때문에 결정적 태그를 직접 넣기로 함, 3.2). 최신 Core v3.3.x, Unity/Godot용 v3.2 | 확인됨 |
+| R-1 | ysc CLI가 `.yarnc`와 Lines/Metadata CSV를 만듦(공식 README). 최신 동작, 라이선스, 이미지 크기, 커스텀 커맨드 선언 문서 | 일부 확인, 나머지 미확인 |
+| R-3 | Docker + UnityEngine 스텁 + Roslyn 헤드리스 컴파일 | 1·2차 모두 근거를 찾지 못함(netstandard 참조 세트를 명시해야 할 가능성). **보류** |
+| R-4 | (1차) 동적 키 맵(dditionalProperties)은 거부된다는 보고 → (2차) 공식 문서는 dditionalProperties를 지원 목록에 올림. 2.5-flash 실제 동작은 실측 필요(T0) | 상충, 실측 필요 |
+| R-4 | 공식 지원: enum, minItems/maxItems(강제), additionalProperties, anyOf, $ref/$defs, prefixItems, minimum/maximum. 무시: minLength/maxLength, min/maxProperties, uniqueItems, contains. 깊은 중첩은 400 INVALID_ARGUMENT(상한 미공개). anyOf는 복잡도가 곱해짐. propertyOrdering 키워드는 미확인(정의 순서는 유지된다고 함) | 공식 페이지 요약본으로 확인(원문 전체는 미확인) |
 | R-4 | 가격(1M 토큰당 입력/출력): 2.5 Flash $0.30 / $2.50, Flash-Lite 약 $0.10 / $0.40 | 제3자 집계 |
 | R-5 | 기존 도구(Dialog Generate AI, LoreCraft, NPCPilot, Inworld, Convai 등)는 텍스트 생성이나 런타임 대화 중 한쪽에 치우쳐 있다. 컨셉부터 검증, Yarn·데이터 export까지 한 흐름으로 묶은 도구는 검색에서 보이지 않았다 | 단정은 아님 |
 
