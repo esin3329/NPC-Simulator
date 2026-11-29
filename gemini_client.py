@@ -40,6 +40,9 @@ RETRY_BASE_DELAY_SECONDS = 1.0
 RETRY_MAX_DELAY_SECONDS = 30.0
 # Leaves headroom under the 300s request timeout used for Cloud Run.
 DEFAULT_SYNC_DEADLINE_SECONDS = 240.0
+DEFAULT_JOB_DEADLINE_SECONDS = 300.0
+# A call only starts with MIN_TIMEOUT_SECONDS left, so a budget that small would fail every run.
+MIN_DEADLINE_SECONDS = 30.0
 
 # Timeouts, dropped connections, and servers that hang up. Other transport errors
 # (bad URL, illegal header value) fail the same way every time, so they are excluded.
@@ -103,10 +106,19 @@ def get_max_retries() -> int:
     return int(_env_number("GEMINI_MAX_RETRIES", DEFAULT_MAX_RETRIES, 0))
 
 
+def _env_deadline(name: str, default: float) -> float:
+    seconds = _env_number(name, default, 0)
+    return max(MIN_DEADLINE_SECONDS, seconds) if seconds else 0
+
+
 def get_sync_deadline_seconds() -> float:
     """Budget for the synchronous /api/v1/generate request. 0 disables it."""
-    seconds = _env_number("SYNC_GENERATION_DEADLINE_SECONDS", DEFAULT_SYNC_DEADLINE_SECONDS, 0)
-    return max(MIN_TIMEOUT_SECONDS, seconds) if seconds else 0
+    return _env_deadline("SYNC_GENERATION_DEADLINE_SECONDS", DEFAULT_SYNC_DEADLINE_SECONDS)
+
+
+def get_job_deadline_seconds() -> float:
+    """Budget for one asynchronous generation job, counted from when it runs. 0 disables it."""
+    return _env_deadline("GENERATION_JOB_DEADLINE_SECONDS", DEFAULT_JOB_DEADLINE_SECONDS)
 
 
 def is_transient_error(exc: BaseException) -> bool:
@@ -143,7 +155,8 @@ def generate_text(
 
     Inside deadline(), attempts are shortened to the remaining budget and retries that
     cannot fit are skipped. When the budget runs out, GenerationDeadlineExceeded is raised,
-    except that an HTTP error already received is still re-raised as APIError.
+    except that an HTTP error already received is still re-raised as APIError (a 408 or 504
+    that used up the budget counts as running out).
     """
     model = get_model_name()
     max_retries = get_max_retries()
@@ -173,7 +186,7 @@ def generate_text(
                 raise
             delay = _retry_delay(retries + 1)
             if out_of_time or (remaining is not None and remaining - delay < MIN_TIMEOUT_SECONDS):
-                if isinstance(exc, errors.APIError):
+                if isinstance(exc, errors.APIError) and not (out_of_time and exc.code in (408, 504)):
                     raise
                 raise GenerationDeadlineExceeded("Gemini did not answer within the time budget.") from exc
             retries += 1

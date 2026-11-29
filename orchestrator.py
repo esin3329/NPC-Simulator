@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from design_agent import run_design_agent
 from developer_agent import run_developer_agent
-from gemini_client import get_model_name
+from gemini_client import GenerationDeadlineExceeded, deadline, get_job_deadline_seconds, get_model_name
 from bulk_generator import run_bulk_generator
 from qa_agent import find_unity_class_name, run_qa_agent, run_self_healing_agent, strip_code_fence
 from schemas import GenerateNpcRequest, NpcBlueprint
@@ -64,6 +64,11 @@ def public_error_message(exc: BaseException) -> str:
         if code in {400, 401, 403}:
             return API_REQUEST_REJECTED_MESSAGE.format(code=code)
     return GENERATION_FAILED_MESSAGE
+
+
+def job_deadline_message(seconds: float) -> str:
+    limit = f"{seconds / 60:.0f}-minute" if seconds % 60 == 0 else f"{seconds:.0f}-second"
+    return f"Generation exceeded the {limit} limit. Please retry."
 
 
 def log_generation_failure(context: str, exc: BaseException, secret: str | None) -> None:
@@ -553,8 +558,10 @@ class Orchestrator:
         def progress(stage: str, message: str) -> None:
             self._set_job(job_id, status="RUNNING", stage=stage, message=message)
 
+        deadline_seconds = get_job_deadline_seconds()
         try:
-            result = self.execute_pipeline(request, progress_callback=progress, owner_id=owner_id)
+            with deadline(deadline_seconds):
+                result = self.execute_pipeline(request, progress_callback=progress, owner_id=owner_id)
             self._set_job(
                 job_id,
                 status="COMPLETED",
@@ -567,6 +574,10 @@ class Orchestrator:
                     else "Generation completed. Not stored on this server; download the full bundle to keep it."
                 ),
             )
+        except GenerationDeadlineExceeded as exc:
+            log_generation_failure(f"Generation job {job_id} exceeded its deadline", exc, request.client_api_key)
+            message = job_deadline_message(deadline_seconds)
+            self._set_job(job_id, status="FAILED", stage="failed", error=message, message=message)
         except Exception as exc:
             # Details stay in server logs; SDK errors can include request internals.
             log_generation_failure(f"Generation job {job_id} failed", exc, request.client_api_key)

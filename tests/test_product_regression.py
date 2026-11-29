@@ -1271,10 +1271,11 @@ class GeminiClientTests(unittest.TestCase):
     def fake_clock(self, seconds_per_call):
         """Advance a fake clock on each Gemini call and each backoff sleep."""
         now = [1000.0]
-        clock_patch = patch.object(gemini_client.time, "monotonic", side_effect=lambda: now[0])
+        self.sleep.side_effect = lambda delay: now.__setitem__(0, now[0] + delay)
+        clock = type("Clock", (), {"monotonic": staticmethod(lambda: now[0]), "sleep": self.sleep})
+        clock_patch = patch.object(gemini_client, "time", clock)
         clock_patch.start()
         self.addCleanup(clock_patch.stop)
-        self.sleep.side_effect = lambda delay: now.__setitem__(0, now[0] + delay)
 
         class SlowGemini(FakeGemini):
             def generate_content(self, **kwargs):
@@ -1322,38 +1323,102 @@ class GeminiClientTests(unittest.TestCase):
         self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [120_000] * 3)
 
     def test_sync_deadline_setting(self):
-        for configured, expected in (("", 240), ("0", 0), ("3", 10), ("90", 90)):
-            os.environ["SYNC_GENERATION_DEADLINE_SECONDS"] = configured
-            with patch.dict(os.environ, {}):
-                if not configured:
-                    os.environ.pop("SYNC_GENERATION_DEADLINE_SECONDS")
-                self.assertEqual(gemini_client.get_sync_deadline_seconds(), expected, configured)
+        for name, getter, default in (
+            ("SYNC_GENERATION_DEADLINE_SECONDS", gemini_client.get_sync_deadline_seconds, 240),
+            ("GENERATION_JOB_DEADLINE_SECONDS", gemini_client.get_job_deadline_seconds, 300),
+        ):
+            os.environ.pop(name, None)
+            self.assertEqual(getter(), default)
+            for configured, expected in (("0", 0), ("3", 30), ("90", 90)):
+                with patch.dict(os.environ, {name: configured}):
+                    self.assertEqual(getter(), expected, (name, configured))
 
-    def test_only_the_synchronous_route_runs_under_a_deadline_and_returns_504(self):
+    def test_smallest_deadline_still_allows_a_call(self):
+        with patch.object(gemini_client.genai, "Client", FakeGemini("ok")), gemini_client.deadline(
+            gemini_client.MIN_DEADLINE_SECONDS
+        ):
+            self.assertEqual(gemini_client.generate_text("prompt", None), "ok")
+
+    def test_timeout_status_that_spends_the_budget_counts_as_the_deadline(self):
+        slow_gemini = self.fake_clock(seconds_per_call=55)
+        for code, expected in ((504, gemini_client.GenerationDeadlineExceeded), (429, errors.APIError)):
+            with patch.object(gemini_client.genai, "Client", slow_gemini(api_error(code))), gemini_client.deadline(60):
+                with self.assertRaises(expected):
+                    gemini_client.generate_text("prompt", None)
+
+    def run_job(self, orchestrator):
+        job = create_generation_job(
+            GenerateNpcRequest(user_prompt="테스트 NPC", client_api_key="client-secret-key"), api_request()
+        )
+        orchestrator._job_executor.shutdown(wait=True)
+        return orchestrator.get_generation_job(job["job_id"], owner_id="test-owner")
+
+    def test_job_over_its_total_budget_fails_with_fixed_message_and_frees_the_slot(self):
+        # Each step answers, but together they pass 300 seconds: design 200s, then code 200s.
+        slow_gemini = self.fake_clock(seconds_per_call=200)
+        fake = slow_gemini(json.dumps(SAMPLE_BLUEPRINT, ensure_ascii=False), VALID_CODE)
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            orchestrator.max_active_generations = 1
+            with patch("main.orchestrator", orchestrator), patch.object(
+                gemini_client.genai, "Client", fake
+            ), self.assertLogs("npc_simulator", level="ERROR") as logs:
+                job = self.run_job(orchestrator)
+
+        self.assertEqual(job["status"], "FAILED")
+        self.assertEqual(job["stage"], "failed")
+        self.assertEqual(job["error"], "Generation exceeded the 5-minute limit. Please retry.")
+        self.assertIsNone(job["result"])
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [120_000, 100_000])
+        self.assertEqual(orchestrator._active_generations, 0)
+        self.assertIsNone(orchestrator.try_acquire_generation("test-owner"))
+        self.assertNotIn("client-secret-key", "\n".join(logs.output))
+
+    def test_job_deadline_can_be_disabled(self):
+        os.environ["GENERATION_JOB_DEADLINE_SECONDS"] = "0"
         observed = []
 
         def pipeline(*args, **kwargs):
             observed.append(gemini_client._remaining_seconds())
-            raise gemini_client.GenerationDeadlineExceeded("out of time")
+            return {"generation_id": "done", "status": "SUCCESS"}
+
+        with tempfile.TemporaryDirectory(dir=".") as tmpdir:
+            orchestrator = Orchestrator(output_dir=Path(tmpdir))
+            with patch("main.orchestrator", orchestrator), patch.object(
+                orchestrator, "execute_pipeline", side_effect=pipeline
+            ):
+                job = self.run_job(orchestrator)
+
+        self.assertEqual(job["status"], "COMPLETED")
+        self.assertEqual(observed, [None])
+        self.assertEqual(orchestrator._active_generations, 0)
+
+    def test_synchronous_route_runs_under_its_own_deadline_and_returns_504(self):
+        observed = []
+
+        def pipeline(request, *args, **kwargs):
+            observed.append(gemini_client._remaining_seconds())
+            cause = RuntimeError(f"transport echoed {request.client_api_key}")
+            raise gemini_client.GenerationDeadlineExceeded("out of time") from cause
 
         with tempfile.TemporaryDirectory(dir=".") as tmpdir:
             test_orchestrator = Orchestrator(output_dir=Path(tmpdir))
-            os.environ["GEMINI_API_KEY"] = "test-key"
+            request = GenerateNpcRequest(user_prompt="테스트 NPC", client_api_key="client-secret-key")
             with patch("main.orchestrator", test_orchestrator), patch.object(
                 test_orchestrator, "execute_pipeline", side_effect=pipeline
-            ), self.assertLogs("npc_simulator", level="WARNING"):
+            ), self.assertLogs("npc_simulator", level="ERROR") as logs:
                 with self.assertRaises(HTTPException) as raised:
-                    generate_npc_assets(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
-                job = create_generation_job(GenerateNpcRequest(user_prompt="테스트 NPC"), api_request())
-                test_orchestrator._job_executor.shutdown(wait=True)
+                    generate_npc_assets(request, api_request())
 
         self.assertEqual(raised.exception.status_code, 504)
         self.assertIn("generation-jobs", raised.exception.detail)
         self.assertEqual(test_orchestrator._active_generations, 0)
-        self.assertIsNotNone(job["job_id"])
         self.assertTrue(0 < observed[0] <= 240)
-        self.assertIsNone(observed[1])
         self.assertIsNone(gemini_client._remaining_seconds())
+        logged = "\n".join(logs.output)
+        self.assertIn("[REDACTED]", logged)
+        self.assertNotIn("client-secret-key", logged)
 
     def test_empty_model_response_becomes_empty_text(self):
         with patch.object(gemini_client.genai, "Client", FakeGemini(None)):
