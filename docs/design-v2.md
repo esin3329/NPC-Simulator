@@ -131,8 +131,34 @@ v1 `NpcBlueprint`에서 바뀌는 점:
   - 노드, 옵션, 앰비언트 대사, `npc_id`, `project_id`의 id는 `^[A-Za-z0-9_]{1,128}$`이다(점 없는 ASCII). 점은 `loc_key`의 구분자로 쓴다.
   - 변수 키는 점으로 네임스페이스를 둔 식별자다(`player.reputation`).
   - 변수 타입은 `int`, `float`, `bool`, `string`이다.
-  - 숫자로 시작하는 id는 허용한다. C# 상수와 Yarn 노드 제목으로 바꿀 때 T4가 접두어를 붙인다(Yarn은 `npc_{id}`).
+  - 숫자로 시작하는 id는 허용한다. C# 상수와 Yarn 노드 제목으로 바꿀 때 T4가 접두어를 붙인다.
 - **끊긴 링크:** 모델 단계에서는 허용하고 검증기(T3)가 보고한다. `remove_node` 편집(2.2)을 한 다음에도 문서를 저장하고 고칠 수 있어야 하기 때문이다. 단, id 중복과 World Spec 참조 오류는 모델 단계에서 거부한다.
+
+#### 1.3.2 확정 규칙 (T3/T4 구현, `claude/v2-phase1` `ae3b489` 기준)
+
+- **상태 전이 규칙(`state_mismatch`):** 노드 N에 있을 때 NPC 상태는 항상 `N.state_context`다(진입 조건이므로). 선택지를 고른 뒤의 상태는 마지막 `set_state` 값이고, `set_state`가 없으면 `N.state_context` 그대로다(`validation.rules.state_after`). 이 상태가 다음 노드의 `state_context`와 다르면 그 선택지는 열릴 수 없으므로 **major**로 본다. 선택지에 프로젝트 고유 액션이 있으면 게임 코드가 상태를 바꿀 수 있으므로 경고(`state_depends_on_action`, minor)만 한다.
+- **상태 전이 자동 보정(설계 추가):** 이 규칙을 LLM 출력 품질에만 맡기지 않는다.
+  - 결정적 함수 `normalize_state_transitions(document)`를 둔다. 프로젝트 고유 액션이 없는 선택지 중 `state_after ≠ target.state_context`인 경우, 효과 맨 끝에 `set_state(target.state_context)`를 붙인다.
+  - 붙인 위치는 info 항목(`auto_set_state`)으로 리포트에 남긴다.
+  - **적용하는 곳:** T2 생성 직후(검증 전), T5 v1 변환. v1은 노드에 들어가면 그 노드의 상태가 된다는 암묵적 전이였으므로, 이 보정이 v1 의미를 그대로 보존한다.
+  - **적용하지 않는 곳:** 사용자 편집(`/edits`, 2단계). 사람이 고친 문서는 의도를 알 수 없으므로 major로 보고하고, 대시보드는 "set_state 추가" 빠른 수정 버튼을 제공한다.
+  - T2 프롬프트는 여전히 "상태가 바뀌는 선택지에는 `set_state`를 넣어라"라고 지시한다. 보정은 안전망이고, 보정 건수는 프롬프트 품질 지표로 metrics에 기록한다.
+- **심각도 등급** (점수 산식은 v1과 같음):
+  - critical: 스키마, 참조, 끊긴 링크, 도달 불가, 순환, 깊이 초과
+  - major: `is_end`가 아닌 막다른 노드, `is_end`인데 선택지가 있음, `root_never_opens`, `state_mismatch`, 모순되는 조건, `loc_key` 중복
+  - minor: 긴 대사(기본 300자, 설정 가능), `state_depends_on_action`
+  - info(점수에 영향 없음): `auto_set_state`
+- **ID·키 규칙:**
+  - 노드와 옵션의 `loc_key`는 `npc.{npc_id}.{node_id}[.{option_id}]`이다.
+  - 앰비언트 대사의 `loc_key`는 `bark.{npc_id}.{line_id}`이다(`npc.*`와 겹치지 않게).
+  - Yarn 노드 제목은 `npc_{npc_id}_{node_id}`이다. 3.2의 이전 예시 `npc_{id}`로는 NPC 간 root 제목이 겹친다.
+  - C# 식별자는 ASCII만 쓰고, 한글 등 비ASCII 이름에는 해시 접미사를 붙인다. 해시는 **안정적인 해시(sha256 앞부분)**여야 한다. 실행마다 값이 바뀌는 Python 내장 `hash()`는 쓰면 안 된다.
+  - **`#line` 태그의 점(.):** ysc로 아직 확인하지 못했다. 거부되면 `#line:` 뒤에 `loc_key`의 sha256 앞 12자리 hex를 쓴다. `loc_key`와 태그의 대응표는 export `manifest.json`에 넣는다. 점을 `_`로 바꾸는 방식은 쓰지 않는다. id에 `_`가 들어갈 수 있어서 `npc.a_b.c`와 `npc.a.b_c`가 충돌하기 때문이다.
+- **시뮬레이션 범위와 상한:**
+  - 조건에서 읽는 변수만 상태로 구분한다(상태 공간 축소).
+  - `path_count`는 2^53−1에서 멈추고 `path_count_capped`를 표시한다.
+  - 탐색 상한 10,000 상태, 선택지 평가 상한 100,000을 넘으면 `truncated: true`, `path_count: null`이다.
+  - 최악의 경우(노드 500 × 선택지 100) 약 6초가 걸린다. 1단계(생성 job, `/validate`)에는 시간 상한(240/300초) 안이라 문제없다. 2단계 `/edits`의 "1초 안에 재검증" 목표를 위해, 동기 편집 경로는 그래프와 규칙 검사만 전부 돌리고 시뮬레이션은 낮은 상한(예: 1,000 상태)으로 돌린다. 전체 시뮬레이션은 export할 때와 백그라운드에서 한다.
 
 ### 1.4 C# 코드가 생기는 곳 (전부 결정적)
 
@@ -291,7 +317,7 @@ npcsim-export-{project_slug}-{yyyyMMdd-HHmm}.zip
 
 | 우선순위 | 포맷 | 대상 | 변환 방식과 손실 |
 |---|---|---|---|
-| 1 | `yarn` (.yarn + Yarn Project) | Yarn Spinner 사용 팀 (무료·오픈소스, 3.x는 Unity 2022.3 이상) | 노드는 Yarn 노드(`title: npc_{id}`), 옵션은 `->`, 조건은 `<<if>>`나 옵션 뒤 조건, 효과는 `<<set>>`과 커스텀 커맨드. 상태 FSM은 변수 `$npc_{name}_state`로 표현. 프로필과 수치는 같은 zip의 JSON으로 제공. Yarn 현지화 기능(스프레드시트)과 `loc_key`를 연결 |
+| 1 | `yarn` (.yarn + Yarn Project) | Yarn Spinner 사용 팀 (무료·오픈소스, 3.x는 Unity 2022.3 이상) | 노드는 Yarn 노드(`title: npc_{npc_id}_{node_id}`, 1.3.2), 옵션은 `->`, 조건은 `<<if>>`나 옵션 뒤 조건, 효과는 `<<set>>`과 커스텀 커맨드. 상태 FSM은 변수 `$npc_{name}_state`로 표현. 프로필과 수치는 같은 zip의 JSON으로 제공. Yarn 현지화 기능(스프레드시트)과 `loc_key`를 연결 |
 | 2 | `json` (원본) | 자체 엔진, Godot 등 | 없음 |
 | 3 | `csv` | 번역과 기획 검토 | 텍스트만 |
 | 미정 | `ink`, articy, Pixel Crushers Dialogue System | 해당 도구 사용 팀 | 포맷 세부를 확인하지 못했다. 수요가 확인되면 조사부터 한다 |
@@ -459,10 +485,10 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | **T0** | Gemini 배열 스키마 실측 PoC | ★`scripts/poc_gemini_schema.py`, ★`docs/poc/gemini-schema.md` | 없음 | 2.5-flash와 flash-lite 각각에 v2 스키마(중첩 4단계, World Spec enum)로 20회 호출한다. 400 INVALID_ARGUMENT 비율, 파싱 실패율, 서버 검증 통과율, 평균 토큰을 표로 기록한다. 실패하면 단순화한 스키마 대안과 결과도 기록한다 |
 | **T1** | v2 문서 모델 | ★`npcdoc/models.py` (WorldSpec, NpcDocument, Node, Option, Condition, Effect, `schema_version`) | 없음 | Pydantic 모델의 길이 제한은 기존 `schemas.py`의 `max_length` 값을 이어받는다. `id` 중복, 선언되지 않은 상태·변수·액션, 액션별 필수 필드 누락을 거부한다. 단위 테스트에 정상 3건, 오류 10건 이상 |
 | **T1b** | Gemini `response_schema` 생성기 | ★`npcdoc/gemini_schema.py` | T1 | World Spec을 받아 enum이 채워진 스키마 dict를 만든다. 무시되는 키워드(`minLength` 등)와 `anyOf`가 없다는 것을 테스트로 확인한다. 중첩 깊이 4 이하 |
-| **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다 |
+| **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다. 생성 직후 `normalize_state_transitions`(1.3.2)를 적용하고 보정 건수를 metrics에 기록한다 |
 | **T3** | 결정적 검증기 | ★`validation/graph.py`, ★`validation/rules.py`, ★`validation/simulate.py`, ★`validation/report.py` | T1 | 기준 `schemas.NpcBlueprint.validate_semantics`의 도달성·순환·깊이 규칙을 이식한다. 조건 변수와 타입, 효과, 막다른 노드(`is_end`), BFS 시뮬레이션(경로 수, 최장 깊이, 상태 전이 표)을 추가한다. 리포트는 v1 형식(`production_readiness`, `issues_by_severity`, `overall_score`)과 호환된다. v1 의미 검증 테스트를 v2 형식으로 모두 이식해 통과 |
 | **T4** | ID·loc_key·C# 식별자 정규화 | ★`npcdoc/ids.py` | T1 | 노드·옵션 ID를 결정적으로 부여한다. `loc_key = npc.{npc_id}.{node_id}`. C# 식별자 변환(키워드, 숫자 시작, 한글, 중복)과 Yarn 노드·`#line` 문자 규칙을 지킨다. 같은 입력이면 같은 출력임을 테스트 |
-| **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
+| **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. v1의 암묵적 상태 전이는 `normalize_state_transitions`로 `set_state`를 붙여 보존한다(변환 후 `state_mismatch` 0건). 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
 | **T6** | v2 파이프라인 | ★`pipeline_v2.py` (기존 `orchestrator`의 job·owner·한도 로직 재사용) | T2, T3 | 생성 → 검증 → (실패 시 재시도) → 저장. developer_agent와 self-healing을 호출하지 않는다. metrics에 LLM 호출 수와 입력·출력 토큰을 기록한다. mock 기준 생성 1회당 LLM 호출 평균 2회 이하. 시간 상한(job 300초, 동기 240초)을 넘기면 `timeout`으로 끝나는 것을 테스트 |
 | **T7** | v2 저장소 (owner 단위 파일) | ★`storage/documents.py` | T1 | 프로젝트, World Spec, NPC 리비전(부모 리비전 ID 포함)을 owner별 디렉터리에 원자적으로 쓴다. 다른 owner의 문서에 접근할 수 없음을 테스트 |
 | **T8** | v2 API (최소) | `main.py` (라우터 추가), ★`api_v2.py` | T6, T7, T9 | 2.5절 중 `POST/GET projects`, `PUT world-spec`, `POST npcs`(job), `GET npcs/{id}`, `POST validate`, `POST exports` + 다운로드, `GET jobs/{id}`, `POST imports`를 구현한다. 세션 owner 격리, 413, 시간당 한도가 v2 라우트에도 적용됨을 테스트. v1 테스트 43개 회귀 없음 |
