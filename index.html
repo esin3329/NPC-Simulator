@@ -1152,7 +1152,7 @@
         const field = (label, control, hint) =>
           el("label", { class: "grid gap-1 text-sm text-slate-200" }, label, control, hint || null);
         const badge = (readiness) =>
-          el("span", { class: `rounded border px-2 py-0.5 text-xs font-semibold ${BADGES[readiness] || "border-line text-slate-400"}` }, readiness || "확인 중");
+          el("span", { class: `rounded border px-2 py-0.5 text-xs font-semibold ${BADGES[readiness] || "border-line text-slate-400"}` }, readiness || "확인 전");
         const list = (items, render, empty) =>
           items.length ? el("ul", { class: "grid gap-2" }, items.map((item) => el("li", {}, render(item)))) : el("p", { class: STYLE.muted }, empty);
 
@@ -1423,8 +1423,9 @@
 
         const projectPath = (project) => `/projects/${encodeURIComponent(project.project_id)}`;
 
-        // The list has readiness only for cached reports. For the rest (null) the detail is
-        // read, which computes it, one NPC after another.
+        // For the export preview, which has to name every NPC that will be skipped. The list
+        // gives readiness only for cached reports; for the rest (null) the detail is read,
+        // which computes it, one NPC after another.
         async function loadReadiness(project, npcs, token, onResult) {
           for (const npc of npcs) if (npc.readiness) onResult(npc, npc.readiness);
           for (const npc of npcs.filter((item) => !item.readiness)) {
@@ -1444,19 +1445,19 @@
         async function npcListScreen(project, body, token) {
           const { npcs } = await getJson("GET", `${projectPath(project)}/npcs`);
           if (stale(token)) return;
-          const badges = new Map();
+          // A null readiness is not computed here: opening the NPC computes it.
           const rows = list(npcs, (npc) => {
-            const slot = el("span", {}, badge(null));
-            badges.set(npc.npc_id, slot);
             return el("div", { class: "flex flex-wrap items-center gap-3 rounded-md border border-line p-3" },
               button(npc.display_name, () => showNpc(project.project_id, npc.npc_id), "link"),
-              el("span", { class: STYLE.muted }, npc.npc_id), slot,
+              el("span", { class: STYLE.muted }, npc.npc_id), badge(npc.readiness),
               el("span", { class: STYLE.muted }, `가져오기 손실 ${npc.import_loss_count}건`),
               el("span", { class: STYLE.muted }, `${npc.revision_id} · ${new Date(npc.latest_revision_at).toLocaleString()}`));
           }, "아직 NPC가 없습니다. 'v1 가져오기'로 추가할 수 있습니다.");
           const remove = button("프로젝트 삭제", () => confirmDelete(project, null), "danger");
-          body.replaceChildren(card("NPC 목록", rows), el("div", {}, remove));
-          await loadReadiness(project, npcs, token, (npc, readiness) => badges.get(npc.npc_id).replaceChildren(badge(readiness)));
+          const unknown = npcs.some((npc) => !npc.readiness)
+            ? el("p", { class: STYLE.muted }, "'확인 전'은 아직 검증 결과를 계산하지 않은 NPC입니다. 이름을 눌러 상세를 열면 계산합니다.")
+            : "";
+          body.replaceChildren(card("NPC 목록", rows, unknown), el("div", {}, remove));
         }
 
         async function specScreen(project, body, token) {
@@ -1556,7 +1557,13 @@
           const start = button("Unity zip 내려받기", () => act(start, async () => {
             say("zip을 만드는 중입니다.");
             const query = `?include_runtime=${runtime.checked}&include_failed=${failed.checked}`;
-            say(`${await download(`${projectPath(project)}/exports/unity.zip${query}`, "npcsim.zip")} 저장`);
+            try {
+              say(`${await download(`${projectPath(project)}/exports/unity.zip${query}`, "npcsim.zip")} 저장`);
+            } catch (error) {
+              // Here 409 means the ids or paths cannot become files, not "exists" or a limit.
+              if (error.status === 409) throw new ApiError(409, `export할 수 없습니다. ${describeDetail(error.detail)}`);
+              throw error;
+            }
           }), "primary");
           const check = (control, label) => el("label", { class: "flex items-center gap-2 text-sm" }, control, label);
           body.replaceChildren(card("번들", el("p", { class: STYLE.muted }, "World Spec과 NPC의 최신 리비전, 가져오기 손실 기록이 들어 있습니다. 이 서버나 다른 서버에서 복원할 수 있습니다."), downloadBundle),

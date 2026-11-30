@@ -327,6 +327,17 @@ POST   /api/v2/projects/{pid}/imports                     (v1 full bundle JSON �
 GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번들 다운로드: World Spec + NPC 최신 리비전들)
 ```
 
+**프로젝트 생성 (`POST /api/v2/projects`, 확정 `18bdd59`)**
+- `project_id`를 지정하면 그대로 쓴다. 생략하면 서버가 만든다.
+- 다음 경우는 422로 거부한다: 형식 위반, 48자 초과, Windows 예약어, 앞뒤 공백이나 줄바꿈, 같은 owner 안에서 대소문자만 다른 기존 id
+- 이미 있는 id면 409다.
+- 생성 요청 본문은 기본 64KB 한도를 그대로 쓴다. 큰 World Spec은 프로젝트를 만든 뒤 `PUT world-spec`(2MB)으로 넣도록 API 오류 메시지와 대시보드에서 안내한다.
+
+**NPC 목록 응답 (`GET /projects/{pid}/npcs`, 확정 `18bdd59`)**
+- 항목마다 `npc_id`, `display_name`, `readiness`, `latest_revision_at`, `import_loss_count`를 준다.
+- `readiness`는 **캐시에 있는 값만** 준다. 캐시가 없으면 `null`이고, 목록 조회에서는 검증을 계산하지 않는다(CPU 보호). 대시보드는 `null`을 "확인 전"으로 표시하고, 상세 화면을 열 때 계산된다.
+- `latest_revision_at`은 이전의 `updated_at`을 대체한다(필드 이름 변경). 배포 전이므로 호환 필드는 두지 않는다.
+
 **경로 결정(T8 전):** NPC는 항상 `/projects/{pid}/npcs/{npc_id}` 아래에 둔다. `npc_id`는 프로젝트 안에서만 유일하다.
 - 이유 1: 저장소와 export가 프로젝트 단위다.
 - 이유 2: `npc_id`는 `guard_kim`처럼 사람이 읽는 이름이고, `loc_key`, Yarn 제목, 파일 이름에 그대로 들어간다. 프로젝트마다 같은 이름을 쓸 수 있어야 한다.
@@ -421,6 +432,10 @@ npcsim-{project_id}-{yyyyMMdd-HHmmss}.zip          ← Unity 프로젝트 루트
 - 폴더 이름에는 표시 이름 대신 **`project_id`**(ASCII)를 쓴다. NPC 파일은 **`{npc_id}.npc.json`**이다. id는 바뀌지 않으므로 다시 export해도 경로가 같다. Unity는 같은 경로에 덮어쓴 파일의 GUID를 유지하고, 임포터의 메인 오브젝트 식별자도 고정(`"main"`)이므로 씬과 프리팹 참조가 유지된다. 이는 T10 테스트로 확인했다.
 - **파일 이름으로 쓰는 id는 저장할 때 미리 막는다(확정):** `project_id`와 `npc_id`가 대상이다. 생성, 가져오기, 복원, 프로젝트 생성 때 다음 경우를 **422**로 거부한다. export 단계의 409 검사는 이미 저장된 데이터를 위한 마지막 방어선으로 남긴다.
   - 같은 프로젝트 안에서 대소문자만 다른 `npc_id`(`Guard`와 `guard`). Windows와 macOS 기본 파일 시스템에서는 같은 파일이 된다.
+  - 같은 owner 안에서 대소문자만 다른 `project_id`(확정, `18bdd59`). 생성과 복원에서는 422, export에서는 409(마지막 방어선)다.
+    - 이유 1: 한 사용자가 두 프로젝트를 같은 Unity 프로젝트에 풀면 `Assets/NpcSim/{project_id}/` 폴더가 합쳐진다. 그러면 WorldSpec이 두 개가 되어 임포터가 엉뚱한 것을 쓴다.
+    - 이유 2: 파일 모드 서버가 대소문자를 구분하지 않는 파일 시스템(Windows, macOS)에서 돌면 owner 저장 폴더도 겹친다.
+    - 다른 owner끼리는 저장 공간이 분리되어 있으므로 허용한다.
   - Windows 예약어: `con`, `prn`, `aux`, `nul`, `com1`~`com9`, `lpt1`~`lpt9`(대소문자 무관). 확장자가 붙어도 예약어로 취급된다.
   - v1 변환(T5)에서 이 규칙에 걸리는 이름이 생기면 `_npc` 접미사를 붙이고 경고한다.
 - **id 길이 상한(확정):** `project_id` 48자, `npc_id` 64자. 노드, 옵션, 앰비언트 id는 파일 이름에 쓰지 않으므로 128자를 유지한다.

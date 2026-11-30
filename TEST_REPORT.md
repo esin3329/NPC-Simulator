@@ -4,10 +4,10 @@
 
 Run on Windows with Python 3.11 (`-c constraints.txt`) against a local Uvicorn server in the desktop app's built-in Chromium browser. No Gemini key was set and no live model call was made. The tab uses the v2 API plus the existing `/api/v1/health`. The first version needed no server change; two follow-ups did (below). In `index.html` the only change to the v1 markup is `id="v1App"` on its `<main>`.
 
-- `python -m unittest discover -s tests`: 370 tests passed.
+- `python -m unittest discover -s tests`: 375 tests passed.
 - `node --check` passed for all 3 inline scripts. The v2 script has no `innerHTML`, `eval`, or similar sink.
 
-### Scenario: memory and file mode (40/40 checks in each, on the final code)
+### Scenario: memory and file mode (40/40 checks in each, on `18bdd59`)
 
 A script run inside the page clicked the real buttons. It put files into the file inputs with `DataTransfer`, caught download links so nothing was saved to disk, and recorded the requests the page sent.
 
@@ -16,7 +16,7 @@ A script run inside the page clicked the real buttons. It put files into the fil
 | Banner | Shown in memory mode only; v1 screen hidden while v2 is open | Passed | Passed |
 | Create project | Reserved name, 49 characters, and an id differing from the JSON's are not sent; a bad id in the JSON gets the server's 422; a chosen `project_id` is kept through `POST /api/v2/projects` with no import request; a taken id is refused and the project keeps its name; a blank id gets a server-made one | Passed | Passed |
 | v1 import | One lost condition with its original text; conversion warnings and dropped fields | Passed | Passed |
-| NPC detail and list | Issues by severity with location; warnings, info, simulation, document JSON; readiness badges, loss counts, revision times. With cached reports the list reads no NPC detail; after a World Spec change it reads each NPC once, then none | Passed | Passed |
+| NPC detail and list | Issues by severity with location; warnings, info, simulation, document JSON; readiness badges, loss counts, revision times. With cached reports the list reads no NPC detail. On `18bdd59` it also read each uncached NPC once; that changed afterwards (below) | Passed | Passed |
 | Export | Skipped FAILED NPC previewed; zip keeps the server's file name; `include_runtime` adds the runtime tarball | Passed | Passed |
 | Bundle | Holds both NPCs and the import loss | Passed | Passed |
 | World Spec | `If-Match` conflict keeps the edit and says to reload; saving after reload re-validates both NPCs; a 422 is shown as a sentence | Passed | Passed |
@@ -54,7 +54,12 @@ The first browser run found one defect, now fixed and covered by the scenario: a
 ### Server follow-ups (changed after the first version)
 
 1. `POST /api/v2/projects` replaced a client-supplied `project_id` with its own. It now keeps it, answers 422 for a bad format, more than 48 characters, or a Windows reserved name, and 409 for a taken id, and names the project itself only when the id is omitted. An id with surrounding spaces or a line break, which the model would have trimmed, is also 422. The tab no longer creates projects by restoring an empty bundle, so creating does not count against the import limit.
-2. The NPC list now has `readiness` (from the cached report only, `null` when not computed; listing never validates) and `latest_revision_at`, which replaces `updated_at`. `import_loss_count` was already there. The tab reads an NPC's detail only when `readiness` is `null`.
+2. The NPC list now has `readiness` (from the cached report only, `null` when not computed; listing never validates) and `latest_revision_at`, which replaces `updated_at`. `import_loss_count` was already there. The list shows a `null` readiness as "확인 전" and reads no detail; opening the NPC computes it. Only the export preview, which has to name every skipped NPC, reads the details of those that are `null`.
+3. A `project_id` differing only in letter case from another of the same owner's projects is 422 on create and on bundle restore, naming the existing id. Another owner may use it. The Unity export answers 409 for such pairs saved before this rule; their bundles can still be downloaded. The 413 of the create route says to send a large World Spec with `PUT world-spec` (2MB) after creating.
+
+### Scenario after follow-up 3: memory and file mode (19/19 checks in each)
+
+A shorter run on the final code; the 40-check run above was not repeated in full. It covered: the large-spec 413 guidance; a chosen id and the refusal of its other spelling; v1 import with its lost condition; cached readiness in the list; after a World Spec change, "확인 전" with no detail read, one NPC computed by opening it, and the export preview reading only the other; Unity zip; bundle; delete; restore; refusal of a restore under another spelling; export after restore; switching back to v1. The export 409 wording was checked with a replaced response, because the API can no longer create such a pair; the 409 itself is covered by unit tests on both storage backends.
 
 ## Earlier reports
 

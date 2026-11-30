@@ -194,14 +194,14 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 
 | 라우트 | 설명 |
 | --- | --- |
-| `POST /api/v2/projects` | `{name, world_spec}`. `world_spec.project_id`를 지정하면 그대로 씁니다. 형식·길이(48자)·Windows 예약어 위반은 `422`, 이미 있으면 `409`입니다. 생략하면 서버가 정합니다 |
+| `POST /api/v2/projects` | `{name, world_spec}`. `world_spec.project_id`를 지정하면 그대로 씁니다. 형식·길이(48자)·Windows 예약어 위반, 앞뒤 공백이나 줄바꿈, 내 다른 프로젝트와 대소문자만 다른 ID는 `422`, 이미 있으면 `409`입니다(대소문자 규칙은 번들 복원에도 적용). 생략하면 서버가 정합니다. 요청 본문은 64KB까지이며, 큰 World Spec은 생성 후 `PUT world-spec`(2MB)으로 넣습니다 |
 | `GET /api/v2/projects`, `GET`·`DELETE /api/v2/projects/{pid}` | 목록, 조회, 삭제(**되돌릴 수 없음**) |
 | `PUT /api/v2/projects/{pid}/world-spec` | `If-Match: "r1"` 필수. 저장 후 프로젝트의 모든 NPC를 다시 검증합니다. 리비전이 어긋나면 `412` |
 | `GET /api/v2/projects/{pid}/npcs`, `GET`·`DELETE .../npcs/{npc_id}` | NPC 목록, 최신 리비전과 검증 리포트, 삭제(**모든 리비전, 되돌릴 수 없음**). 목록의 `readiness`는 저장된 리포트의 값이고, 아직 계산하지 않았으면 `null`입니다(목록 조회는 검증하지 않으며, NPC를 조회하면 계산됩니다). `latest_revision_at`, `import_loss_count`도 담깁니다 |
 | `GET .../npcs/{npc_id}/revisions[/{rev}]` | 리비전 이력 |
 | `POST /api/v2/validate` | `{world_spec, npc_document, max_depth?}`. 저장하지 않고 검사합니다 |
 | `POST /api/v2/projects/{pid}/imports` | v1 번들을 기존 프로젝트에 가져오거나(`?npc_id=`로 이름 지정), v2 프로젝트 번들을 새 ID나 빈 프로젝트에 복원합니다. 기존 프로젝트에 복원하면 이름과 World Spec을 덮어쓰므로 `If-Match`가 필요합니다(`428`/`412`). 응답에 NPC별 readiness와 `failed_npcs`가 담깁니다 |
-| `GET /api/v2/projects/{pid}/exports/unity.zip` | Unity 프로젝트 루트에 풀 zip. `include_runtime=true`면 런타임 tarball을 담고(서버에 패키지가 없으면 `501`), `include_failed=true`면 `FAILED` NPC도 담습니다. `npc_id`가 대소문자만 다르거나 Windows 예약어면 `409` |
+| `GET /api/v2/projects/{pid}/exports/unity.zip` | Unity 프로젝트 루트에 풀 zip. `include_runtime=true`면 런타임 tarball을 담고(서버에 패키지가 없으면 `501`), `include_failed=true`면 `FAILED` NPC도 담습니다. `npc_id`가 대소문자만 다르거나 Windows 예약어면 `409`이고, 예전에 저장한 `project_id`가 다른 프로젝트와 대소문자만 달라도 `409`입니다(번들을 내려받아 다른 ID로 복원한 뒤 원래 것을 삭제) |
 | `GET /api/v2/projects/{pid}/bundle` | World Spec과 NPC 최신 리비전, 가져오기 손실 기록을 담은 번들 |
 
 v1 가져오기에서 버린 조건(`import_losses`)은 리비전과 번들에 함께 저장됩니다. 해당 선택지에 조건을 새로 넣거나 그 선택지를 지우기 전까지 검증 결과는 `READY`가 되지 않습니다.

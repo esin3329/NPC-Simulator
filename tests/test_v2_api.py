@@ -126,6 +126,100 @@ class V2ApiTests(V2ApiTestCase):
         # Ids are per session: another one may use the same id.
         self.assertEqual(self.create_named("town_a", "theirs", self.other).status_code, 201)
 
+    def stores(self):
+        with tempfile.TemporaryDirectory() as directory:
+            yield "file", DocumentStore(Path(directory))
+        yield "memory", DocumentStore(backend=MemoryBackend())
+
+    def project_ids(self, client=None):
+        listed = (client or self.client).get("/api/v2/projects").json()["projects"]
+        return sorted(item["project_id"] for item in listed)
+
+    def test_creating_an_id_that_differs_only_in_case_is_422_and_names_the_existing_one(self):
+        for mode, store in self.stores():
+            with self.subTest(mode=mode):
+                self.use(store)
+                # Longer than the plain directory names, which are stored hashed.
+                long_id = "Long_" + "a" * 40
+                for existing in ("Town", long_id):
+                    self.assertEqual(self.create_named(existing).status_code, 201)
+
+                for existing, clash in (("Town", "town"), ("Town", "TOWN"), (long_id, long_id.lower())):
+                    response = self.create_named(clash)
+                    self.assertEqual(response.status_code, 422, response.text)
+                    self.assertIn(f"differs from '{existing}' only in letter case", response.json()["detail"])
+
+                self.assertEqual(self.project_ids(), sorted(["Town", long_id]))
+                # Another owner has their own folder names.
+                self.assertEqual(self.create_named("town", client=self.other).status_code, 201)
+                # Once the project is gone, its other spellings are free again.
+                self.client.delete("/api/v2/projects/Town")
+                self.assertEqual(self.create_named("town").status_code, 201)
+
+    def test_in_file_mode_guard_after_Guard_is_422_and_stores_nothing(self):
+        # On a case-insensitive file system two such folders could be one and the same.
+        with tempfile.TemporaryDirectory() as directory:
+            self.use(DocumentStore(Path(directory)))
+            self.assertEqual(self.create_named("Guard", "first").status_code, 201)
+
+            response = self.create_named("guard", "second")
+
+            self.assertEqual(response.status_code, 422, response.text)
+            self.assertIn("differs from 'Guard' only in letter case", response.json()["detail"])
+            stored = sorted(path.name for path in Path(directory).glob("*/projects/*"))
+            self.assertEqual(len(stored), 1, stored)
+            self.assertEqual(self.client.get("/api/v2/projects/Guard").json()["name"], "first")
+
+    def test_restoring_into_an_id_that_differs_only_in_case_is_422(self):
+        for mode, store in self.stores():
+            with self.subTest(mode=mode):
+                self.use(store)
+                self.assertEqual(self.create_named("Town").status_code, 201)
+                bundle = self.client.get("/api/v2/projects/Town/bundle").json()
+
+                response = self.client.post("/api/v2/projects/town/imports", json=bundle)
+
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assertIn("differs from 'Town' only in letter case", response.json()["detail"])
+                self.assertEqual(self.project_ids(), ["Town"])
+                other = self.other.post("/api/v2/projects/town/imports", json=bundle)
+                self.assertEqual(other.status_code, 201, other.text)
+
+    def test_unity_export_refuses_projects_already_stored_with_ids_differing_only_in_case(self):
+        for mode, store in self.stores():
+            with self.subTest(mode=mode):
+                self.use(store)
+                # Data saved before creation refused such ids.
+                with patch.object(DocumentStore, "_case_variants", return_value=[]):
+                    for project_id in ("Town", "town", "village"):
+                        self.assertEqual(self.create_named(project_id).status_code, 201)
+
+                for project_id, twin in (("Town", "town"), ("town", "Town")):
+                    response = self.client.get(f"/api/v2/projects/{project_id}/exports/unity.zip")
+                    self.assertEqual(response.status_code, 409, response.text)
+                    self.assertIn(f"your project '{twin}' differ only in letter case", response.json()["detail"])
+                    # The way out stays open: the bundle can be downloaded and restored elsewhere.
+                    bundle = self.client.get(f"/api/v2/projects/{project_id}/bundle")
+                    self.assertEqual(bundle.status_code, 200)
+                moved = self.client.post("/api/v2/projects/town_2/imports", json=bundle.json())
+                self.assertEqual(moved.status_code, 201, moved.text)
+                self.client.delete("/api/v2/projects/town")
+                for project_id in ("Town", "town_2", "village"):
+                    export = self.client.get(f"/api/v2/projects/{project_id}/exports/unity.zip")
+                    self.assertEqual(export.status_code, 200, export.text)
+
+    def test_only_the_create_route_413_says_how_to_send_a_large_world_spec(self):
+        headers = {"Content-Type": "application/json"}
+        guidance = "큰 World Spec은 생성 후 PUT world-spec(2MB)으로 넣으세요."
+        for body in (b" " * 70_000, iter([b" " * 70_000])):  # declared and chunked lengths
+            response = self.client.post("/api/v2/projects", content=body, headers=headers)
+            self.assertEqual(response.status_code, 413, response.text)
+            self.assertIn(guidance, response.json()["detail"])
+            self.assertIn("65536-byte limit", response.json()["detail"])
+        elsewhere = self.client.post("/api/v2/validate", content=b" " * (2 * 1024 * 1024 + 1), headers=headers)
+        self.assertEqual(elsewhere.status_code, 413)
+        self.assertNotIn("World Spec", elsewhere.json()["detail"])
+
     def test_creating_with_a_chosen_id_does_not_use_the_import_limit(self):
         self.use_limits(V2Limits({"imports": 1}))
         for number in range(3):

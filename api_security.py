@@ -93,7 +93,8 @@ class RequestBodyLimitMiddleware:
     """Reject request bodies over `max_bytes`, or over a route's own limit.
 
     `route_limits` holds (method, path pattern, limit); the first full match wins. A limit
-    may be a function of the request scope returning (bytes, note for the 413 message)."""
+    may be a function of the request scope returning (bytes, note for the 413 message);
+    None for the bytes keeps `max_bytes`."""
 
     def __init__(self, app, max_bytes: int = 65_536, route_limits=()) -> None:
         self.app = app
@@ -103,7 +104,8 @@ class RequestBodyLimitMiddleware:
     def limit_for(self, scope) -> tuple[int, str | None]:
         for route_method, pattern, limit in self.route_limits:
             if scope["method"] == route_method and pattern.fullmatch(scope.get("path", "")):
-                return limit(scope) if callable(limit) else (limit, None)
+                max_bytes, note = limit(scope) if callable(limit) else (limit, None)
+                return (self.max_bytes if max_bytes is None else max_bytes), note
         return self.max_bytes, None
 
     async def __call__(self, scope, receive, send) -> None:

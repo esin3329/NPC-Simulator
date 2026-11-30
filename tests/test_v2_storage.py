@@ -251,9 +251,11 @@ class OwnerIsolationTests(StoreTestCase):
 
 
 class FileNameTests(StoreTestCase):
-    def test_ids_differing_only_in_case_do_not_share_files(self):
-        for project_id in ("Town", "town", "TOWN"):
-            self.store.create_project(ALICE, spec(project_id), project_id)
+    def test_stored_ids_differing_only_in_case_do_not_share_files(self):
+        # Creating refuses such project ids now; data saved before that must stay apart.
+        with patch.object(DocumentStore, "_case_variants", return_value=[]):
+            for project_id in ("Town", "town", "TOWN"):
+                self.store.create_project(ALICE, spec(project_id), project_id)
         self.store.create_npc(ALICE, "town", npc("Guard"))
         self.store.create_npc(ALICE, "TOWN", npc("guard"))
 

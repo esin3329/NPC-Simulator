@@ -199,8 +199,14 @@ def _import_body_limit(scope) -> tuple[int, str | None]:
     return limit, note
 
 
+def _create_body_limit(scope) -> tuple[None, str]:
+    """Creating keeps the general limit; the 413 says how to send a larger WorldSpec."""
+    return None, "큰 World Spec은 생성 후 PUT world-spec(2MB)으로 넣으세요."
+
+
 # (method, path pattern, limit). Other requests keep MAX_REQUEST_BODY_BYTES.
 BODY_LIMITS = (
+    ("POST", r"/api/v2/projects/?", _create_body_limit),
     ("POST", r"/api/v2/validate/?", LARGE_BODY_BYTES),
     ("PUT", r"/api/v2/projects/[^/]+/world-spec/?", LARGE_BODY_BYTES),
     ("POST", r"/api/v2/projects/[^/]+/imports/?", _import_body_limit),
@@ -724,7 +730,10 @@ def export_unity(
     if include_runtime:
         runtime_directory = Path(os.getenv("NPCSIM_RUNTIME_PACKAGE_DIR", "").strip() or DEFAULT_RUNTIME_DIRECTORY)
     with _storage_errors():
-        project, revisions = _store(request).export_project(_owner(request), project_id)
+        store, owner = _store(request), _owner(request)
+        project, revisions = store.export_project(owner, project_id)
+        # Creating and restoring refuse these ids; this is for data stored before they did.
+        twins = store.case_variants(owner, project_id)
         try:
             export = build_unity_export(
                 project,
@@ -732,6 +741,7 @@ def export_unity(
                 generated_at=datetime.now(UTC),
                 include_failed=include_failed,
                 runtime_directory=runtime_directory,
+                other_project_ids=twins,
             )
         except ExportNameError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None

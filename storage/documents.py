@@ -703,6 +703,22 @@ class DocumentStore:
                 found.append(npc_id)
         return found
 
+    def case_variants(self, owner_id: str, project_id: str) -> list[str]:
+        """The owner's other project ids that differ from `project_id` only in letter case.
+        Their exports would share one folder in a Unity project."""
+        return self._case_variants(self._owner(owner_id), project_id)
+
+    def _case_variants(self, owner: str, project_id: str) -> list[str]:
+        found = []
+        for name in self._project_names(owner):
+            try:
+                other = self._stored_id((owner, "projects", name, "world-spec"), "project_id")
+            except StorageError:
+                continue  # an unreadable project must not block creating others
+            if isinstance(other, str) and other != project_id and other.lower() == project_id.lower():
+                found.append(other)
+        return sorted(found)
+
     def _require_project_room(self, owner: str) -> None:
         if len(self._project_names(owner)) >= self.policy.max_projects:
             raise QuotaExceededError(
@@ -803,6 +819,7 @@ class DocumentStore:
             key = self._spec_key(owner, spec.project_id)
             if self.backend.numbers(key):
                 raise AlreadyExistsError(f"project '{spec.project_id}' already exists")
+            _check_file_name("project_id", spec.project_id, self._case_variants(owner, spec.project_id))
             # Files an interrupted restore left here must not become this project's NPCs.
             self.backend.delete_tree(self._project_key(owner, spec.project_id))
             self._require_project_room(owner)
@@ -932,6 +949,7 @@ class DocumentStore:
         with _write_lock:
             owner = self._owner(owner_id, writing=True)
             spec_key = self._spec_key(owner, spec.project_id)
+            _check_file_name("project_id", spec.project_id, self._case_variants(owner, spec.project_id))
             existing = bool(self.backend.numbers(spec_key))
             if existing:
                 if self._npc_names(owner, spec.project_id):

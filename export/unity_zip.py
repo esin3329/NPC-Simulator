@@ -45,7 +45,14 @@ class UnityExport:
     manifest: dict
 
 
-def _check_file_names(project_id: str, npc_ids: list[str]) -> None:
+def _check_file_names(project_id: str, npc_ids: list[str], other_project_ids: tuple | list = ()) -> None:
+    for other in other_project_ids:
+        if other != project_id and other.lower() == project_id.lower():
+            raise ExportNameError(
+                f"project_id '{project_id}' and your project '{other}' differ only in letter case, so "
+                "one Unity project cannot hold both. Download one project's bundle, restore it under "
+                "another id, and delete the original"
+            )
     for kind, identifier in [("project_id", project_id), *(("npc_id", item) for item in npc_ids)]:
         if is_windows_reserved(identifier):
             raise ExportNameError(
@@ -151,14 +158,17 @@ def build_unity_export(
     generated_at: datetime,
     include_failed: bool = False,
     runtime_directory: Path | None = None,
+    other_project_ids: tuple | list = (),
 ) -> UnityExport:
     """Build the zip from a project snapshot (DocumentStore.export_project).
 
     `generated_at` is a UTC time. With `runtime_directory`, the runtime package there is
-    bundled under Packages/. Raises ExportNameError or RuntimePackageError."""
+    bundled under Packages/. `other_project_ids` are the owner's other projects that must
+    not share this one's folder. Raises ExportNameError or RuntimePackageError."""
     spec = project.world_spec.document
     ordered = sorted(revisions, key=lambda revision: revision.document.npc_id)
-    _check_file_names(project.project_id, [revision.document.npc_id for revision in ordered])
+    npc_ids = [revision.document.npc_id for revision in ordered]
+    _check_file_names(project.project_id, npc_ids, other_project_ids)
 
     files: dict[str, bytes] = {"WorldSpec.npcworld.json": _json_bytes(spec.model_dump(mode="json"))}
     npcs, skipped, reports, exported = [], [], [], []
