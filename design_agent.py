@@ -86,7 +86,6 @@ def run_design_agent(
         types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
-            temperature=0.3,
         ),
         api_key=api_key,
     )

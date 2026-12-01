@@ -1169,7 +1169,7 @@ class GeminiClientTests(unittest.TestCase):
         fake = FakeGemini()
         self.call_every_agent(fake)
 
-        self.assertEqual([call["model"] for call in fake.calls], ["gemini-2.5-flash"] * 4)
+        self.assertEqual([call["model"] for call in fake.calls], ["gemini-3.5-flash-lite"] * 4)
         self.assertEqual([kwargs["api_key"] for kwargs in fake.client_kwargs], ["client-secret-key"] * 4)
         self.assertEqual([kwargs["http_options"].timeout for kwargs in fake.client_kwargs], [120_000] * 4)
         # SDK-level retries are switched off explicitly so attempts are not multiplied.
@@ -1187,7 +1187,7 @@ class GeminiClientTests(unittest.TestCase):
         for name in ("design_agent.py", "developer_agent.py", "qa_agent.py", "bulk_generator.py"):
             source = Path(name).read_text(encoding="utf-8")
             self.assertNotIn("genai.Client", source, name)
-            self.assertNotIn("gemini-2.5", source, name)
+            self.assertNotIn("gemini-", source.replace("gemini_client", ""), name)
 
     def test_without_client_key_the_sdk_reads_the_environment(self):
         fake = FakeGemini("ok")
@@ -1204,7 +1204,7 @@ class GeminiClientTests(unittest.TestCase):
         with patch.dict(os.environ, {"GEMINI_TIMEOUT_SECONDS": "1", "GEMINI_MAX_RETRIES": "-3", "GEMINI_MODEL": "  "}):
             self.assertEqual(gemini_client.get_timeout_seconds(), gemini_client.MIN_TIMEOUT_SECONDS)
             self.assertEqual(gemini_client.get_max_retries(), 0)
-            self.assertEqual(gemini_client.get_model_name(), "gemini-2.5-flash")
+            self.assertEqual(gemini_client.get_model_name(), "gemini-3.5-flash-lite")
 
     def test_transient_errors_are_retried_with_exponential_backoff(self):
         os.environ["GEMINI_MAX_RETRIES"] = "4"
