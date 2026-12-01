@@ -156,6 +156,10 @@ v1 `NpcBlueprint`에서 바뀌는 점:
     - 채우는 시점: 리비전을 저장할 때(생성, 가져오기, 복원, 편집). 문서 자체가 키를 갖게 한다. export 때 채우는 것은 예전 데이터를 위한 대체 경로다.
     - 새로 만든 키가 이미 있는 키와 겹치면 `_2`, `_3`을 붙인다.
     - 원래 있던 키끼리 겹치면 고치지 않는다. 검증기의 `loc_key` 중복(major)으로 보고하고, CSV에는 처음 나온 행만 쓴 뒤 manifest의 `warnings`에 적는다.
+    - **NPC끼리 겹치는 키(확정, `d22b694`):** 한 NPC의 검증 리포트로는 다른 NPC와 겹치는 키를 볼 수 없다. 그래서 export가 직접 찾는다.
+      - export에 담기는 NPC끼리 `loc_key`가 겹치면, 겹치는 NPC 모두에 major `duplicate_loc_key`를 붙인다. 그 NPC들의 export 등급은 `NEEDS_REVIEW`가 되고, zip의 README에도 표시한다. CSV 경고와 manifest `warnings`도 그대로 낸다.
+      - 키는 이 경우에도 바꾸지 않는다.
+      - 이 판정은 export 시점에만 하므로 **대시보드의 NPC별 등급에는 반영되지 않는다**(남은 차이. 프로젝트 단위 검증이 생기면 맞춘다).
   - 앰비언트 대사의 `loc_key`는 `bark.{npc_id}.{line_id}`이다(`npc.*`와 겹치지 않게).
   - Yarn 노드 제목은 `npc_{npc_id}_{node_id}`이다. 3.2의 이전 예시 `npc_{id}`로는 NPC 간 root 제목이 겹친다.
   - C# 식별자는 ASCII만 쓰고, 한글 등 비ASCII 이름에는 해시 접미사를 붙인다. 해시는 **안정적인 해시(sha256 앞부분)**여야 한다. 실행마다 값이 바뀌는 Python 내장 `hash()`는 쓰면 안 된다.
@@ -373,6 +377,11 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 - `/edits`: 64KB(연산 목록만 받음)
 - `/validate`, `PUT world-spec`: 2MB
 - `/imports`: 해당 모드의 **owner 저장 총량과 같게** 둔다(파일 모드 50MB, 메모리 모드 10MB, `V2_MAX_OWNER_BYTES`를 따른다). 번들은 최신 리비전만 담으므로 저장 총량보다 클 수 없다. 그래서 같은 모드의 서버에서 받은 번들은 항상 복원할 수 있다. 파일 모드 서버에서 받은 큰 번들을 메모리 모드 서버에 올리면 413이 나며, 메시지에 "메모리 모드 한도 10MB"를 밝힌다. 압축(gzip) 업로드는 2단계 최적화로 미룬다(압축 해제 크기 상한을 함께 구현해야 함).
+- **`/imports` 동시 업로드 제한(확정, `d22b694`):** 가져오기 본문은 owner 저장 총량만큼 클 수 있고, 요청이 끝날 때까지 메모리에 남는다. 그래서 동시 업로드 수를 제한한다.
+  - 서버 전체 동시 4개, 세션당 1개(`V2_MAX_CONCURRENT_UPLOADS`, 기본 4)
+  - 자리가 없으면 **본문을 받기 전에** 503 + `Retry-After: 2`
+  - 본문 수신이 120초를 넘으면 408(`V2_UPLOAD_TIMEOUT_SECONDS`, 최소 10)
+  - 본문은 CPU 슬롯을 잡기 전에 다 받는다. 느린 업로드가 CPU 슬롯을 붙잡지 않게 하기 위해서다.
 
 **T8 구현 중 추가된 것 (사후 승인, `ab65240`)**
 - **메모리 모드 서버 전체 총량 256MB:** 넘으면 503과 `Retry-After`를 낸다. 승인. 환경 변수로 조정할 수 있어야 하고(`V2_MEMORY_TOTAL_BYTES`), Cloud Run 메모리는 1GiB 이상으로 배포한다(README 배포 절에 명시).
@@ -382,6 +391,10 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 
 **번들 복원 정책 (확정)**
 - 복원은 **새 프로젝트이거나 NPC가 없는 프로젝트에만** 한다. 전부 쓰거나 전부 쓰지 않는다(기존 구현 유지). 기존 NPC를 덮어쓰는 복원은 1단계에 없다.
+- **중간에 끊긴 복원 정리(확정, `d22b694`, 파일 모드):** NPC가 없는 기존 프로젝트로 복원할 때는 먼저 표시 파일 `.restore-pending`을 쓴다. 이 파일에는 복원할 World Spec 리비전 번호와 NPC별 sha256이 들어간다. 그다음 문서들을 쓴다.
+  - 복원이 끝나기 전에 프로세스가 죽으면, 다음에 그 프로젝트를 쓰거나 서버가 시작할 때 정리한다.
+  - 정리 대상은 **복원이 쓴 그대로인 NPC만**이다. 그 뒤에 만들거나 고친 것은 지우지 않는다.
+  - 표시된 World Spec 리비전이나 그보다 새 리비전이 있으면 복원이 끝난 것으로 보고 모두 남긴다.
 - 각 문서의 스키마 검증과 id 중복 검사는 그대로 하고, World Spec과의 **참조 오류는 막지 않고 받아들인다**. 번들의 최신 리비전이 마지막 World Spec 변경보다 오래되었을 수 있고, 복원 때문에 작업을 잃으면 안 되기 때문이다.
 - 대신 복원 직후 모든 NPC를 다시 검증한다. 응답에 NPC별 readiness와 실패한 NPC 목록을 담고, 각 NPC의 최신 리비전 리포트에서도 확인할 수 있게 한다. 대시보드는 "복원됨, N개 NPC 확인 필요"를 표시한다.
 
@@ -394,10 +407,15 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
 | `PUT world-spec` | 분당 10회 | 프로젝트의 모든 NPC를 다시 검증함 |
 | `GET /exports/unity.zip` (T9) | 시간당 30회 | CPU 동시 실행 상한 적용(별도 타임아웃 없음: LLM 호출이 없고 실측 몇 초. job 방식으로 바꿀 때 타임아웃을 함께 넣는다) |
 | `POST /edits` (2단계) | 분당 60회 | |
-| GET 조회 | 한도 없음 | 검증 리포트는 캐시에서 준다(아래). 캐시가 없을 때만 CPU 상한을 적용 |
+| GET 조회 (캐시 적중) | 한도 없음 | 검증 리포트를 캐시에서 읽기만 함 |
+| GET NPC 조회 (리포트 계산 필요) | 분당 120회 (`V2_REPORT_COMPUTES_PER_MINUTE`) | 캐시가 없어 계산하는 읽기만 센다. 넘으면 429. CPU 상한도 적용. 120은 대시보드 export 미리 보기가 꽉 찬 프로젝트(NPC 100개)의 NPC를 차례로 여는 양에 맞춘 값 |
 
 - 한도를 넘으면 429와 `Retry-After`를 낸다. 기존 `MAX_GENERATIONS_PER_HOUR`(생성 job)와 같은 세션 키로 센다. 인증은 1단계 전체와 같이 서명 세션 쿠키로 한다.
 - **프로세스 전체 동시 실행 상한:** CPU를 쓰는 검증·변환·export 작업은 동시에 2개까지만 실행한다(`V2_MAX_CPU_TASKS`, Cloud Run 1 vCPU 기준). 넘으면 바로 503과 `Retry-After: 2`를 낸다. 세션 쿠키를 새로 받으면 세션 한도를 우회할 수 있으므로, 이 전역 상한이 실제 방어선이다.
+  - **세션당 1슬롯(확정, `d22b694`):** CPU를 쓰는 모든 v2 라우트에서 한 세션은 슬롯을 하나만 가질 수 있다. 한 세션에서 병렬로 호출하는 API 클라이언트는 두 번째 요청부터 503 + `Retry-After: 2`를 받는다. 한 세션이 전역 슬롯 2개를 모두 차지하지 못하게 하기 위해서다.
+- **남은 위험(1단계에서 받아들임):** 세션 쿠키를 여러 개 받으면 세션 단위 제한(호출 한도, 세션당 1슬롯, 세션당 1업로드)을 모두 우회할 수 있다. 그러면 전역 CPU 슬롯 2개와 업로드 자리 4개를 혼자 다 차지해, 다른 사용자가 503을 받게 할 수 있다.
+  - 데이터 유출이나 비용 증가는 없다(LLM 호출 없음, owner 격리 유지). 영향은 가용성 저하에 그친다.
+  - 대응은 3단계에서 한다: 워크스페이스 키 인증, IP 단위 한도, Cloud Armor 같은 앞단 rate limit.
 
 **검증 리포트 캐시 (확정, T9 다음 작업)**
 - 리비전은 바뀌지 않으므로 검증 리포트도 캐시할 수 있다. 캐시 키는 `(npc 리비전 ID, World Spec 리비전 ID, VALIDATOR_VERSION)`이다.
@@ -409,7 +427,9 @@ GET    /api/v2/projects/{pid}/bundle                      (v2 프로젝트 번�
   - 계산은 쓰기 잠금 밖에서 한다.
   - `PUT world-spec`이 하는 다른 NPC 재검증은 빠른 상한(시뮬레이션 1,000)을 쓰므로 그 결과는 캐시하지 않는다. 전체 리포트는 각 NPC의 첫 GET에서 계산해 캐시한다.
 - `import_losses`는 캐시된 리포트에 합치지 않는다. 응답을 조립할 때 리비전 메타데이터에서 붙인다(1.3.3). 손실이 해소되어도 캐시를 무효로 만들 필요가 없다.
-- 효과: GET 반복으로 CPU를 점유할 수 없다. 2MB 문서 조회도 디스크나 메모리에서 읽기만 한다.
+- 효과: 보통은 GET이 디스크나 메모리에서 읽기만 하므로, GET을 반복해도 CPU를 계속 쓰지 않는다.
+  - **예외(확정, `d22b694`):** owner 저장 총량 근처에서는 캐시를 쓰지 않는다(캐시가 작업 공간을 차지하지 않게). 이때는 GET마다 다시 검증한다.
+  - 이 경우 CPU 사용은 **없어지지 않고** 분당 120회 계산 한도와 CPU 상한으로 묶일 뿐이다. 저장 총량을 줄이면(NPC·리비전 삭제) 캐시가 다시 쓰인다.
 
 v1 엔드포인트(`/api/v1/*`)는 1단계 동안 유지하고 이후 deprecated로 표시한다.
 
@@ -687,7 +707,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | **T8** | v2 API (최소) | `main.py` (라우터 추가), ★`api_v2.py` | T6, T7, T9 | 2.5절 중 `POST/GET projects`, `PUT world-spec`, `POST npcs`(job), `GET npcs/{id}`, `POST validate`, `POST exports` + 다운로드, `GET jobs/{id}`, `POST imports`를 구현한다. 세션 owner 격리, 413, 시간당 한도가 v2 라우트에도 적용됨을 테스트. v1 테스트 43개 회귀 없음 |
 | **T9** | Unity zip export | ★`export/unity_zip.py`, ★`export/templates/README.md.tmpl`, ★`export/templates/NpcSimIds.g.cs.tmpl`(1단계에서는 비활성 옵션) | T1, T4 | 3.1의 구조를 따른다: manifest(파일 해시, `runtime_version` 범위), WorldSpec/NPC JSON, `strings.ko.csv`, validation 리포트. `.meta`는 넣지 않는다. 같은 입력이면 manifest의 시각 외에 바이트가 같음을 테스트. 다시 export해도 경로가 같음을 테스트 |
 | **T10** | Unity 런타임 패키지 0.1 | ★`unity/com.npcsim.runtime/` (`package.json`, `Runtime/NpcController.cs`, `NpcDefinition.cs`, `WorldSpecAsset.cs`, `Conditions/`, `Actions/`, `Variables/`, `Editor/NpcJsonImporter.cs`, `Tests/Runtime/`, `Samples~/BasicDialogue/`) | T1 (JSON 계약만) | 3.3 API를 구현한다. ScriptedImporter가 `*.npc.json`과 `*.npcworld.json`을 임포트한다. PlayMode 테스트: 대화 진행, 조건 분기, `set_state`, 변수 효과, 지원하지 않는 `schema_version` 거부. 샘플 씬에 uGUI 대화창 |
-| **T11** | Unity CI | ★`.github/workflows/unity-runtime.yml` (game-ci) | T10, **사용자 Unity 라이선스 secret** | Unity 2022.3 LTS와 Unity 6에서 컴파일 경고 0, PlayMode 테스트 통과. T9 export 샘플을 임포트하는 테스트 포함. 태그 `runtime-v*`를 push하면 `.tgz` 아티팩트를 만든다 |
+| **T11** | Unity CI | ★`.github/workflows/unity-runtime.yml` (game-ci) | T10, **사용자 Unity 라이선스 secret** | Unity 2022.3 LTS와 Unity 6에서 컴파일 경고 0, PlayMode 테스트 통과. T9 export 샘플을 임포트하는 테스트 포함. 태그 `runtime-v*`를 push하면 `.tgz` 아티팩트를 만든다.<br>**공급망 고정(확정, `d22b694`):**<br>· 워크플로의 모든 액션은 커밋 SHA로 고정한다(`actions/checkout`, `actions/cache`, `actions/upload-artifact`, `actions/setup-node`, `game-ci/unity-test-runner`). game-ci `cliVersion`은 `v0.1.77`로 고정한다.<br>· **남은 위험:** game-ci가 내려받는 CLI 바이너리는 체크섬을 검증하지 않는다. Unity를 돌리는 `unityci/editor` 이미지도 내용(digest)이 아니라 태그로 고른다. 그래서 둘 다 내용으로 고정되어 있지 않다. 워크플로 주석에도 이 위험을 적어 둔다. 공개 전에 game-ci가 digest 고정을 지원하는지 다시 확인한다 |
 | **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8, T9 | 아래 **T12 화면 목록과 완료 기준** 참고. NPC 생성 화면(T2/T6)은 Gemini 키 실측 이후 T12b로 분리 |
 
 **T12 화면 목록 (1단계, 생성 제외)**
