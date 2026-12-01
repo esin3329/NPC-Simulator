@@ -1,6 +1,8 @@
 """Quotas, pruning, deletion and restore. The same contract runs on files and in memory."""
 
 import json
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -286,6 +288,131 @@ class _Contract:
         self.assertEqual(second.import_losses, [loss()])
         self.assertEqual(third.import_losses, [])
         self.assertEqual(store.get_npc(ALICE, PROJECT, "guard_kim", "r2").import_losses, [loss()])
+
+
+# Restores two NPCs into an existing project in a process that dies part way. os._exit runs
+# no `except` or `finally`, like a killed process.
+KILLED_RESTORE = """
+import os, sys
+from pathlib import Path
+from storage import documents
+from tests.test_v2_storage import ALICE, npc, spec
+
+root, when = Path(sys.argv[1]), sys.argv[2]
+if when == "after the commit":
+    commit = documents.DocumentStore._commit
+    def dying_commit(self, *args):
+        commit(self, *args)
+        os._exit(7)
+    documents.DocumentStore._commit = dying_commit
+else:
+    create, written = documents.FileBackend.create, []
+    def dying_create(self, key, number, content):
+        if len(written) == int(when):
+            os._exit(7)
+        written.append(key)
+        create(self, key, number, content)
+    documents.FileBackend.create = dying_create
+documents.DocumentStore(root).restore_project(
+    ALICE, spec(), "restored", [npc("a"), npc("b")], expected_revision="r1"
+)
+"""
+
+
+class InterruptedRestoreTests(unittest.TestCase):
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        self.root = Path(tmpdir.name)
+        self.store = DocumentStore(self.root)
+        self.store.create_project(ALICE, spec(), "before")
+
+    def kill_a_restore(self, when):
+        result = subprocess.run(
+            [sys.executable, "-c", KILLED_RESTORE, str(self.root), str(when)],
+            cwd=Path(__file__).resolve().parent.parent, capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 7, result.stderr)
+
+    def restart(self) -> DocumentStore:
+        store = DocumentStore(self.root)
+        store.cleanup_orphans()
+        return store
+
+    def state(self, store):
+        project = store.get_project(ALICE, PROJECT)
+        npcs = [item.document.npc_id for item in store.list_npcs(ALICE, PROJECT)]
+        return project.name, project.world_spec.revision_id, npcs
+
+    def retry(self, store):
+        store.restore_project(ALICE, spec(), "restored", [npc("a"), npc("b")], expected_revision="r1")
+        self.assertEqual(self.state(store), ("restored", "r2", ["a", "b"]))
+
+    def test_a_restart_undoes_a_restore_that_died_part_way_and_it_can_be_retried(self):
+        for written in (0, 1, 2):  # 2: every NPC, but not yet the WorldSpec
+            with self.subTest(files_written=written):
+                self.kill_a_restore(written)
+
+                store = self.restart()
+
+                self.assertEqual(self.state(store), ("before", "r1", []))
+                self.retry(store)
+                self.assertEqual(list(self.root.rglob(".restore-pending*")), [])
+                store.delete_project(ALICE, PROJECT)
+                self.store.create_project(ALICE, spec(), "before")
+
+    def test_a_retry_also_works_when_the_startup_cleanup_did_not_run(self):
+        self.kill_a_restore(1)
+
+        self.retry(DocumentStore(self.root))
+
+    def test_a_restore_that_died_after_its_last_write_is_kept(self):
+        self.kill_a_restore("after the commit")
+
+        store = self.restart()
+
+        self.assertEqual(self.state(store), ("restored", "r2", ["a", "b"]))
+        self.assertEqual(list(self.root.rglob(".restore-pending*")), [])
+
+    def test_recovery_never_removes_what_the_user_made_afterwards(self):
+        # The cleanup could not run at once, and the user worked on the half-restored project.
+        def edit(store):
+            current = store.get_npc(ALICE, PROJECT, "a")
+            store.save_npc(ALICE, PROJECT, current.document, "r1", "my edit")
+            return ["a"]
+
+        def replace_npc(store):
+            store.delete_npc(ALICE, PROJECT, "a")
+            store.create_npc(ALICE, PROJECT, npc("a", "내가 만든 NPC"))
+            return ["a"]
+
+        def new_npc(store):
+            store.create_npc(ALICE, PROJECT, npc("mine"))
+            return ["mine"]
+
+        def new_world_spec(store):
+            store.save_world_spec(ALICE, PROJECT, spec(), "r1", "my change")
+            return ["a", "b"]  # a newer WorldSpec: nothing is touched any more
+
+        for action in (edit, replace_npc, new_npc, new_world_spec):
+            with self.subTest(action=action.__name__):
+                self.kill_a_restore(2 if action is new_world_spec else 1)
+                expected = action(DocumentStore(self.root))
+
+                store = self.restart()
+
+                self.assertEqual(self.state(store)[2], expected)
+                store.delete_project(ALICE, PROJECT)
+                self.store.create_project(ALICE, spec(), "before")
+
+    def test_a_damaged_restore_marker_removes_nothing(self):
+        self.kill_a_restore(2)
+        next(self.root.rglob(".restore-pending")).write_text("{broken", encoding="utf-8")
+
+        with self.assertLogs("npc_simulator", level="WARNING"):
+            store = self.restart()
+
+        self.assertEqual(self.state(store)[2], ["a", "b"])
 
 
 class CrashSafetyTests(unittest.TestCase):

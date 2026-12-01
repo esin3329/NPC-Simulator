@@ -52,6 +52,8 @@ _OWNER_DIR_RE = re.compile(r"[0-9a-f]{32}")
 _PROJECT_DIR_RE = re.compile(r"[ih]-[a-z0-9_-]+")
 _REVISION_FILE_RE = re.compile(r"r([1-9][0-9]{0,8})\.json")
 _REPORT_FILE_RE = re.compile(r"r([1-9][0-9]{0,8})\.report\.json")
+# In a project folder while a restore writes into an existing project (FileBackend).
+_RESTORE_MARKER = ".restore-pending"
 
 # Shared by all stores, so two instances on the same directory still take turns.
 _write_lock = threading.RLock()
@@ -308,10 +310,61 @@ class FileBackend:
             raise StorageBusyError("The files are in use. Nothing was deleted; retry in a moment.") from exc
         shutil.rmtree(trash, ignore_errors=True)
 
+    def begin_restore(self, project: Key, world_spec_number: int, npcs: dict[str, bytes]) -> None:
+        """Before a restore writes into an existing project, note which NPC folders it
+        creates, what goes into each, and the WorldSpec revision it writes last."""
+        directory = self._path(project)
+        marker = {
+            "world_spec_revision": world_spec_number,
+            "npcs": {name: hashlib.sha256(content).hexdigest() for name, content in npcs.items()},
+        }
+        temporary = directory / f".{uuid4().hex[:12]}.tmp"
+        try:
+            with open(temporary, "wb") as handle:
+                handle.write(json.dumps(marker).encode("ascii"))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, directory / _RESTORE_MARKER)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def finish_restore(self, project: Key) -> int:
+        """Settle what begin_restore noted. If that WorldSpec revision or a newer one is
+        there, everything stays. Otherwise the restore stopped part way, and the NPCs it
+        wrote are removed, but only those still exactly as it wrote them: nothing made or
+        edited since is ever removed. Returns how many NPC folders were removed."""
+        marker = self._path(project) / _RESTORE_MARKER
+        try:
+            noted = json.loads(marker.read_bytes())
+            number, npcs = int(noted["world_spec_revision"]), dict(noted["npcs"])
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("Ignoring an unreadable restore marker in %s", project[-1])
+            return 0
+        removed = 0
+        written = self.numbers((*project, "world-spec"))
+        if not written:
+            return 0  # not a project: cleanup_orphans removes the whole folder
+        if written[-1] < number:
+            for name, digest in npcs.items():
+                key = (*project, "npcs", name)
+                if _PROJECT_DIR_RE.fullmatch(name) and self.numbers(key) == [1]:
+                    if hashlib.sha256(self.read(key, 1)).hexdigest() == digest:
+                        # If this fails, the marker stays and the next attempt goes on.
+                        self.delete_tree(key)
+                        removed += 1
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove a restore marker in %s", project[-1])
+        return removed
+
     def cleanup_orphans(self) -> int:
         """Remove what an interrupted process left behind: projects without any WorldSpec
-        revision (it is written last) and half-finished deletes. Only directories named the
-        way this store names them are touched. Returns how many were removed."""
+        revision (it is written last), NPCs of a restore that stopped before writing its
+        WorldSpec, and half-finished deletes. Only directories named the way this store
+        names them are touched. Returns how many were removed."""
         removed = 0
         for owner in self.children(()):
             if not _OWNER_DIR_RE.fullmatch(owner):
@@ -328,12 +381,13 @@ class FileBackend:
                     elif _PROJECT_DIR_RE.fullmatch(name) and (projects / name).is_dir():
                         # An unreadable directory raises here and is left alone.
                         if self.numbers((owner, "projects", name, "world-spec")):
+                            removed += self.finish_restore((owner, "projects", name))
                             continue
                         shutil.rmtree(projects / name)
                     else:
                         continue
                     removed += 1
-                except OSError:
+                except (OSError, StorageError):
                     logger.warning("Could not clean up %s", name)
         return removed
 
@@ -342,6 +396,7 @@ class FileBackend:
 
 
 class MemoryBackend:
+
     """Revisions kept in this process only. An owner's data is deleted when the owner has
     not used it for `ttl_seconds`."""
 
@@ -475,6 +530,13 @@ class MemoryBackend:
             stored = self._reports.get(key[0], {})
             for item in self._reports_under(key):
                 self._total -= len(stored.pop(item))
+
+    # A stopped process takes memory storage with it, so no restore is left half done.
+    def begin_restore(self, project: Key, world_spec_number: int, npcs: dict[str, bytes]) -> None:
+        pass
+
+    def finish_restore(self, project: Key) -> int:
+        return 0
 
     def check_room(self, added_bytes: int) -> None:
         with self._lock:
@@ -950,6 +1012,9 @@ class DocumentStore:
             owner = self._owner(owner_id, writing=True)
             spec_key = self._spec_key(owner, spec.project_id)
             _check_file_name("project_id", spec.project_id, self._case_variants(owner, spec.project_id))
+            project_key = self._project_key(owner, spec.project_id)
+            # Undo an earlier restore that stopped part way, if cleanup has not done so.
+            self.backend.finish_restore(project_key)
             existing = bool(self.backend.numbers(spec_key))
             if existing:
                 if self._npc_names(owner, spec.project_id):
@@ -984,8 +1049,10 @@ class DocumentStore:
                 )
                 for document in checked
             ]
-            # Last on purpose: a project exists once it has a WorldSpec revision, so a
-            # process stopped part way leaves only files that cleanup removes.
+            # Last on purpose: writing the WorldSpec is what completes a restore. A new
+            # project does not exist before it, so a process stopped part way leaves only
+            # files that cleanup removes. In an existing project, begin_restore notes the
+            # NPCs so that cleanup can tell them apart.
             pending.append(
                 self._prepare(
                     spec_key,
@@ -996,7 +1063,15 @@ class DocumentStore:
                     {"project_name": name, "project_created_at": created_at},
                 )
             )
-            self._commit(owner, pending)
+            if existing:
+                self.backend.begin_restore(
+                    project_key, number, {item.key[-1]: item.content for item in pending[:-1]}
+                )
+            try:
+                self._commit(owner, pending)
+            finally:
+                if existing:
+                    self.backend.finish_restore(project_key)
             project = self._get_project(owner, spec.project_id)
         self._cache_new_revisions(
             owner_id, spec.project_id, [item.revision for item in pending[:-1]], project.world_spec
