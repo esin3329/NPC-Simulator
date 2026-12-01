@@ -61,6 +61,24 @@ The first browser run found one defect, now fixed and covered by the scenario: a
 
 A shorter run on the final code; the 40-check run above was not repeated in full. It covered: the large-spec 413 guidance; a chosen id and the refusal of its other spelling; v1 import with its lost condition; cached readiness in the list; after a World Spec change, "확인 전" with no detail read, one NPC computed by opening it, and the export preview reading only the other; Unity zip; bundle; delete; restore; refusal of a restore under another spelling; export after restore; switching back to v1. The export 409 wording was checked with a replaced response, because the API can no longer create such a pair; the 409 itself is covered by unit tests on both storage backends.
 
+## v2 review follow-up: five findings (reviewed range `ab65240..b7fde5e`) — 2026-12-01
+
+Each finding had a failing test before its fix. No Gemini call was made.
+
+| # | Reproduced | Fix | Commit |
+|---|---|---|---|
+| 1 Uncached report reads | Yes: two parallel GETs of one session took both CPU slots and another session got 503; near the owner quota every GET validated again | One CPU slot per session; reads that compute count against 120 a minute (`V2_REPORT_COMPUTES_PER_MINUTE`); the dashboard sends computing requests one at a time | `87cf67e` |
+| 2 Restore killed part way | Yes (a child process ended with `os._exit`): NPCs stayed under the old WorldSpec and the retry failed | A marker lists what the restore writes; startup cleanup or the retry removes only NPCs still exactly as written. Removing any of the three guards makes a test fail | `8480673` |
+| 3 Same `loc_key` in two NPCs | Yes: both were exported as READY | Keys unchanged; each NPC that shares one gets a major `duplicate_loc_key` issue in the export and is `NEEDS_REVIEW` | `119ae30` |
+| 5 Unbounded import bodies | Yes: eight bodies were being received at once | Four in progress, one per session; 408 after 120 seconds (`V2_MAX_CONCURRENT_UPLOADS`, `V2_UPLOAD_TIMEOUT_SECONDS`) | `8d2ebdb` |
+| 4 Actions by tag | Yes: all nine `uses:` named a tag. The Unity test runner also downloads `game-ci/cli`, the latest release by default | Pinned to the commits the tags pointed to, and `cliVersion: v0.1.77` | `3ef9399` |
+
+- `python -m unittest discover -s tests`, without Gemini keys: 396 tests passed.
+- Local server in memory mode, each report computation slowed by 0.6s: two direct parallel reads of one session gave 200 and 503. In the dashboard, downloading the Unity zip while the export preview was reading, and opening an NPC during the preview, both succeeded with at most one computing request at a time. File mode was not run in the browser.
+- The same real server: a second import of a session got 503 with `Retry-After: 2` (20 bytes and 5MB bodies), a stalled upload got 408 at the 10 seconds set for this run, and the next import was handled.
+- Not verified: the GitHub workflows were not run (and no YAML parser was available; the change was read by eye). `game-ci/cli` is downloaded without a checksum and the `unityci/editor` image is chosen by tag.
+- Remaining limits: several browser sessions can still take every CPU slot or upload place (a cookie costs nothing); near the owner quota reports are still computed on every read, within the limit; `/validate` and `PUT world-spec` bodies (2MB) have no concurrency cap; the dashboard's per-NPC grade does not include keys shared between NPCs.
+
 ## Earlier reports
 
 Date: 2026-10-09
