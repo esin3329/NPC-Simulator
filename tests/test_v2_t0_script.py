@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from google.genai import errors
 
+import gemini_client
 from scripts import poc_gemini_schema as poc
 from tests.v2_fixtures import node
 
@@ -32,19 +33,33 @@ def good_response() -> str:
     )
 
 
+def api_error(code: int, message: str = "refused") -> errors.APIError:
+    return errors.APIError(code, {"error": {"code": code, "message": message, "status": "X"}})
+
+
 class FakeClient:
-    def __init__(self, *outcomes):
+    """Answers with the given outcomes in turn, repeating the last one. A model listed in
+    `failing` always raises that error; `served` is the model_version of every answer."""
+
+    def __init__(self, *outcomes, served="served-version", failing=None):
         self.outcomes = list(outcomes)
+        self.served = served
+        self.failing = failing or {}
         self.calls = 0
+        self.requests = []
         self.models = self
 
     def generate_content(self, **kwargs):
         self.calls += 1
+        self.requests.append(kwargs)
+        if kwargs["model"] in self.failing:
+            raise self.failing[kwargs["model"]]
         outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
         if isinstance(outcome, Exception):
             raise outcome
         usage = type("Usage", (), {f"{n}_token_count": 10 for n in ("prompt", "candidates", "thoughts", "total")})
-        return type("Response", (), {"text": outcome, "usage_metadata": usage, "candidates": []})()
+        fields = {"text": outcome, "usage_metadata": usage, "candidates": [], "model_version": self.served}
+        return type("Response", (), fields)()
 
 
 class T0ScriptTests(unittest.TestCase):
@@ -58,12 +73,63 @@ class T0ScriptTests(unittest.TestCase):
         result = poc.run(client, poc.build_cases(), max_calls, {FAKE_KEY}, self.tmp, report=lines.append)
         return result, "\n".join(lines)
 
-    def test_the_plan_stays_within_the_call_budget_and_is_mostly_flash(self):
+    def test_the_plan_stays_within_the_call_budget_and_is_mostly_the_app_default(self):
         cases = poc.build_cases()
 
         self.assertLessEqual(len(cases), 40)
-        lite = [case for case in cases if case["model"] == poc.LITE_MODEL]
-        self.assertTrue(0 < len(lite) <= 8)
+        self.assertEqual(poc.MAIN_MODEL, gemini_client.DEFAULT_MODEL)
+        compare = [case for case in cases if case["model"] == poc.COMPARE_MODEL]
+        self.assertTrue(0 < len(compare) <= 8)
+        # The comparison calls come last, so whatever happens to them, the main ones are done.
+        self.assertEqual(cases[-len(compare):], compare)
+        self.assertEqual({case["model"] for case in cases[:-len(compare)]}, {poc.MAIN_MODEL})
+
+    def test_no_sampling_parameter_is_sent(self):
+        client = FakeClient(good_response())
+
+        self.run_cases(client)
+
+        for request in client.requests:
+            config = request["config"]
+            self.assertEqual((config.temperature, config.top_p, config.top_k), (None, None, None))
+
+    def test_the_requested_and_the_serving_model_are_both_recorded(self):
+        client = FakeClient(good_response(), api_error(500), good_response(), served="other-model-001")
+
+        result, printed = self.run_cases(client, max_calls=3)
+
+        self.assertEqual(
+            [(record["requested_model"], record["model_version"]) for record in result["records"]],
+            [(poc.MAIN_MODEL, "other-model-001"), (poc.MAIN_MODEL, None), (poc.MAIN_MODEL, "other-model-001")],
+        )
+        self.assertEqual(
+            [(row["requested_model"], row["model_versions"]) for row in result["summary"]],
+            [(poc.MAIN_MODEL, ["other-model-001"])],
+        )
+        saved = json.loads((self.tmp / "results.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["records"][0]["model_version"], "other-model-001")
+        self.assertIn("other-model-001", printed)
+
+    def test_an_unavailable_comparison_model_does_not_stop_the_run(self):
+        client = FakeClient(good_response(), failing={poc.COMPARE_MODEL: api_error(404)})
+
+        result, _ = self.run_cases(client)
+
+        self.assertEqual((client.calls, result["stopped"]), (len(poc.build_cases()), "completed"))
+        for record in result["records"]:
+            expected = 404 if record["requested_model"] == poc.COMPARE_MODEL else 200
+            self.assertEqual(record["status"], expected)
+
+    def test_a_stop_on_the_comparison_model_keeps_every_main_result(self):
+        client = FakeClient(good_response(), failing={poc.COMPARE_MODEL: api_error(403)})
+        main_calls = sum(case["model"] == poc.MAIN_MODEL for case in poc.build_cases())
+
+        result, _ = self.run_cases(client)
+
+        # 403 still stops at once, after all the main calls.
+        self.assertEqual(client.calls, main_calls + 1)
+        self.assertIn("403", result["stopped"])
+        self.assertEqual([record["status"] for record in result["records"]], [200] * main_calls + [403])
 
     def test_without_live_nothing_is_sent_and_no_key_is_read(self):
         output = io.StringIO()

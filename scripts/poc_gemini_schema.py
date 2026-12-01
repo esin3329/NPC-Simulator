@@ -2,7 +2,9 @@
 
 Nothing is sent unless --live is given. A live run uses the owner's API key and costs money,
 so it is capped at --max-calls (at most 40), makes no automatic retries and stops at the
-first 429.
+first 429. Each record keeps both the model asked for and the model_version that answered,
+because Google may route a retired model name to another model. No temperature or other
+sampling parameter is sent: gemini-3.5-flash-lite is documented to ignore them.
 
     python scripts/poc_gemini_schema.py                      # show the plan, send nothing
     python scripts/poc_gemini_schema.py --live --env-file .env --out results
@@ -34,8 +36,10 @@ from validation import validate_npc
 from validation.normalize import normalize_state_transitions
 
 
-MAIN_MODEL = "gemini-2.5-flash"
-LITE_MODEL = "gemini-2.5-flash-lite"
+MAIN_MODEL = gemini_client.DEFAULT_MODEL
+# Only for comparison. A key that never used a 2.5 model may be refused, so these calls come
+# last in the plan: nothing that happens to them can cost a main-model result.
+COMPARE_MODEL = "gemini-2.5-flash-lite"
 HARD_CALL_LIMIT = 40
 TIMEOUT_SECONDS = 120
 _KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
@@ -73,7 +77,8 @@ SYSTEM_INSTRUCTION = (
 
 
 def build_cases() -> list[dict]:
-    """38 planned calls: mostly the real schema on flash, a few probes, a few on flash-lite."""
+    """38 planned calls: mostly the real schema on the main model, a few probes, and a few
+    on the comparison model."""
     world = WorldSpec.model_validate(WORLD)
     schema = npc_response_schema(world)
     cases = [
@@ -114,7 +119,7 @@ def build_cases() -> list[dict]:
         for concept in CONCEPTS[6:8]
     ]
     cases += [
-        {"group": "lite", "model": LITE_MODEL, "schema": schema, "concept": concept}
+        {"group": "compare", "model": COMPARE_MODEL, "schema": schema, "concept": concept}
         for concept in CONCEPTS[:6]
     ]
     return cases
@@ -214,9 +219,13 @@ def call_once(client, case: dict, secrets: set[str]) -> tuple[dict, str]:
         system_instruction=SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
         response_schema=case["schema"],
-        temperature=0.3,
     )
-    record = {"group": case["group"], "model": case["model"], "concept": case["concept"]}
+    record = {
+        "group": case["group"],
+        "requested_model": case["model"],
+        "model_version": None,  # filled from the response; an error has none
+        "concept": case["concept"],
+    }
     started = time.perf_counter()
     try:
         response = client.models.generate_content(model=case["model"], contents=contents_for(case), config=config)
@@ -228,6 +237,7 @@ def call_once(client, case: dict, secrets: set[str]) -> tuple[dict, str]:
         record.update(status=None, error=type(exc).__name__, latency_s=round(time.perf_counter() - started, 2))
         return record, ""
     record.update(status=200, latency_s=round(time.perf_counter() - started, 2))
+    record["model_version"] = getattr(response, "model_version", None)
     usage = getattr(response, "usage_metadata", None)
     record["tokens"] = {
         name: getattr(usage, f"{name}_token_count", None) for name in ("prompt", "candidates", "thoughts", "total")
@@ -241,8 +251,8 @@ def call_once(client, case: dict, secrets: set[str]) -> tuple[dict, str]:
 
 def summarize(records: list[dict]) -> list[dict]:
     rows = []
-    for key in dict.fromkeys((record["group"], record["model"]) for record in records):
-        group = [record for record in records if (record["group"], record["model"]) == key]
+    for key in dict.fromkeys((record["group"], record["requested_model"]) for record in records):
+        group = [record for record in records if (record["group"], record["requested_model"]) == key]
         answered = [record for record in group if record.get("status") == 200]
         latencies = [record["latency_s"] for record in answered]
 
@@ -253,7 +263,8 @@ def summarize(records: list[dict]) -> list[dict]:
         rows.append(
             {
                 "group": key[0],
-                "model": key[1],
+                "requested_model": key[1],
+                "model_versions": sorted({record["model_version"] for record in answered if record["model_version"]}),
                 "calls": len(group),
                 "http_400": sum(record.get("status") == 400 for record in group),
                 "other_errors": sum(record.get("status") not in (200, 400) for record in group),
@@ -287,7 +298,7 @@ def run(client, cases: list[dict], max_calls: int, secrets: set[str], out: Path,
         report(mask(
             f"{number:2d}/{min(len(cases), max_calls)} {case['group']:15} {case['model']:22} "
             f"status={record.get('status')} {record.get('latency_s')}s "
-            f"ready={record.get('readiness_after', '-')}", secrets))
+            f"ready={record.get('readiness_after', '-')} served={record['model_version'] or '-'}", secrets))
         # The run is saved after every call, so a stop loses nothing.
         result = {"stopped": stopped, "records": records, "summary": summarize(records)}
         (out / "results.json").write_text(
