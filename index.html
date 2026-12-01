@@ -1198,7 +1198,21 @@
           return messages[status] || `서버 오류가 발생했습니다 (HTTP ${status}). ${text}`;
         }
 
-        async function request(method, path, { body, headers = {} } = {}) {
+        // The server lets one session compute one thing at a time, so requests that may
+        // compute (writes, exports and NPC reads) are sent one after another. Without this
+        // the dashboard's own export preview would make its other requests answer 503.
+        let computing = Promise.resolve();
+        const mayCompute = (method, path) =>
+          method !== "GET" || /\/exports\/|\/npcs\/[^/?]+(\/revisions\/[^/?]+)?$/.test(path);
+
+        function request(method, path, options) {
+          if (!mayCompute(method, path)) return send(method, path, options);
+          const turn = computing.then(() => send(method, path, options));
+          computing = turn.catch(() => {});
+          return turn;
+        }
+
+        async function send(method, path, { body, headers = {} } = {}) {
           let response;
           try {
             response = await fetch(`${base}/api/v2${path}`, {

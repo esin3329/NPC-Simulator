@@ -580,15 +580,15 @@ class V2ConfigurationTests(V2ApiTestCase):
             "V2_MAX_OWNER_BYTES": "200000", "V2_MAX_DOCUMENT_BYTES": "100000",
             "V2_MEMORY_TTL_SECONDS": "600", "V2_MEMORY_TOTAL_BYTES": "300000",
             "V2_VALIDATE_PER_MINUTE": "4", "V2_IMPORTS_PER_HOUR": "5", "V2_WORLD_SPEC_PER_MINUTE": "6",
-            "V2_MAX_CPU_TASKS": "7", "V2_EXPORTS_PER_HOUR": "8",
+            "V2_MAX_CPU_TASKS": "7", "V2_EXPORTS_PER_HOUR": "8", "V2_REPORT_COMPUTES_PER_MINUTE": "9",
         }
         with patch.dict(os.environ, env, clear=True):
             store, limits = create_store(False), V2Limits.from_env()
 
         self.assertEqual(store.policy, StoragePolicy(1, 2, 3, 200_000, 100_000))
         self.assertEqual((store.backend.ttl_seconds, store.backend.max_total_bytes), (600, 300_000))
-        names = ("validate", "imports", "world_spec", "exports")
-        self.assertEqual([limits.rates[name].limit for name in names], [4, 5, 6, 8])
+        names = ("validate", "imports", "world_spec", "exports", "reports")
+        self.assertEqual([limits.rates[name].limit for name in names], [4, 5, 6, 8, 9])
         self.assertEqual(limits.max_cpu_tasks, 7)
         self.use(store)
         self.create_project()
@@ -621,7 +621,8 @@ class V2LimitTests(V2ApiTestCase):
 
         self.assertEqual(
             {name: (item.limit, item.window_seconds) for name, item in limits.rates.items()},
-            {"validate": (30, 60), "imports": (10, 3600), "world_spec": (10, 60), "exports": (30, 3600)},
+            {"validate": (30, 60), "imports": (10, 3600), "world_spec": (10, 60), "exports": (30, 3600),
+             "reports": (120, 60)},
         )
         self.assertEqual(limits.max_cpu_tasks, 2)
 
@@ -731,6 +732,114 @@ class V2CpuCapTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(during.status_code, 200, during.text)
         self.assertEqual(completed.status_code, 200, completed.text)
+
+
+class V2ReportReadLimitTests(V2ApiTestCase):
+    """Reading a report that is not cached validates, so it needs limits of its own."""
+
+    def npc_urls(self, client, *npc_ids) -> list[str]:
+        response = client.post("/api/v2/projects", json={"name": "town", "world_spec": unnamed_spec()})
+        pid = response.json()["project_id"]
+        for npc_id in npc_ids:
+            imported = client.post(f"/api/v2/projects/{pid}/imports?npc_id={npc_id}", json=v1_bundle())
+            self.assertEqual(imported.status_code, 201, imported.text)
+        return [f"/api/v2/projects/{pid}/npcs/{npc_id}" for npc_id in npc_ids]
+
+    def forget_cached_reports(self):
+        version = patch.object(validation_report, "VALIDATOR_VERSION", validation_report.VALIDATOR_VERSION + 1)
+        version.start()
+        self.addCleanup(version.stop)
+
+    def counting_validator(self):
+        counter = patch.object(validation_report, "validate_npc", side_effect=validation_report.validate_npc)
+        mock = counter.start()
+        self.addCleanup(counter.stop)
+        return mock
+
+    def stop_caching(self):
+        """Fill the owner's quota, so that a computed report cannot be stored."""
+        store = app.state.v2_store
+        owners = [name for name in store.backend.children(())]
+        used = max(store.backend.usage((owner,)) for owner in owners)
+        store.policy = replace(store.policy, max_owner_bytes=used)
+
+    def test_one_session_cannot_hold_every_cpu_slot(self):
+        mine = self.npc_urls(self.client, "mine_1", "mine_2")
+        theirs = self.npc_urls(self.other, "theirs_1")
+        self.forget_cached_reports()
+        real = validation_report.validate_npc
+        computing, release = threading.Semaphore(0), threading.Event()
+
+        def slow_for_me(document, spec, *args, **kwargs):
+            if document.npc_id.startswith("mine"):
+                computing.release()
+                release.wait(timeout=10)
+            return real(document, spec, *args, **kwargs)
+
+        results = {}
+
+        def read(name, client, url):
+            results[name] = client.get(url)
+
+        threads = [threading.Thread(target=read, args=(f"mine{i}", self.client, url)) for i, url in enumerate(mine)]
+        with patch.object(validation_report, "validate_npc", side_effect=slow_for_me):
+            try:
+                threads[0].start()
+                self.assertTrue(computing.acquire(timeout=5))
+                threads[1].start()
+                # Either the second read is refused at once, or it starts computing too.
+                for _ in range(100):
+                    if "mine1" in results or computing.acquire(timeout=0.05):
+                        break
+                neighbour = self.other.get(theirs[0])
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(timeout=10)
+
+        self.assertEqual(neighbour.status_code, 200, neighbour.text)
+        self.assertEqual(results["mine0"].status_code, 200)
+        self.assertEqual((results["mine1"].status_code, results["mine1"].headers.get("retry-after")), (503, "2"))
+        self.assertEqual(self.client.get(mine[1]).status_code, 200)
+
+    def test_computing_reports_is_rate_limited_per_session_even_when_nothing_can_be_cached(self):
+        self.use_limits(V2Limits(rates={"reports": 3}, clock=lambda: 20.0))
+        mine = self.npc_urls(self.client, "mine_1")[0]
+        theirs = self.npc_urls(self.other, "theirs_1")[0]
+        self.forget_cached_reports()
+        self.stop_caching()
+        validate = self.counting_validator()
+
+        statuses = [self.client.get(mine).status_code for _ in range(3)]
+        # Near the quota nothing is stored, so each of those reads validated again.
+        self.assertEqual((statuses, validate.call_count), ([200] * 3, 3))
+        limited = self.client.get(f"{mine}/revisions/r1")
+
+        self.assertEqual((limited.status_code, limited.headers.get("retry-after")), (429, "60"))
+        self.assertEqual(validate.call_count, 3)
+        self.assertEqual(self.other.get(theirs).status_code, 200)
+
+    def test_cached_reads_are_not_rate_limited_and_a_busy_answer_costs_nothing(self):
+        limits = self.use_limits(V2Limits(rates={"reports": 1}, max_cpu_tasks=1))
+        first, second = self.npc_urls(self.client, "mine_1", "mine_2")
+        for _ in range(10):
+            self.assertEqual(self.client.get(first).status_code, 200)
+        self.forget_cached_reports()
+
+        self.assertTrue(limits.cpu.acquire(blocking=False))
+        try:
+            self.assertEqual(self.client.get(first).status_code, 503)
+        finally:
+            limits.cpu.release()
+
+        self.assertEqual(self.client.get(first).status_code, 200)
+        for _ in range(10):
+            self.assertEqual(self.client.get(first).status_code, 200)
+        self.assertEqual(self.client.get(second).status_code, 429)
+
+    def test_the_default_report_limit_covers_opening_every_npc_of_a_project(self):
+        # The export preview reads each NPC without a cached report, one after another.
+        self.assertGreaterEqual(V2Limits().rates["reports"].limit, FILE_POLICY.max_npcs_per_project)
 
 
 if __name__ == "__main__":

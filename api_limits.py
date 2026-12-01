@@ -1,8 +1,9 @@
 """Limits for the v2 routes that use CPU (design-v2.md 2.5).
 
 Rate limits are per browser session. A client can get a new session at any time, so the
-process-wide cap on concurrent CPU tasks is the real protection. Both live in this process,
-which phase 1 assumes is the only one.
+process-wide cap on concurrent CPU tasks is the real protection. One session holds at most
+one of those slots. All of this lives in this process, which phase 1 assumes is the only
+one.
 """
 
 import logging
@@ -23,6 +24,9 @@ RATE_DEFAULTS = {
     "imports": ("V2_IMPORTS_PER_HOUR", 10, 3600),
     "world_spec": ("V2_WORLD_SPEC_PER_MINUTE", 10, 60),
     "exports": ("V2_EXPORTS_PER_HOUR", 30, 3600),
+    # GETs that have to compute a report. High enough to open every NPC of a full project
+    # one after another, as the dashboard's export preview does.
+    "reports": ("V2_REPORT_COMPUTES_PER_MINUTE", 120, 60),
 }
 DEFAULT_MAX_CPU_TASKS = 2
 
@@ -75,6 +79,32 @@ class RateLimiter:
             return wait
 
 
+class OwnerSlots:
+    """A process-wide number of slots, of which one session can hold only one at a time, so
+    that its parallel requests cannot shut everyone else out."""
+
+    def __init__(self, total: int) -> None:
+        self.semaphore = threading.BoundedSemaphore(total)
+        self._holders: set[str] = set()
+        self._lock = threading.Lock()
+
+    def acquire(self, owner: str) -> str | None:
+        """None when a slot was taken. Otherwise why not: "owner" (this session already
+        holds one) or "server" (all are taken)."""
+        with self._lock:
+            if owner in self._holders:
+                return "owner"
+            if not self.semaphore.acquire(blocking=False):
+                return "server"
+            self._holders.add(owner)
+            return None
+
+    def release(self, owner: str) -> None:
+        with self._lock:
+            self._holders.discard(owner)
+            self.semaphore.release()
+
+
 class V2Limits:
     def __init__(
         self,
@@ -88,7 +118,8 @@ class V2Limits:
             for bucket, (_, default, window) in RATE_DEFAULTS.items()
         }
         self.max_cpu_tasks = max_cpu_tasks
-        self.cpu = threading.BoundedSemaphore(max_cpu_tasks)
+        self.cpu_slots = OwnerSlots(max_cpu_tasks)
+        self.cpu = self.cpu_slots.semaphore
 
     @classmethod
     def from_env(cls) -> "V2Limits":

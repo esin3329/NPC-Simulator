@@ -67,8 +67,9 @@ logger = logging.getLogger("npc_simulator")
 UNEXPECTED_ERROR_MESSAGE = "Unexpected server error."
 STORAGE_FAILURE_MESSAGE = "Stored data could not be read or written."
 _SECRET_ENV_NAMES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "SESSION_SECRET")
-# Routes with a per-session rate limit and a CPU slot. Plain reads have neither. The edit
-# route gets its bucket when it is added.
+# Routes with a per-session rate limit and a CPU slot. Plain reads have neither, except
+# that an NPC read which has to compute its report takes a slot in the "reports" bucket
+# (_npc_detail). The edit route gets its bucket when it is added.
 _CPU_ROUTES = {
     ("POST", "/api/v2/validate"): "validate",
     ("POST", "/api/v2/projects/{project_id}/imports"): "imports",
@@ -124,34 +125,54 @@ def _too_many_requests(wait: int) -> HTTPException:
     )
 
 
-def _busy() -> HTTPException:
+_BUSY_MESSAGES = {
+    "server": "The server is busy with other validation work. Retry shortly.",
+    "owner": "Another validation of yours is still running. Retry shortly.",
+}
+
+
+def _busy(reason: str) -> HTTPException:
     return HTTPException(
         status_code=503,
-        detail="The server is busy with other validation work. Retry shortly.",
+        detail=_BUSY_MESSAGES[reason],
         headers={"Retry-After": str(CPU_RETRY_AFTER_SECONDS)},
     )
 
 
-async def _run_limited(bucket: str, request: Request, handle) -> Response:
-    limits = request.app.state.v2_limits
-    limiter = limits.rates[bucket]
-    session = request.state.owner_id
-    wait = limiter.retry_after(session)
+def _check_rate(request: Request, bucket: str) -> None:
+    wait = request.app.state.v2_limits.rates[bucket].retry_after(request.state.owner_id)
     if wait is not None:
         raise _too_many_requests(wait)
+
+
+@contextmanager
+def _cpu_slot(request: Request, bucket: str):
+    """One of the process-wide CPU slots (503 when this session already holds one or all
+    are taken), counted against the session's `bucket`."""
+    limits = request.app.state.v2_limits
+    session = request.state.owner_id
+    _check_rate(request, bucket)
+    refused = limits.cpu_slots.acquire(session)
+    if refused:
+        raise _busy(refused)
+    try:
+        # Counted only now, so that a "busy" answer does not use up the session's quota.
+        wait = limits.rates[bucket].take(session)
+        if wait is not None:
+            raise _too_many_requests(wait)
+        yield
+    finally:
+        limits.cpu_slots.release(session)
+
+
+async def _run_limited(bucket: str, request: Request, handle) -> Response:
+    # Refuse a session over its limit before receiving anything from it.
+    _check_rate(request, bucket)
     # Receive the whole body before taking a slot, so that a slow upload cannot hold one.
     # Parsing and the work itself happen while the slot is held.
     await request.body()
-    if not limits.cpu.acquire(blocking=False):
-        raise _busy()
-    try:
-        # Counted only now, so that a "busy" answer does not use up the session's quota.
-        wait = limiter.take(session)
-        if wait is not None:
-            raise _too_many_requests(wait)
+    with _cpu_slot(request, bucket):
         return await handle(request)
-    finally:
-        limits.cpu.release()
 
 
 async def _cached_json(request: Request) -> Any:
@@ -379,23 +400,12 @@ def _revision_metadata(revision: Revision) -> dict:
     }
 
 
-@contextmanager
-def _cpu_slot(request: Request):
-    """One of the process-wide CPU slots, or 503 when all are taken."""
-    cpu = request.app.state.v2_limits.cpu
-    if not cpu.acquire(blocking=False):
-        raise _busy()
-    try:
-        yield
-    finally:
-        cpu.release()
-
-
 def _npc_detail(request: Request, project_id: str, revision: Revision, world_spec: Revision) -> dict:
     """The revision with its report against the current WorldSpec. Reading costs CPU only
-    when the report is not cached yet."""
+    when the report is not cached yet, and only then is it limited."""
     report = _store(request).report_for(
-        _owner(request), project_id, revision, world_spec, compute_slot=lambda: _cpu_slot(request)
+        _owner(request), project_id, revision, world_spec,
+        compute_slot=lambda: _cpu_slot(request, "reports"),
     )
     return {
         "npc_id": revision.document.npc_id,
