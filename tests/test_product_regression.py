@@ -1367,12 +1367,41 @@ class GeminiClientTests(unittest.TestCase):
             self.assertIs(raised.exception, error)
             self.assertEqual(len(fake.calls), expected_calls, retry_delay)
 
-        # Without a deadline there is no budget to compare against.
-        fake = slow_gemini(self.quota_error("90s"))
+    def test_429_retry_waits_as_long_as_the_response_asks(self):
+        fake = FakeGemini(self.quota_error("20s"), self.quota_error("0.2s"), "ok")
         with patch.object(gemini_client.genai, "Client", fake), patch.object(gemini_client.logger, "warning"):
-            with self.assertRaises(errors.APIError):
+            self.assertEqual(gemini_client.generate_text("prompt", None), "ok")
+
+        first, second = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertEqual(first, 20)
+        # A shorter request never shortens our own backoff (2s plus up to 1s of jitter).
+        self.assertGreaterEqual(second, 2)
+        self.assertLessEqual(second, 3)
+
+    def test_429_asking_to_wait_past_the_longest_backoff_is_not_retried(self):
+        # With no deadline either: retrying sooner than asked would only fail again.
+        error = self.quota_error("90s")
+        fake = FakeGemini(error)
+        with patch.object(gemini_client.genai, "Client", fake):
+            with self.assertRaises(errors.APIError) as raised:
                 gemini_client.generate_text("prompt", None)
-        self.assertEqual(len(fake.calls), 3)
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(len(fake.calls), 1)
+        self.sleep.assert_not_called()
+
+    def test_429_wait_that_leaves_no_time_to_call_again_is_not_retried(self):
+        slow_gemini = self.fake_clock(seconds_per_call=1)
+        # 25s fits in the 30s budget, but not with the 10s the next call needs.
+        error = self.quota_error("25s")
+        fake = slow_gemini(error)
+        with patch.object(gemini_client.genai, "Client", fake), gemini_client.deadline(30):
+            with self.assertRaises(errors.APIError) as raised:
+                gemini_client.generate_text("prompt", None)
+
+        self.assertIs(raised.exception, error)
+        self.assertEqual(len(fake.calls), 1)
+        self.sleep.assert_not_called()
 
     def run_job(self, orchestrator):
         job = create_generation_job(
