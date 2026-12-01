@@ -1,17 +1,26 @@
 # NPC Simulator Test Report
 
-Date: 2026-05-30
+Date: 2026-10-09
 
-## Summary
+## Latest implementation verification
 
-NPC Simulator was tested at the FastAPI/API layer, orchestration layer, QA validation layer, static frontend script layer, and live Gemini end-to-end generation path. The app starts on the default port `8000`, serves the dashboard, validates bad API requests, exposes storage/API-key health status, passes the automated regression suite, and successfully generated a live NPC bundle.
+- `python -m unittest discover -s tests -v`: 43 tests passed (after merging PR #1 with the main-checkout work); no live Gemini request was made.
+- Job lifecycle coverage verifies completed-job recovery from saved bundles, interrupted-job failure on restart, memory/disk retention cleanup, and client API-key redaction in failure state.
+- API regression coverage verifies request-body 413 limits, session cookie ownership, private no-store responses, shared sync/async concurrency, per-session rate limits, and `Retry-After`.
+- Live Uvicorn HTTP smoke: `GET /` and `/api/v1/health` returned 200; session cookie flags and API `private, no-store` were present; history returned 200; missing model key returned 503; a 1,500-byte request against a 1,024-byte cap returned 413.
+- Browser smoke on the live FastAPI dashboard: missing-key health was shown; submitting a prompt returned the expected configuration error, cleared stale `RUNNING`/stage indicators, marked `FAILED`, and restored idle output placeholders. Earlier 390 CSS-pixel smoke covered bundle import/rejection, download contents, and reset cancellation behavior.
+- QA remains static: Unity compilation and game runtime were not exercised. Cloud Run configuration was documented, not deployed; instance-based CPU/minimum instances reduce background-job risk but do not guarantee durability.
+
+## Historical report (2026-05-30)
+
+The claims below describe the earlier product check and do not establish Unity compilation, game runtime behavior, current UI reliability, or public-deployment security.
 
 ## Verified Behavior
 
 | Area | Evidence | Result |
 | --- | --- | --- |
 | Python syntax/import health | `python -m py_compile main.py schemas.py orchestrator.py design_agent.py developer_agent.py qa_agent.py bulk_generator.py` | Passed |
-| Automated regression suite | `python -m unittest discover -s tests -v` | 13 tests passed |
+| Automated regression suite | `python -m unittest discover -s tests -v` | 43 tests passed |
 | Default local port | `uvicorn main:app --host 127.0.0.1 --port 8000` | Server started |
 | Dashboard | `GET /` on port `8000` | `200 OK` |
 | Dashboard preflight status | Frontend calls `/api/v1/health` on load | Shows missing API key before generation |
@@ -66,6 +75,22 @@ NPC Simulator was tested at the FastAPI/API layer, orchestration layer, QA valid
    - Impact: A live generation returned `NEEDS_REVIEW` because `nodes` was `{}` after three design attempts.
    - Fix applied: Moved the dynamic dialogue-node contract into the design prompt and stopped passing `response_schema` to the design call. The follow-up live generation returned `SUCCESS` with QA `PASSED`.
 
+10. The QA validator treated dialogue text inside C# strings as code.
+   - Impact: Lines such as `"그건... 잊혀진 기록이야"` were flagged as placeholders and `":)"` as unbalanced delimiters, so correct code burned self-healing calls and still ended as `NEEDS_REVIEW`.
+   - Fix applied: String/char literals are blanked before checks (comments are kept for the TODO/placeholder check), and prose around a fenced code block is dropped before validation and storage.
+
+11. Self-healing could not fix blueprint issues, and design retries resampled blindly.
+   - Impact: A blueprint whose `state_context` was not in `base_states` passed Pydantic validation, failed QA, and then wasted every healing attempt because healing only rewrites C#.
+   - Fix applied: `NpcBlueprint` now enforces the same rule as QA, the validation error is passed back to the design agent on retry, and healing stops when the remaining issues are not in the code.
+
+12. In-memory jobs grew without bound and Cloud Run constraints were undocumented.
+   - Impact: Every finished job kept its full result in memory forever; multi-instance or CPU-throttled Cloud Run deployments could lose or stall background jobs.
+   - Fix applied: Finished jobs are pruned by `JOB_TTL_SECONDS` and `MAX_FINISHED_JOBS`; README documents `--max-instances 1` and `--no-cpu-throttling`.
+
+13. Cost and exposure gaps in the public API.
+   - Impact: `/api/v1/generate` ignored `MAX_ACTIVE_JOBS`, 500 responses echoed raw SDK errors, and the default `PERSIST_GENERATIONS=true` exposed all results via `/api/v1/generations`.
+   - Fix applied: Sync and async generation share one concurrency budget (`429` when full), errors are logged server-side and returned generically, and persistence defaults to off when `K_SERVICE` (Cloud Run) is set.
+
 ## Live Verification Result
 
 With a configured local `.env` key, the final live test returned:
@@ -78,14 +103,10 @@ With a configured local `.env` key, the final live test returned:
 - Assets: blueprint generated, Unity C# generated, 10 bonus dialogues generated
 - Storage: generation saved under `outputs/generations/` and listed by `GET /api/v1/generations`
 
-## Remaining Risk
-
-- No required verification gap remains for the tested local product path.
-- Operational risks remain around synchronous model latency and local container filesystem persistence.
-
 ## Improvement Backlog
 
-- Add request timeout/progress handling around Gemini calls. The successful live run took about 128 seconds, which is long for a synchronous request.
-- Add structured logging for `generation_id`, final status, latency, and model call count.
-- Consider a persistent store or Cloud Storage integration for `outputs/generations/` in production.
-- Add a lightweight browser-based smoke test for the dashboard after choosing a frontend test tool.
+- Durable background execution and multi-instance job/result recovery require Cloud Tasks plus shared durable storage; the current executor and `.jobs/` files are process/local-filesystem best effort.
+- Cookie-session rate limits are bypassable and process-local, not account quotas or hard spend limits. Public deployments using a server Gemini key need real authentication and provider/cloud budget controls.
+- Run a live Gemini smoke with a controlled test credential after deployment; no live model call was made during this verification.
+- Compile generated C# in a representative Unity project and exercise runtime dialogue/state transitions.
+- Add explicit model-call timeouts and structured operational logging for generation ID, status, latency, and model-call count.

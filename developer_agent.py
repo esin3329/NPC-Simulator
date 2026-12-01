@@ -1,9 +1,8 @@
-from google import genai
 from google.genai import types
 
+from gemini_client import generate_text
+
 def run_developer_agent(blueprint_json_str: str, api_key: str | None = None) -> str:
-    client = genai.Client(api_key=api_key) if api_key else genai.Client()
-    
     system_instruction = (
         "You are an expert Unity C# gameplay programmer. "
         "Return ONLY one fenced C# code block and nothing outside the code block. "
@@ -25,12 +24,10 @@ def run_developer_agent(blueprint_json_str: str, api_key: str | None = None) -> 
         f"JSON blueprint:\n{blueprint_json_str}"
     )
     
-    response = client.models.generate_content(
-        model='gemini-2.5-flash',
-        contents=prompt,
-        config=types.GenerateContentConfig(
+    return generate_text(
+        prompt,
+        types.GenerateContentConfig(
             system_instruction=system_instruction,
-            temperature=0.1,
         ),
+        api_key=api_key,
     )
-    return response.text

@@ -12,10 +12,11 @@ NPC 제작은 기획 문서, 대화 트리, 런타임 코드, QA 검증이 분�
 
 ## 주요 기능
 
-- Gemini 2.5 Flash 기반 NPC design agent
+- Gemini 기반 NPC design agent (기본 모델 Gemini 3.5 Flash-Lite, 환경 변수로 변경 가능)
+- Gemini 호출 timeout과 일시 오류 자동 재시도
 - Unity C# FSM controller를 생성하는 developer agent
-- schema, dialogue tree, Unity code를 확인하는 QA agent
-- self-healing loop를 통한 코드 재생성
+- blueprint 상태·노드 연결·도달성·순환·요청 깊이를 검증하는 QA agent
+- C# 정적 구조 검사와 self-healing loop를 통한 코드 재생성
 - `generation_id` 기반 결과 저장 및 조회 API
 - 모바일 companion UI를 고려한 컨셉 입력, 요약 확인, 출력 접힘 보기
 - 대시보드에서 generation history 조회, blueprint, C# code, QA report, full bundle 다운로드
@@ -25,19 +26,29 @@ NPC 제작은 기획 문서, 대화 트리, 런타임 코드, QA 검증이 분�
 - Full bundle JSON 다운로드 및 업로드 복원 중심의 서버 저장 최소화 흐름
 - Google Cloud Run 배포를 고려한 FastAPI 서버와 Dockerfile
 
+## 대시보드 동작
+
+- API 키 입력은 제출 시 브라우저 필드에서 지우며, 생성 bundle에는 저장하지 않습니다.
+- 초기화는 브라우저의 요청과 화면 추적을 중단합니다. 서버가 이미 접수한 job은 계속 실행될 수 있고 화면에서 그 가능성을 알립니다.
+- 복사와 다운로드는 유효한 결과가 있을 때만 활성화됩니다. 개별 다운로드는 선택한 JSON/C#/QA/대사와 일치하고, 전체 저장은 bundle을 내보냅니다.
+- JSON bundle 업로드는 10 MiB 이하이며 필수 결과 구조를 검증합니다. 잘못된 파일은 현재 화면의 결과를 덮어쓰지 않습니다.
+
+## 검증 범위
+
+QA는 blueprint 구조와 대화 그래프를 검증하고, 생성된 C#의 필수 구조·기본 구문 오류를 정적으로 검사합니다. **Unity 컴파일이나 게임 런타임 동작은 확인하지 않으므로**, `PASSED`는 정적 검증 통과, `NEEDS_UNITY_COMPILE`은 Unity 프로젝트에서 별도 컴파일·동작 검증이 필요하다는 뜻입니다. 생성된 대화 시뮬레이션은 실행 로그가 아니라 모델이 작성한 예시입니다.
+
 ## 아키텍처
 
 ```text
 Browser dashboard
   -> FastAPI /api/v1/generation-jobs
     -> Design Agent: Gemini blueprint JSON 생성
-    -> Python json.loads + Pydantic blueprint 검증
-    -> Developer Agent: Unity C# FSM 생성
-    -> QA Agent: schema/dialogue/code readiness 평가
-    -> Self-Healing Agent: QA 실패 시 코드 보정
-    -> Bulk Generator: 보너스 대사 생성
-    -> Full bundle JSON 다운로드
-    -> local dev에서는 outputs/generations/{generation_id}.json 임시 저장 가능
+    -> Pydantic JSON/schema/graph validation
+    -> Developer Agent: Unity C# FSM generation
+    -> Static C# structure QA (not Unity compilation/runtime validation)
+    -> Self-healing for static C# issues
+    -> Bonus dialogue generation
+    -> Generation bundle storage/download
 ```
 
 ## 로컬 실행법
@@ -45,7 +56,7 @@ Browser dashboard
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 export GEMINI_API_KEY="YOUR_API_KEY"
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
@@ -62,19 +73,55 @@ curl http://127.0.0.1:8000/api/v1/health
 
 `status`가 `degraded`이고 `gemini_api_key`가 `false`이면 서버 데모 키가 없다는 뜻입니다. 대시보드에서 사용자 Gemini API 키를 입력하거나 서버에 `GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`를 설정해야 NPC 생성 API를 사용할 수 있습니다.
 
+의존성 버전은 직접 의존성은 `requirements.txt`, 전이 의존성까지는 `constraints.txt`에 고정합니다. 갱신할 때는 `requirements.txt`의 버전을 바꾼 뒤, 새 Python 3.11 venv에서 `pip install -r requirements.txt`를 실행하고 `pip freeze` 결과로 `constraints.txt`를 교체하세요(파일 위 주석은 유지).
+
 ## 운영 환경 변수
 
 ```bash
 GEMINI_API_KEY=optional_demo_key
 GOOGLE_API_KEY=optional_demo_key
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_TIMEOUT_SECONDS=120 # 호출 1회당 timeout(초). 최소 10
+GEMINI_MAX_RETRIES=2       # 첫 호출 뒤 추가 재시도 횟수. 0이면 재시도 안 함
+SYNC_GENERATION_DEADLINE_SECONDS=240 # 동기 /generate 전체 시간 제한(초). 0이면 제한 없음
+GENERATION_JOB_DEADLINE_SECONDS=300  # 비동기 job 하나의 전체 시간 제한(초). 0이면 제한 없음
 MAX_ACTIVE_JOBS=2
+MAX_GENERATIONS_PER_HOUR=10
+MAX_REQUEST_BODY_BYTES=65536
 MAX_HEALING_ATTEMPTS=3
 BONUS_DIALOGUE_COUNT=10
-PERSIST_GENERATIONS=true
+PERSIST_GENERATIONS=true   # Cloud Run(K_SERVICE 설정 시) 기본값은 false
+PERSIST_GENERATION_JOBS=true
+JOB_RETENTION_SECONDS=3600
+MAX_RETAINED_JOBS=100
+# Set SESSION_SECRET to 64 random hex characters in production.
+# Generate once: python -c "import secrets; print(secrets.token_hex(32))"
 CORS_ORIGINS=*
 ```
 
-배포 공개 모드에서는 비용 방어를 위해 `PERSIST_GENERATIONS=false`, `MAX_ACTIVE_JOBS=6`, `CORS_ORIGINS=https://your-domain.example`처럼 환경별로 조정하세요. 사용자 API 키는 요청 본문에만 포함되며 response, log, saved bundle에는 저장하지 않습니다.
+기본 모델은 `gemini-3.5-flash-lite`입니다. Google의 [지원 중단 안내](https://ai.google.dev/gemini-api/docs/deprecations)에 따르면 2026-12-01부터 `gemini-2.5-flash` 요청은 이 모델로 연결됩니다. 기존 `.env`에 `GEMINI_MODEL=gemini-2.5-flash`가 남아 있다면 바꾸세요. 새 모델에서는 `temperature`가 무시되므로 에이전트는 이 값을 보내지 않습니다. 이 모델의 실제 API 호출과 생성 품질은 아직 검증하지 않았습니다.
+
+`MAX_ACTIVE_JOBS`는 동기 API와 비동기 job을 합친 프로세스별 동시 생성 상한입니다. `MAX_GENERATIONS_PER_HOUR`는 서명된 브라우저 세션당 시간당 생성 상한이며, `MAX_REQUEST_BODY_BYTES`는 API 본문 크기 상한입니다. Cloud Run 인스턴스별 메모리 제한이므로 전체 서비스의 절대 비용 한도는 아닙니다. 쿠키를 지우면 새 세션이 발급되므로 인증 계정 기반 과금 제한으로 간주하면 안 됩니다.
+
+브라우저는 서명된 `HttpOnly`, `SameSite=Lax` 세션 쿠키로 job과 저장 결과를 격리합니다. 이 쿠키는 로그인 계정이 아니라 같은 브라우저 세션을 구분하는 capability입니다. `SESSION_SECRET`을 32바이트 이상의 무작위 값으로 설정하면 세션 소유자 식별자가 안정적으로 검증됩니다. 비워 두면 프로세스마다 임의 키를 사용하므로 재시작이나 다른 인스턴스에서 기존 세션으로 접근할 수 없습니다. **고정된 secret은 identity만 보존하며 job/result 파일을 공유하거나 복구하지 않습니다.** 이전 세션 소유자 정보가 없는 저장 파일은 안전을 위해 API 목록/조회에서 숨깁니다.
+
+`PERSIST_GENERATION_JOBS=true`는 `outputs/generations/.jobs/`에 제한된 job 상태만 원자적으로 기록합니다. 재시작 시 완료된 job은 결과 bundle이 저장되어 있을 때만 복구하고, 실행 중이던 job은 실패 상태로 바꿉니다. `JOB_RETENTION_SECONDS`(최소 60초)와 `MAX_RETAINED_JOBS`가 완료 job을 정리합니다. 클라이언트 API 키는 상태 파일에 기록하지 않으며 실패 메시지에서도 제거합니다. `PERSIST_GENERATION_JOBS` 기본값은 `PERSIST_GENERATIONS`를 따릅니다.
+
+이 파일 저장은 단일 로컬 프로세스용 best effort입니다. Cloud Run 컨테이너 파일시스템은 durable/shared storage가 아니며 instance restart 후 보존을 보장하지 않습니다. 여러 instance의 job/result/rate-limit 상태도 공유되지 않습니다. durable background delivery와 복수 instance 운영에는 Cloud Tasks와 공유 durable storage가 필요합니다.
+
+배포에서는 `PERSIST_GENERATIONS=false`, `PERSIST_GENERATION_JOBS=false`, 필요한 `SESSION_SECRET`, 명시적인 `CORS_ORIGINS`를 설정하세요. 사용자 API 키는 요청 본문으로만 전송되며 response, 로그, 저장 bundle에는 포함하지 않습니다. 세션 rate limit은 process-local best effort라서 강한 사용자별 quota 또는 결제 한도가 아닙니다.
+
+`K_SERVICE` 환경 변수가 있으면(Cloud Run) `PERSIST_GENERATIONS` 기본값은 `false`입니다. 명시적으로 설정하면 그 값을 따릅니다. `PERSIST_GENERATION_JOBS` 기본값은 `PERSIST_GENERATIONS`를 따르므로 Cloud Run에서는 job 상태 영속화도 함께 꺼집니다(Cloud Run 파일시스템은 인스턴스별 메모리라 재시작 후 남지 않습니다).
+
+사용자에게는 Gemini 할당량 초과(429)와 API 키/요청 거부(400/401/403)만 구체적인 고정 메시지로 보여 주고, 그 밖의 오류 상세는 서버 로그에만 남기며, 로그에 남길 때도 사용자 API 키는 `[REDACTED]`로 치환합니다.
+
+본문이 `MAX_REQUEST_BODY_BYTES`를 넘으면 API가 `413`을 반환합니다. 동시 생성 또는 세션 시간당 제한은 `429`와 `Retry-After` 헤더로 반환됩니다.
+
+Gemini API 버전은 `v1beta`를 사용합니다(`google-genai` 3.x의 SDK 기본값은 `v1`). 바꾸려면 SDK 환경 변수 `GOOGLE_GENAI_API_VERSION=v1`을 설정하세요.
+
+네 에이전트(design, developer, self-healing, bonus dialogue)의 Gemini 호출은 모두 `gemini_client.py`를 거칩니다. 재시도는 HTTP 408, 429, 5xx와 timeout, 연결 끊김 같은 일시 오류에만 적용하며, 대기 시간은 약 1초, 2초, 4초로 늘어납니다(최대 30초). 429 응답이 대기 시간을 알려 주면 그보다 일찍 재시도하지 않으며, 그 시간이 30초를 넘거나 남은 전체 시간 안에 다시 호출할 수 없으면 재시도하지 않고 429를 반환합니다. 잘못된 API 키처럼 다시 보내도 결과가 같은 오류는 바로 실패합니다. timeout은 시도마다 적용되므로 호출 하나가 최대 `timeout x (1 + 재시도 횟수)`에 대기 시간을 더한 만큼 걸릴 수 있습니다. 응답의 `model_calls`는 재시도를 세지 않으며, 재시도한 요청은 API 사용량이 추가될 수 있습니다.
+
+생성 한 번의 전체 시간에도 제한이 있습니다. 파이프라인은 Gemini를 여러 번 호출하므로 호출별 설정만으로는 전체 시간을 제한할 수 없습니다. 동기 `/api/v1/generate`는 `SYNC_GENERATION_DEADLINE_SECONDS`(기본 240초, Cloud Run 예시의 `--timeout 300`보다 짧게), 비동기 job은 `GENERATION_JOB_DEADLINE_SECONDS`(기본 300초, job 실행 시작부터)를 사용합니다. 0이면 해제하며 그 밖의 값은 최소 30초입니다. 남은 시간에 맞춰 각 시도의 timeout을 줄이고, 시간 안에 끝낼 수 없는 재시도는 건너뜁니다. 새 호출에 10초 미만이 남으면 동기 요청은 `504`를 반환하고, job은 `FAILED`와 `Generation exceeded the 5-minute limit. Please retry.` 같은 고정 메시지를 남깁니다(429처럼 이미 받은 HTTP 오류는 기존 메시지 그대로). 설계나 코드 생성 단계에서 넘기면 이렇게 실패합니다. 코드가 만들어진 뒤에는 결과를 버리지 않습니다. self-healing 도중에 시간 초과나 재시도를 다 쓴 일시 오류(429, 503 등)가 나면 마지막 코드와 QA 리포트를 `NEEDS_REVIEW`로 반환하고, `healing_interrupted`(`deadline` 또는 `error`)를 표시하며 보너스 대사는 건너뜁니다. 잘못된 API 키(403) 같은 영구 오류는 실패로 처리합니다. 보너스 대사는 남은 시간이 30초 미만이면 시작하지 않으며, 시간 초과나 재시도를 다 쓴 일시 오류가 나면 `bonus_assets`를 비우고 `bonus_assets_skipped`(`deadline` 또는 `error`)를 표시합니다. 이때 상태는 QA 결과를 따릅니다. 제한은 Gemini 호출에 적용되고 HTTP timeout은 연결·읽기 단계별이므로 근사치입니다.
 
 ## 테스트
 
@@ -84,14 +131,18 @@ CORS_ORIGINS=*
 python -m unittest discover -s tests -v
 ```
 
+GitHub Actions(`.github/workflows/test.yml`)는 `main` push와 pull request마다 Python 3.11에서 같은 테스트를 실행합니다.
+
 상세 테스트 결과, 발견된 문제, 적용한 개선, 남은 live Gemini 검증 절차는 `TEST_REPORT.md`에 정리되어 있습니다.
 
 ## API 예시
 
+CLI 호출은 `npc-cookies.txt`에 서명 세션 쿠키를 보관하고 모든 API 요청에 재사용합니다. 이 파일은 capability token이므로 저장소에 커밋하지 마세요.
+
 NPC 생성:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/v1/generate \
+curl -c npc-cookies.txt -b npc-cookies.txt -X POST http://127.0.0.1:8000/api/v1/generate \
   -H "Content-Type: application/json" \
   -d '{
     "world_setting": {
@@ -108,7 +159,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/generate \
 비동기 생성 job 시작:
 
 ```bash
-curl -X POST http://127.0.0.1:8000/api/v1/generation-jobs \
+curl -c npc-cookies.txt -b npc-cookies.txt -X POST http://127.0.0.1:8000/api/v1/generation-jobs \
   -H "Content-Type: application/json" \
   -d '{
     "world_setting": {
@@ -124,35 +175,36 @@ curl -X POST http://127.0.0.1:8000/api/v1/generation-jobs \
 job 상태 조회:
 
 ```bash
-curl http://127.0.0.1:8000/api/v1/generation-jobs/{job_id}
+curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generation-jobs/{job_id}
 ```
 
 저장된 결과 목록:
 
 ```bash
-curl http://127.0.0.1:8000/api/v1/generations
+curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations
 ```
 
 특정 결과 조회:
 
 ```bash
-curl http://127.0.0.1:8000/api/v1/generations/{generation_id}
+curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 ```
 
 ## Docker / Cloud Run 배포 개요
 
-1. Google Cloud 프로젝트에서 Artifact Registry와 Cloud Run API를 활성화합니다.
-2. 공개 비용 방어를 위해 기본은 사용자 API 키 입력 방식으로 운영합니다.
-3. Docker 이미지를 빌드하고 Artifact Registry에 푸시합니다.
-4. Cloud Run 서비스로 배포하고 컨테이너 포트 `8080`을 노출합니다.
-5. Docker 이미지의 health check는 `/api/v1/health`를 호출해 컨테이너 상태를 확인합니다.
-6. 운영 환경에서는 서버 저장을 장기 보관으로 보지 말고 Full bundle JSON 다운로드를 기본 저장 방식으로 둡니다.
+1. Google Cloud 프로젝트에서 Artifact Registry, Cloud Run, Secret Manager API를 활성화합니다.
+2. Secret Manager에 32바이트 이상의 무작위 `SESSION_SECRET`을 저장하고 Cloud Run 서비스 계정에 secret 접근 권한을 부여합니다.
+3. 공개 API 사용량 비용은 session cookie 제한으로 완전히 방어되지 않습니다. 초기 공개는 사용자 API 키 방식과 낮은 Cloud Run instance 상한으로 시작합니다.
+4. Docker 이미지를 빌드하고 Artifact Registry에 푸시합니다.
+5. Cloud Run 서비스로 배포하고 컨테이너 포트 `8080`을 노출합니다.
+6. Docker 이미지의 health check는 `/api/v1/health`를 호출해 설정과 저장소 쓰기 상태를 확인합니다.
+7. 서버 저장은 장기 보관이 아닙니다. 사용자가 Full bundle JSON을 다운로드하도록 안내합니다.
 
 로컬 Docker 실행:
 
 ```bash
 docker build -t npc-simulator .
-docker run --rm -p 8080:8080 -e PORT=8080 -e PERSIST_GENERATIONS=false npc-simulator
+docker run --rm -p 8080:8080 -e PORT=8080 -e PERSIST_GENERATIONS=false -e PERSIST_GENERATION_JOBS=false npc-simulator
 ```
 
 Cloud Run 배포 예시:
@@ -165,13 +217,18 @@ gcloud run deploy npc-simulator \
   --port 8080 \
   --timeout 300 \
   --concurrency 6 \
-  --max-instances 1 \
-  --set-env-vars PERSIST_GENERATIONS=false,MAX_ACTIVE_JOBS=6,MAX_HEALING_ATTEMPTS=3,BONUS_DIALOGUE_COUNT=10
+  --min 1 \
+  --max 1 \
+  --no-cpu-throttling \
+  --set-env-vars PERSIST_GENERATIONS=false,PERSIST_GENERATION_JOBS=false,MAX_ACTIVE_JOBS=6,MAX_HEALING_ATTEMPTS=3,BONUS_DIALOGUE_COUNT=10,CORS_ORIGINS=https://YOUR_APP_ORIGIN \
+  --set-secrets SESSION_SECRET=npc-session-secret:latest
 ```
+
+`--no-cpu-throttling`은 요청이 끝난 뒤에도 instance CPU를 할당하므로 in-process job이 실행될 수 있고, `--min 1`은 scale-to-zero 가능성을 낮추며 `--max 1`은 instance 확장을 한 개로 제한합니다. 이 설정은 idle CPU 비용을 발생시키며 Cloud Run은 instance를 재시작할 수 있으므로 job/result를 보장하지 않습니다. 비동기 API는 현재 best effort이며 durable background processing에는 Cloud Tasks와 공유 저장소가 필요합니다. `--timeout`은 HTTP 요청 제한이지 비동기 job의 보존/실행 보장이 아닙니다.
 
 ## Cloudflare 도입 단계
 
-초기 공개는 Cloud Run의 `*.run.app` URL만으로 충분합니다. 외부 브랜딩 단계에서 도메인을 구매해 Cloudflare DNS에 연결하고, 이후 필요하면 `app.example.com`은 Cloudflare Pages, `api.example.com`은 Cloud Run으로 분리합니다. 공개 전에는 `CORS_ORIGINS`를 실제 앱 도메인으로 제한하세요.
+초기 공개는 Cloud Run의 `*.run.app` 또는 Cloud Run에 직접 연결한 동일 출처 도메인으로 충분합니다. 현재 dashboard는 same-origin API와 세션 쿠키를 전제로 합니다. `app.example.com`을 Cloudflare Pages로, `api.example.com`을 Cloud Run으로 분리하는 구성은 credentialed CORS, frontend `credentials: "include"`, 그리고 origin 간 쿠키 정책 설정이 필요하며 현재 지원하지 않습니다. 분리 전 해당 인증 경로를 구현하고 검증하세요.
 
 ## XPRIZE 카테고리 추천
 
@@ -181,7 +238,7 @@ NPC Simulator는 소규모 게임 제작팀이 NPC 콘텐츠 제작과 검증을
 
 ## Gemini/Google Cloud 사용 지점
 
-- Gemini 2.5 Flash: NPC blueprint 생성, Unity C# 코드 생성, self-healing, 보너스 대사 생성
+- Gemini 3.5 Flash-Lite(기본값): NPC blueprint 생성, Unity C# 코드 생성, self-healing, 보너스 대사 생성
 - FastAPI on Google Cloud Run: 서버리스 API 및 대시보드 호스팅
 - Google Secret Manager 권장: Gemini API 키 관리
 - Artifact Registry 권장: Cloud Run 배포용 컨테이너 이미지 저장

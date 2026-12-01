@@ -1,15 +1,23 @@
 import os
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from orchestrator import Orchestrator
+
+from api_security import RequestBodyLimitMiddleware, SessionCookieMiddleware
+from gemini_client import GenerationDeadlineExceeded, deadline, get_sync_deadline_seconds
+from orchestrator import GENERATION_FAILED_MESSAGE, QUOTA_EXCEEDED_MESSAGE, Orchestrator, log_generation_failure, public_error_message
 from schemas import GenerateNpcRequest
 
+SYNC_DEADLINE_MESSAGE = (
+    "Synchronous generation exceeded the server time limit. Use POST /api/v1/generation-jobs for long generations."
+)
 app = FastAPI(title="XPRIZE NPC Multi-Agent Server")
 orchestrator = Orchestrator()
 BASE_DIR = Path(__file__).resolve().parent
+MAX_REQUEST_BODY_BYTES = max(1, int(os.getenv("MAX_REQUEST_BODY_BYTES", "65536")))
+SESSION_SECRET_CONFIGURED = bool(os.getenv("SESSION_SECRET"))
 CORS_ORIGINS = [
     origin.strip()
     for origin in os.getenv("CORS_ORIGINS", "*").split(",")
@@ -23,6 +31,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+app.add_middleware(SessionCookieMiddleware)
 
 @app.get("/")
 def dashboard():
@@ -36,53 +46,93 @@ def favicon():
 
 @app.get("/api/v1/health")
 def health():
-    return orchestrator.health_status()
+    result = orchestrator.health_status()
+    result["config"]["max_request_body_bytes"] = MAX_REQUEST_BODY_BYTES
+    result["config"]["session_secret_configured"] = SESSION_SECRET_CONFIGURED
+    return result
+
+
+def _request_owner_id(request: Request) -> str:
+    owner_id = getattr(request.state, "owner_id", None)
+    if not owner_id:
+        raise HTTPException(status_code=500, detail="Browser session is unavailable.")
+    return owner_id
+
+
+def _raise_generation_rejection(rejection: dict) -> None:
+    raise HTTPException(
+        status_code=429,
+        detail=rejection["error"],
+        headers={"Retry-After": str(rejection.get("retry_after", 2))},
+    )
 
 
 @app.post("/api/v1/generate")
-def generate_npc_assets(body: GenerateNpcRequest):
+def generate_npc_assets(body: GenerateNpcRequest, request: Request):
     if not orchestrator.has_model_api_key(body):
         raise HTTPException(
             status_code=503,
             detail="Provide client_api_key or configure GEMINI_API_KEY/GOOGLE_API_KEY before generating NPC assets.",
         )
 
+    owner_id = _request_owner_id(request)
+    rejection = orchestrator.try_acquire_generation(owner_id)
+    if rejection is not None:
+        _raise_generation_rejection({
+            **rejection,
+            "error": (
+                "Generation rate limit exceeded. Please retry after the indicated delay."
+                if rejection["reason"] == "rate_limit"
+                else "Too many active generations. Please retry after another generation finishes."
+            ),
+        })
     try:
-        return orchestrator.execute_pipeline(body)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        with deadline(get_sync_deadline_seconds()):
+            return orchestrator.execute_pipeline(body, owner_id=owner_id)
+    except GenerationDeadlineExceeded as exc:
+        log_generation_failure("Synchronous generation exceeded its deadline", exc, body.client_api_key)
+        raise HTTPException(status_code=504, detail=SYNC_DEADLINE_MESSAGE)
+    except Exception as exc:
+        log_generation_failure("Synchronous generation failed", exc, body.client_api_key)
+        message = public_error_message(exc)
+        if message == QUOTA_EXCEEDED_MESSAGE:
+            raise HTTPException(status_code=429, detail=message)
+        status_code = 500 if message == GENERATION_FAILED_MESSAGE else 502
+        raise HTTPException(status_code=status_code, detail=message)
+    finally:
+        orchestrator.release_generation_slot()
 
 
 @app.post("/api/v1/generation-jobs", status_code=202)
-def create_generation_job(body: GenerateNpcRequest):
+def create_generation_job(body: GenerateNpcRequest, request: Request):
     if not orchestrator.has_model_api_key(body):
         raise HTTPException(
             status_code=503,
             detail="Provide client_api_key or configure GEMINI_API_KEY/GOOGLE_API_KEY before generating NPC assets.",
         )
 
-    job = orchestrator.create_generation_job(body)
+    job = orchestrator.create_generation_job(body, owner_id=_request_owner_id(request))
     if job.get("status") == "REJECTED":
-        raise HTTPException(status_code=429, detail=job["error"])
+        _raise_generation_rejection(job)
     return job
 
 
 @app.get("/api/v1/generation-jobs/{job_id}")
-def get_generation_job(job_id: str):
-    job = orchestrator.get_generation_job(job_id)
+def get_generation_job(job_id: str, request: Request):
+    job = orchestrator.get_generation_job(job_id, owner_id=_request_owner_id(request))
     if job is None:
         raise HTTPException(status_code=404, detail="Generation job not found")
     return job
 
 
 @app.get("/api/v1/generations")
-def list_generations():
-    return {"generations": orchestrator.list_generations()}
+def list_generations(request: Request):
+    return {"generations": orchestrator.list_generations(owner_id=_request_owner_id(request))}
 
 
 @app.get("/api/v1/generations/{generation_id}")
-def get_generation(generation_id: str):
-    generation = orchestrator.get_generation(generation_id)
+def get_generation(generation_id: str, request: Request):
+    generation = orchestrator.get_generation(generation_id, owner_id=_request_owner_id(request))
     if generation is None:
         raise HTTPException(status_code=404, detail="Generation not found")
     return generation
