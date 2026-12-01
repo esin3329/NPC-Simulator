@@ -7,6 +7,11 @@
 #   UNITY_LICENSE   contents of the Unity license file (.ulf)
 #   UNITY_EMAIL     Unity account e-mail
 #   UNITY_PASSWORD  Unity account password
+#
+# Actions are pinned to a commit, with the release it was tagged as in a comment. To update
+# one, read the new commit from its repository (git ls-remote --tags). The test runner also
+# downloads the game-ci/cli release named by cliVersion, which it does not checksum, and
+# runs Unity in a unityci/editor image chosen by tag; neither is pinned by content.
 name: unity-runtime
 
 on:
@@ -40,7 +45,7 @@ jobs:
           - 2022.3.76f1
           - 6000.0.86f1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Check the Unity license secrets
         env:
@@ -67,19 +72,21 @@ jobs:
           jq '.dependencies["com.unity.ugui"] = "1.0.0"' package.json > package.json.tmp
           mv package.json.tmp package.json
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ env.PACKAGE_PATH }}/Library
           key: Library-runtime-${{ matrix.unityVersion }}-${{ hashFiles('unity/com.npcsim.runtime/**/*.asmdef', 'unity/com.npcsim.runtime/package.json') }}
           restore-keys: Library-runtime-${{ matrix.unityVersion }}-
 
       - name: Run EditMode and PlayMode tests
-        uses: game-ci/unity-test-runner@v4
+        uses: game-ci/unity-test-runner@32e57712352b500e17974b245a6dce9e11a73213 # v4.4.0
         env:
           UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
           UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
           UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
         with:
+          # Without this the action downloads the latest game-ci/cli release at run time.
+          cliVersion: v0.1.77
           unityVersion: ${{ matrix.unityVersion }}
           packageMode: true
           projectPath: ${{ env.PACKAGE_PATH }}
@@ -88,7 +95,7 @@ jobs:
           githubToken: ${{ secrets.GITHUB_TOKEN }}
           checkName: Unity runtime tests (${{ matrix.unityVersion }})
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: test-results-${{ matrix.unityVersion }}
@@ -100,9 +107,9 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
 
@@ -124,7 +131,7 @@ jobs:
           echo "file=$file" >> "$GITHUB_OUTPUT"
           tar -tzf "$file" | head -50
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: com.npcsim.runtime-${{ github.ref_name }}
           path: ${{ env.PACKAGE_PATH }}/${{ steps.pack.outputs.file }}
