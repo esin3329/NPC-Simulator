@@ -173,6 +173,9 @@ def generate_text(
     error is re-raised unchanged (HTTP failures stay google.genai errors.APIError), which
     orchestrator.public_error_message relies on.
 
+    A 429 that names a wait (RetryInfo) is retried no sooner than that, and is not retried
+    when the wait is longer than RETRY_MAX_DELAY_SECONDS.
+
     Inside deadline(), attempts are shortened to the remaining budget and retries that
     cannot fit are skipped. When the budget runs out, GenerationDeadlineExceeded is raised,
     except that an HTTP error already received is still re-raised as APIError (a 408 or 504
@@ -204,11 +207,14 @@ def generate_text(
             out_of_time = remaining is not None and remaining < MIN_TIMEOUT_SECONDS
             if retries >= max_retries and not out_of_time:
                 raise
-            requested = _requested_retry_delay(exc)
-            if remaining is not None and requested is not None and requested > remaining:
-                # The quota will not reset within the budget, so report the 429 now.
+            requested = _requested_retry_delay(exc) or 0.0
+            if requested > RETRY_MAX_DELAY_SECONDS:
+                # Longer than we are willing to wait, and retrying sooner would only fail
+                # again, so report the 429 now.
                 raise
-            delay = _retry_delay(retries + 1)
+            # Never retry sooner than a 429 asks. A wait that does not fit in the budget
+            # is handled below.
+            delay = max(_retry_delay(retries + 1), requested)
             if out_of_time or (remaining is not None and remaining - delay < MIN_TIMEOUT_SECONDS):
                 if isinstance(exc, errors.APIError) and not (out_of_time and exc.code in (408, 504)):
                     raise
