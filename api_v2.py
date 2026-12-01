@@ -4,6 +4,7 @@ Every route is scoped to the signed browser session. Generation and jobs are not
 (design tasks T2 and T6).
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -77,6 +78,8 @@ _CPU_ROUTES = {
     # A GET, but it validates every NPC and builds an archive.
     ("GET", "/api/v2/projects/{project_id}/exports/unity.zip"): "exports",
 }
+# Routes whose bodies may be large enough that only a few are received at once.
+_UPLOAD_BUCKETS = {"imports"}
 # Where the Unity package lives when the repository includes it.
 DEFAULT_RUNTIME_DIRECTORY = Path(__file__).resolve().parent / "unity" / "com.npcsim.runtime"
 # A full memory store frees room as idle sessions expire; the sweep runs about once a minute.
@@ -165,12 +168,48 @@ def _cpu_slot(request: Request, bucket: str):
         limits.cpu_slots.release(session)
 
 
+_UPLOAD_BUSY_MESSAGES = {
+    "server": "The server is receiving other imports. Retry shortly.",
+    "owner": "Another import of yours is still in progress. Retry shortly.",
+}
+
+
+@contextmanager
+def _upload_slot(request: Request):
+    """One of the few places for a large body, held until the request ends, or 503."""
+    slots = request.app.state.v2_limits.upload_slots
+    session = request.state.owner_id
+    refused = slots.acquire(session)
+    if refused:
+        raise HTTPException(
+            status_code=503,
+            detail=_UPLOAD_BUSY_MESSAGES[refused],
+            headers={"Retry-After": str(CPU_RETRY_AFTER_SECONDS)},
+        )
+    try:
+        yield
+    finally:
+        slots.release(session)
+
+
 async def _run_limited(bucket: str, request: Request, handle) -> Response:
     # Refuse a session over its limit before receiving anything from it.
     _check_rate(request, bucket)
-    # Receive the whole body before taking a slot, so that a slow upload cannot hold one.
-    # Parsing and the work itself happen while the slot is held.
-    await request.body()
+    if bucket not in _UPLOAD_BUCKETS:
+        return await _receive_and_run(bucket, request, handle, None)
+    with _upload_slot(request):
+        return await _receive_and_run(bucket, request, handle, request.app.state.v2_limits.upload_timeout)
+
+
+async def _receive_and_run(bucket: str, request: Request, handle, timeout: float | None) -> Response:
+    # Receive the whole body before taking a CPU slot, so that a slow upload cannot hold
+    # one. Parsing and the work itself happen while the slot is held.
+    try:
+        await asyncio.wait_for(request.body(), timeout)
+    except TimeoutError:
+        raise HTTPException(
+            status_code=408, detail=f"The upload took longer than {timeout:g} seconds. Send it again."
+        ) from None
     with _cpu_slot(request, bucket):
         return await handle(request)
 

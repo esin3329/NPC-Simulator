@@ -29,6 +29,11 @@ RATE_DEFAULTS = {
     "reports": ("V2_REPORT_COMPUTES_PER_MINUTE", 120, 60),
 }
 DEFAULT_MAX_CPU_TASKS = 2
+# An import body can be as large as its owner's total and is held in memory until the
+# request ends, so only this many are in progress at once (one per session). The time limit
+# keeps a stalled upload from holding its place.
+DEFAULT_MAX_UPLOADS = 4
+DEFAULT_UPLOAD_TIMEOUT_SECONDS = 120
 
 
 def env_int(name: str, default: int, minimum: int) -> int:
@@ -111,8 +116,13 @@ class V2Limits:
         rates: dict[str, int] | None = None,
         max_cpu_tasks: int = DEFAULT_MAX_CPU_TASKS,
         clock: Callable[[], float] = time.monotonic,
+        max_uploads: int = DEFAULT_MAX_UPLOADS,
+        upload_timeout: float = DEFAULT_UPLOAD_TIMEOUT_SECONDS,
     ) -> None:
         rates = rates or {}
+        self.max_uploads = max_uploads
+        self.upload_slots = OwnerSlots(max_uploads)
+        self.upload_timeout = upload_timeout
         self.rates = {
             bucket: RateLimiter(rates.get(bucket, default), window, clock)
             for bucket, (_, default, window) in RATE_DEFAULTS.items()
@@ -126,4 +136,6 @@ class V2Limits:
         return cls(
             rates={bucket: env_int(name, default, 1) for bucket, (name, default, _) in RATE_DEFAULTS.items()},
             max_cpu_tasks=env_int("V2_MAX_CPU_TASKS", DEFAULT_MAX_CPU_TASKS, 1),
+            max_uploads=env_int("V2_MAX_CONCURRENT_UPLOADS", DEFAULT_MAX_UPLOADS, 1),
+            upload_timeout=env_int("V2_UPLOAD_TIMEOUT_SECONDS", DEFAULT_UPLOAD_TIMEOUT_SECONDS, 10),
         )

@@ -581,6 +581,7 @@ class V2ConfigurationTests(V2ApiTestCase):
             "V2_MEMORY_TTL_SECONDS": "600", "V2_MEMORY_TOTAL_BYTES": "300000",
             "V2_VALIDATE_PER_MINUTE": "4", "V2_IMPORTS_PER_HOUR": "5", "V2_WORLD_SPEC_PER_MINUTE": "6",
             "V2_MAX_CPU_TASKS": "7", "V2_EXPORTS_PER_HOUR": "8", "V2_REPORT_COMPUTES_PER_MINUTE": "9",
+            "V2_MAX_CONCURRENT_UPLOADS": "3", "V2_UPLOAD_TIMEOUT_SECONDS": "45",
         }
         with patch.dict(os.environ, env, clear=True):
             store, limits = create_store(False), V2Limits.from_env()
@@ -590,6 +591,7 @@ class V2ConfigurationTests(V2ApiTestCase):
         names = ("validate", "imports", "world_spec", "exports", "reports")
         self.assertEqual([limits.rates[name].limit for name in names], [4, 5, 6, 8, 9])
         self.assertEqual(limits.max_cpu_tasks, 7)
+        self.assertEqual((limits.max_uploads, limits.upload_timeout), (3, 45))
         self.use(store)
         self.create_project()
         second = self.client.post("/api/v2/projects", json={"name": "x", "world_spec": unnamed_spec()})
@@ -732,6 +734,119 @@ class V2CpuCapTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(during.status_code, 200, during.text)
         self.assertEqual(completed.status_code, 200, completed.text)
+
+
+class V2ImportUploadCapTests(unittest.IsolatedAsyncioTestCase):
+    """An import body may be as large as everything its owner can store, and it is held in
+    memory, so only a few may be in progress at once."""
+
+    # No such project: an upload that is let through ends in 404.
+    URL = "/api/v2/projects/prj_none/imports"
+
+    def setUp(self):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        store_patch = patch.object(app.state, "v2_store", DocumentStore(Path(tmpdir.name)))
+        store_patch.start()
+        self.addCleanup(store_patch.stop)
+        # Bodies the server asked to see more of, and so is holding in memory.
+        self.receiving = []
+        self.finish = asyncio.Event()
+
+    def use_limits(self, limits):
+        limits_patch = patch.object(app.state, "v2_limits", limits)
+        limits_patch.start()
+        self.addCleanup(limits_patch.stop)
+
+    async def clients(self, count):
+        clients = [
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+            for _ in range(count)
+        ]
+        for client in clients:
+            self.addAsyncCleanup(client.aclose)
+            await client.get("/api/v2/projects")  # gets its session cookie
+        return clients
+
+    def slow_upload(self, client):
+        async def body():
+            yield b'{"blueprint": '
+            self.receiving.append(client)
+            await self.finish.wait()
+            yield b"{}}"
+
+        return asyncio.create_task(
+            client.post(self.URL, content=body(), headers={"Content-Type": "application/json"})
+        )
+
+    async def settle(self, tasks):
+        """Until each upload is either being received or already answered."""
+        async with asyncio.timeout(10):
+            while len(self.receiving) + sum(task.done() for task in tasks) < len(tasks):
+                await asyncio.sleep(0.01)
+
+    async def test_only_a_few_import_bodies_are_received_at_once(self):
+        # Enough CPU slots that only the upload cap refuses anything here.
+        self.use_limits(V2Limits(max_cpu_tasks=8))
+        tasks = [self.slow_upload(client) for client in await self.clients(8)]
+        try:
+            await self.settle(tasks)
+            held = len(self.receiving)
+            refused = [task.result() for task in tasks if task.done()]
+        finally:
+            self.finish.set()
+        responses = await asyncio.gather(*tasks)
+
+        self.assertEqual(held, 4)
+        self.assertEqual(
+            [(response.status_code, response.headers.get("retry-after")) for response in refused], [(503, "2")] * 4
+        )
+        self.assertEqual(sorted(response.status_code for response in responses), [404] * 4 + [503] * 4)
+
+    async def test_one_session_has_one_import_in_progress(self):
+        self.use_limits(V2Limits())
+        mine, theirs = await self.clients(2)
+        tasks = [self.slow_upload(mine)]
+        try:
+            await self.settle(tasks)
+            tasks.append(self.slow_upload(mine))
+            await self.settle(tasks)
+            tasks.append(self.slow_upload(theirs))
+            await self.settle(tasks)
+            held = list(self.receiving)
+        finally:
+            self.finish.set()
+        responses = await asyncio.gather(*tasks)
+
+        self.assertEqual(held, [mine, theirs])
+        self.assertEqual([response.status_code for response in responses], [404, 503, 404])
+
+    async def test_a_stalled_upload_times_out_and_gives_up_its_place(self):
+        self.use_limits(V2Limits(max_uploads=1, upload_timeout=0.3))
+        stalled, next_one = await self.clients(2)
+
+        timed_out = await asyncio.wait_for(self.slow_upload(stalled), 10)
+        self.finish.set()
+        accepted = await next_one.post(self.URL, json={"blueprint": {}})
+
+        self.assertEqual(timed_out.status_code, 408, timed_out.text)
+        self.assertEqual(accepted.status_code, 404, accepted.text)
+
+    async def test_every_outcome_gives_up_the_place(self):
+        limits = V2Limits(max_uploads=1, max_cpu_tasks=1)
+        self.use_limits(limits)
+        (client,) = await self.clients(1)
+        headers = {"Content-Type": "application/json"}
+
+        first = [await client.post(self.URL, content=body, headers=headers) for body in (b"{", b"[1]", b"{}")]
+        self.assertTrue(limits.cpu.acquire(blocking=False))
+        busy = await client.post(self.URL, json={})
+        limits.cpu.release()
+        too_large = await client.post(self.URL, content=b" " * (51 * 1024 * 1024), headers=headers)
+        last = await client.post(self.URL, json={"blueprint": {}})
+
+        self.assertTrue(all(response.status_code < 500 for response in first))
+        self.assertEqual((busy.status_code, too_large.status_code, last.status_code), (503, 413, 404))
 
 
 class V2ReportReadLimitTests(V2ApiTestCase):
