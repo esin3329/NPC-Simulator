@@ -50,6 +50,36 @@ def _parse(model, data: Any, source: str) -> tuple[Any, list[Finding]]:
         return None, _schema_findings(exc, source)
 
 
+def _readiness_and_score(grouped: dict[str, list[str]]) -> tuple[str, int]:
+    score = 100 - sum(_SCORE_PENALTY[severity] * len(grouped[severity]) for severity in _SEVERITIES)
+    if grouped["critical"]:
+        readiness = "FAILED"
+    elif any(grouped.values()):
+        readiness = "NEEDS_REVIEW"
+    else:
+        readiness = "READY"
+    return readiness, max(0, score)
+
+
+def add_findings(report: dict, findings: list[Finding]) -> dict:
+    """A copy of `report` with issues that only show beside other NPCs, as the export finds
+    when it puts them together. Grade, status and score follow the same rules."""
+    if not findings:
+        return report
+    result = dict(report)
+    result["issue_details"] = report["issue_details"] + [item._asdict() for item in findings]
+    result["issues"] = report["issues"] + [_text(item) for item in findings]
+    result["issue_count"] = len(result["issues"])
+    result["issues_by_severity"] = {
+        severity: report["issues_by_severity"][severity]
+        + [_text(item) for item in findings if item.severity == severity]
+        for severity in _SEVERITIES
+    }
+    result["status"] = "FAILED"
+    result["production_readiness"], result["overall_score"] = _readiness_and_score(result["issues_by_severity"])
+    return result
+
+
 def apply_import_losses(report: dict, losses: list[ImportLoss], document: Any) -> dict:
     """Return a copy of `report` with the losses that still apply to `document` listed, and
     readiness capped at NEEDS_REVIEW while any remain. Cached reports are stored without
@@ -123,13 +153,7 @@ def validate_npc(
     grouped = {
         severity: [_text(item) for item in findings if item.severity == severity] for severity in _SEVERITIES
     }
-    score = 100 - sum(_SCORE_PENALTY[severity] * len(grouped[severity]) for severity in _SEVERITIES)
-    if grouped["critical"]:
-        readiness = "FAILED"
-    elif findings:
-        readiness = "NEEDS_REVIEW"
-    else:
-        readiness = "READY"
+    readiness, score = _readiness_and_score(grouped)
 
     report = {
         "agent": "validator",
@@ -141,7 +165,7 @@ def validate_npc(
         "warnings": [_text(item) for item in warnings],
         "info": [_text(item) for item in notes or []],
         "info_details": [item._asdict() for item in notes or []],
-        "overall_score": max(0, score),
+        "overall_score": score,
         "schema_valid": schema_valid,
         "dialogue_tree_valid": parsed is not None and spec is not None and not tree_findings,
         "production_readiness": readiness,

@@ -192,6 +192,70 @@ class LayoutTests(StoreCase):
         report = json.loads(files[ROOT + "Reports/validation-report.json"])["npcs"][0]["report"]
         self.assertIn("duplicate_loc_key", [item["code"] for item in report["issue_details"]])
 
+    def test_a_key_shared_between_npcs_lowers_each_of_them_to_needs_review(self):
+        def keyed(data):
+            data["nodes"][0]["loc_key"] = "shared.greeting"
+
+        self.add(npc("alpha", keyed))
+        self.add(npc("beta", keyed))
+        self.add(npc("gamma"))
+
+        export = self.build()
+        files = unzip(export.content)
+
+        self.assertEqual(
+            {item["npc_id"]: item["readiness"] for item in export.manifest["npcs"]},
+            {"alpha": "NEEDS_REVIEW", "beta": "NEEDS_REVIEW", "gamma": "READY"},
+        )
+        reports = {
+            item["npc_id"]: item["report"]
+            for item in json.loads(files[ROOT + "Reports/validation-report.json"])["npcs"]
+        }
+        for npc_id, other in (("alpha", "beta"), ("beta", "alpha")):
+            report = reports[npc_id]
+            self.assertEqual(
+                (report["production_readiness"], report["status"], report["issue_count"], report["overall_score"]),
+                ("NEEDS_REVIEW", "FAILED", 1, 85),
+            )
+            finding = report["issue_details"][0]
+            self.assertEqual(
+                (finding["severity"], finding["code"], finding["location"]),
+                ("major", "duplicate_loc_key", "nodes.root"),
+            )
+            self.assertIn(f"NPC '{other}'", finding["message"])
+            self.assertEqual(report["issues_by_severity"]["major"], report["issues"])
+        self.assertEqual(reports["gamma"]["issue_count"], 0)
+        readme = files[ROOT + "README.md"].decode("utf-8")
+        self.assertIn("확인이 필요한 NPC: alpha, beta", readme)
+        self.assertIn("`shared.greeting` (alpha, beta)", readme)
+        # The keys themselves are never changed, and the table keeps the first line.
+        for npc_id in ("alpha", "beta"):
+            document = json.loads(files[ROOT + f"Npcs/{npc_id}.npc.json"])
+            self.assertEqual(document["nodes"][0]["loc_key"], "shared.greeting")
+        self.assertEqual(len(export.manifest["warnings"]), 1)
+        self.assertEqual(self.build().content, export.content)
+
+    def test_only_npcs_that_are_in_the_zip_can_share_a_key(self):
+        def keyed(data):
+            data["nodes"][0]["loc_key"] = "shared.greeting"
+
+        def keyed_and_failed(data):
+            keyed(data)
+            failed(data)
+
+        self.add(npc("alpha", keyed))
+        self.add(npc("broken", keyed_and_failed))
+
+        without = self.build()
+        with_failed = self.build(include_failed=True)
+
+        self.assertEqual([item["readiness"] for item in without.manifest["npcs"]], ["READY"])
+        self.assertEqual(without.manifest["warnings"], [])
+        self.assertNotIn("loc_key", unzip(without.content)[ROOT + "README.md"].decode("utf-8").split("## 이번 export")[1])
+        self.assertEqual(
+            [item["readiness"] for item in with_failed.manifest["npcs"]], ["NEEDS_REVIEW", "FAILED"]
+        )
+
     def test_manifest_fields_and_hashes(self):
         loss = ImportLoss(location="nodes.root.options.opt_greet", node_id="root", option_id="opt_greet",
                           condition="{}", reason="r")

@@ -18,6 +18,8 @@ from export.runtime_package import PACKAGE_NAME, build_runtime_tarball
 from npcdoc.ids import assign_loc_keys, is_windows_reserved
 from storage.documents import Project, Revision
 from validation import validate_npc
+from validation.graph import Finding
+from validation.report import add_findings
 
 
 EXPORT_TYPE = "npcsim.unity-export"
@@ -73,10 +75,41 @@ def _json_bytes(value) -> bytes:
 
 
 def _lines(document):
+    """(location as the validator names it, line) for every line with text."""
     for node in document.nodes:
-        yield node
-        yield from node.options
-    yield from document.ambient_lines
+        yield f"nodes.{node.id}", node
+        for option in node.options:
+            yield f"nodes.{node.id}.options.{option.id}", option
+    for line in document.ambient_lines:
+        yield f"ambient_lines.{line.id}", line
+
+
+def _shared_keys(documents) -> dict[str, dict[str, str]]:
+    """loc_key -> {npc_id: where it uses the key} for keys that more than one NPC uses."""
+    uses: dict[str, dict[str, str]] = {}
+    for document in documents:
+        for location, line in _lines(document):
+            uses.setdefault(line.loc_key, {}).setdefault(document.npc_id, location)
+    return {key: users for key, users in sorted(uses.items()) if len(users) > 1}
+
+
+def _some(names: list[str], limit: int) -> str:
+    return ", ".join(names[:limit]) + (f" 외 {len(names) - limit}개" if len(names) > limit else "")
+
+
+def _shared_key_findings(shared: dict[str, dict[str, str]]) -> dict[str, list[Finding]]:
+    """One finding per shared key for each NPC that uses it. A per-NPC report cannot see
+    these, and the string table can hold only one of the lines (design-v2.md 1.3.1)."""
+    findings: dict[str, list[Finding]] = {}
+    for key, users in shared.items():
+        for npc_id, location in users.items():
+            others = [f"NPC '{other}'" for other in users if other != npc_id]
+            more = f" and {len(others) - 3} more" if len(others) > 3 else ""
+            findings.setdefault(npc_id, []).append(
+                Finding("major", "duplicate_loc_key", location,
+                        f"loc_key '{key}' is also used by {', '.join(others[:3])}{more}")
+            )
+    return findings
 
 
 def _strings_csv(documents) -> tuple[bytes, list[str]]:
@@ -87,7 +120,7 @@ def _strings_csv(documents) -> tuple[bytes, list[str]]:
     first_use: dict[str, str] = {}
     warnings = []
     for document in documents:
-        for line in _lines(document):
+        for _, line in _lines(document):
             if line.loc_key in first_use:
                 warnings.append(
                     f"duplicate loc_key '{line.loc_key}' in NPC '{document.npc_id}': "
@@ -105,7 +138,9 @@ def _skip_reason(report: dict) -> str:
     )
 
 
-def _readme(project: Project, npcs: list[dict], skipped: list[dict], tarball_name: str | None) -> bytes:
+def _readme(
+    project: Project, npcs: list[dict], skipped: list[dict], shared: dict, tarball_name: str | None
+) -> bytes:
     if tarball_name:
         tarball_instruction = (
             f"이 zip의 `Packages/{tarball_name}`를 씁니다. `Packages/manifest.json`의 `dependencies`에 "
@@ -125,6 +160,13 @@ def _readme(project: Project, npcs: list[dict], skipped: list[dict], tarball_nam
         f"- 제외한 NPC {len(skipped)}개"
         + (f": {', '.join(item['npc_id'] + ' (' + item['reason'] + ')' for item in skipped)}" if skipped else ""),
     ]
+    if shared:
+        listed = [f"`{key}` ({_some(list(users), 5)})" for key, users in shared.items()]
+        summary.append(
+            f"- NPC끼리 겹치는 loc_key {len(shared)}개: {_some(listed, 10)}. "
+            "`strings.ko.csv`에는 키마다 한 줄만 있어 첫 NPC의 대사만 들어갑니다. "
+            "겹치는 키를 한쪽에서 바꾼 뒤 다시 export하세요."
+        )
     values = {
         "project_name": " ".join(project.name.split()),
         "project_id": project.project_id,
@@ -171,14 +213,24 @@ def build_unity_export(
     _check_file_names(project.project_id, npc_ids, other_project_ids)
 
     files: dict[str, bytes] = {"WorldSpec.npcworld.json": _json_bytes(spec.model_dump(mode="json"))}
-    npcs, skipped, reports, exported = [], [], [], []
+    checked = []
     for revision in ordered:
         # Stored documents already have keys; this only fills them for older data.
         document = assign_loc_keys(revision.document)
-        npc_id = document.npc_id
         report = validate_npc(document, spec, import_losses=revision.import_losses)
+        included = report["production_readiness"] != "FAILED" or include_failed
+        checked.append((revision, document, report, included))
+    exported = [document for _, document, _, included in checked if included]
+    # Only the NPCs in this zip share its string table. A key is never changed here.
+    shared = _shared_keys(exported)
+    shared_findings = _shared_key_findings(shared)
+
+    npcs, skipped, reports = [], [], []
+    for revision, document, report, included in checked:
+        npc_id = document.npc_id
+        if included:
+            report = add_findings(report, shared_findings.get(npc_id, []))
         readiness = report["production_readiness"]
-        included = readiness != "FAILED" or include_failed
         reports.append(
             {"npc_id": npc_id, "revision_id": revision.revision_id, "included": included, "report": report}
         )
@@ -187,7 +239,6 @@ def build_unity_export(
             continue
         path = f"Npcs/{npc_id}.npc.json"
         files[path] = _json_bytes(document.model_dump(mode="json"))
-        exported.append(document)
         npcs.append(
             {
                 "npc_id": npc_id,
@@ -206,7 +257,7 @@ def build_unity_export(
     files["Reports/validation-report.json"] = _json_bytes(
         {"project_id": project.project_id, "world_spec_revision": project.world_spec.revision_id, "npcs": reports}
     )
-    files["README.md"] = _readme(project, npcs, skipped, tarball_name)
+    files["README.md"] = _readme(project, npcs, skipped, shared, tarball_name)
 
     manifest = {
         "export_type": EXPORT_TYPE,

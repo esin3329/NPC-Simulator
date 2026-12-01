@@ -203,7 +203,7 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 | `GET .../npcs/{npc_id}/revisions[/{rev}]` | 리비전 이력 |
 | `POST /api/v2/validate` | `{world_spec, npc_document, max_depth?}`. 저장하지 않고 검사합니다 |
 | `POST /api/v2/projects/{pid}/imports` | v1 번들을 기존 프로젝트에 가져오거나(`?npc_id=`로 이름 지정), v2 프로젝트 번들을 새 ID나 빈 프로젝트에 복원합니다. 기존 프로젝트에 복원하면 이름과 World Spec을 덮어쓰므로 `If-Match`가 필요합니다(`428`/`412`). 응답에 NPC별 readiness와 `failed_npcs`가 담깁니다 |
-| `GET /api/v2/projects/{pid}/exports/unity.zip` | Unity 프로젝트 루트에 풀 zip. `include_runtime=true`면 런타임 tarball을 담고(서버에 패키지가 없으면 `501`), `include_failed=true`면 `FAILED` NPC도 담습니다. `npc_id`가 대소문자만 다르거나 Windows 예약어면 `409`이고, 예전에 저장한 `project_id`가 다른 프로젝트와 대소문자만 달라도 `409`입니다(번들을 내려받아 다른 ID로 복원한 뒤 원래 것을 삭제) |
+| `GET /api/v2/projects/{pid}/exports/unity.zip` | Unity 프로젝트 루트에 풀 zip. `include_runtime=true`면 런타임 tarball을 담고(서버에 패키지가 없으면 `501`), `include_failed=true`면 `FAILED` NPC도 담습니다. `npc_id`가 대소문자만 다르거나 Windows 예약어면 `409`이고, 예전에 저장한 `project_id`가 다른 프로젝트와 대소문자만 달라도 `409`입니다(번들을 내려받아 다른 ID로 복원한 뒤 원래 것을 삭제). zip에 담는 NPC끼리 `loc_key`가 겹치면 키는 바꾸지 않고, 겹치는 NPC를 export의 manifest·리포트·README에서 `NEEDS_REVIEW`로 표시합니다(대시보드의 NPC별 등급은 그대로) |
 | `GET /api/v2/projects/{pid}/bundle` | World Spec과 NPC 최신 리비전, 가져오기 손실 기록을 담은 번들 |
 
 v1 가져오기에서 버린 조건(`import_losses`)은 리비전과 번들에 함께 저장됩니다. 해당 선택지에 조건을 새로 넣거나 그 선택지를 지우기 전까지 검증 결과는 `READY`가 되지 않습니다.
