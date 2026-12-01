@@ -103,7 +103,7 @@ v1 `NpcBlueprint`에서 바뀌는 점:
    - v2: `"nodes": [{"id": "root", ...}, {"id": "node_2", ...}]`, 옵션도 `[{"id": "opt_1", ...}]`
    - 결정: **LLM 출력 스키마와 저장 문서 모두 배열 형식**으로 통일한다. 서버는 `id` 중복을 오류로 처리하고, 내부 계산에서만 dict 인덱스를 만든다.
    - 2차 리서치 결과, 공식 문서는 `additionalProperties`를 지원 목록에 올려 두었다. 1차 때 들은 "동적 키 맵은 거부된다"는 보고와 어긋난다. 그래도 배열을 유지하는 이유:
-     ① 2.5-flash에서 실제로 동작하는지는 실측 전까지 모른다.
+     ① 기본 모델 `gemini-3.5-flash-lite`에서 `generateContent` + `response_schema`가 실제로 동작하는지는 실측(T0) 전까지 모른다.
      ② `maxItems`/`minItems`는 강제되므로 노드·옵션 수 상한을 스키마로 걸 수 있다.
      ③ 순서가 보존되어 편집 연산과 diff가 `id` 기준으로 단순해진다.
      ④ 옵션과 노드가 같은 표현 방식(배열 + `id`)을 쓴다.
@@ -272,9 +272,20 @@ LLM이 만든 C#은 v2에 존재하지 않는다. 그래서 self-healing 루프(
 
 원칙: **LLM 출력은 연산 목록이나 잠긴 영역 밖만 채운 부분 문서로 받는다.** 서버가 적용한 다음 검증한다. 잠긴 ID를 건드리거나 범위를 벗어나면 그 출력은 거부하고 재시도한다. 각 scope마다 전용 `response_schema`를 둔다(배열 형식이라 가능, 1.3의 5-1).
 
-**모델 배정과 비용** `[R-4]` (가격은 1M 토큰당 입력/출력, 제3자 집계, 확인 필요)
-- `full`, `subtree`: Gemini 2.5 Flash($0.30 / $2.50). 구조 생성 품질이 중요하다.
-- `node_text`, `tone`, `ambient_lines`: Flash-Lite(약 $0.10 / $0.40)를 기본으로 하고, 품질이 떨어지면 Flash로 올린다. 모델은 설정값으로 바꿀 수 있게 한다.
+**모델과 비용** `[R-4]` (2026-12-01 갱신)
+- **기본 모델: `gemini-3.5-flash-lite`** (사용자 승인, 코드 반영 `claude/v2-phase1` `80a79b1`).
+  - 공식 지원 중단 페이지(ai.google.dev/gemini-api/docs/deprecations)에 따르면 `gemini-2.5-flash`는 2026-12-01부터 `gemini-3.5-flash-lite`로 라우팅된다.
+  - 요금은 1M 토큰당 입력 $0.30 / 출력 $2.50이다. **출력 요금에 thinking 토큰이 포함된다.**
+- **temperature를 넣지 않는다**(사용자 승인). 문서상 이 모델은 `temperature`, `top_p`, `top_k`를 무시한다(실제 호출로는 미검증). 출력의 일관성은 샘플링 파라미터가 아니라 `response_schema` + 서버 검증 + 결정적 정규화(1.3.2)로 확보한다.
+- **비용 측정:** T0과 T13은 응답 사용량 메타데이터에서 입력, 출력, thinking 토큰을 **따로** 기록한다. D4(요금제) 판단에 쓰는 생성 1회 비용은 thinking을 포함한 값으로 계산한다.
+- **scope별 모델 배정은 T0 이후 결정한다(미정).**
+  - 이전 초안은 `full`/`subtree`에 상위 모델, 나머지에 Lite 모델을 배정했다. 이 배정은 기본 모델 변경으로 의미가 달라져서 **보류**한다.
+  - 지금은 모든 scope가 기본 모델을 쓴다.
+  - 상위 모델을 쓸지, 쓴다면 어느 scope에 쓸지는 T0(형태·검증 통과율)과 T13(품질·비용) 결과를 보고 정한다.
+  - 모델 이름은 설정값으로 두고, scope별로 바꿀 수 있는 구조는 유지한다.
+- **알려진 제약(문서상, 호출 미검증):**
+  - 2.5 계열은 사용 이력이 없는 계정에서 접근이 제한될 수 있다.
+  - 3.5 계열에서 `generateContent` + `response_schema` 조합이 지원되는지는 아직 확인하지 못했다(T0의 첫 번째 확인 항목).
 - 1단계에서 생성 1회의 평균 입력·출력 토큰을 기록해 실제 단가를 계산한다(완료 기준에 포함).
 
 ### 2.4 검증 (결정적, 매 리비전)
@@ -647,7 +658,8 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 
 | 항목 | 막는 작업 | 방법 |
 |---|---|---|
-| 2.5-flash / flash-lite가 배열 스키마(중첩 4단계, enum, minItems/maxItems)를 받는지 | 1단계 T2 | 6절 T0 실측 |
+| 기본 모델 `gemini-3.5-flash-lite`가 `generateContent` + `response_schema`(배열, 중첩 4단계, enum, minItems/maxItems)를 받는지. temperature 없이 출력이 안정적인지 | 1단계 T2 | 6절 T0 실측 |
+| scope별 모델 배정(상위 모델 사용 여부) | 2단계 `/regenerations` | T0, T13 결과로 결정 |
 | Yarn 커스텀 커맨드 선언 방식 | 2단계 Yarn 어댑터 | Unity 문서 "Creating Commands and Functions" 확인 |
 | ysc 최신 동작, 라이선스, 이미지 크기, 직접 넣은 `#line` 허용 여부 | 2단계 Yarn CI | ysc로 샘플 컴파일 |
 | Unity CI 라이선스(game-ci는 Unity 라이선스 secret 필요) | 1단계 T11 | **사용자 조치 필요:** Unity Personal 라이선스 파일이나 계정을 GitHub secret으로 등록 |
@@ -663,7 +675,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 
 | ID | 작업 | 파일 (신규 ★) | 선행 | 완료 기준 |
 |---|---|---|---|---|
-| **T0** | Gemini 배열 스키마 실측 PoC | ★`scripts/poc_gemini_schema.py`, ★`docs/poc/gemini-schema.md` | 없음 | 2.5-flash와 flash-lite 각각에 v2 스키마(중첩 4단계, World Spec enum)로 20회 호출한다. 400 INVALID_ARGUMENT 비율, 파싱 실패율, 서버 검증 통과율, 평균 토큰을 표로 기록한다. 실패하면 단순화한 스키마 대안과 결과도 기록한다 |
+| **T0** | Gemini 배열 스키마 실측 PoC | ★`scripts/poc_gemini_schema.py`, ★`docs/poc/gemini-schema.md` | 없음(사용자 Gemini 키) | v2 스키마(중첩 4단계, World Spec enum)로 호출한다. **본 모델 `gemini-3.5-flash-lite` 32회 + 비교 모델 `gemini-2.5-flash-lite` 6회 = 38회, 상한 40회**(스크립트 구성, `80a79b1`). temperature는 보내지 않는다.<br>기록 항목: `response_schema` 수용 여부(400 INVALID_ARGUMENT 비율), 파싱 실패율, 서버 검증 통과율, 평균 입력·출력·**thinking** 토큰, 지연 시간, 호출당 비용 추정.<br>비교 모델이 접근 제한(사용 이력 없음)으로 실패하면 T0 실패로 치지 않고 사유만 기록한다. 본 모델이 스키마를 거부하면 단순화한 스키마 대안과 결과를 기록한다. 결과에는 scope별 모델 배정 제안을 포함한다 |
 | **T1** | v2 문서 모델 | ★`npcdoc/models.py` (WorldSpec, NpcDocument, Node, Option, Condition, Effect, `schema_version`) | 없음 | Pydantic 모델의 길이 제한은 기존 `schemas.py`의 `max_length` 값을 이어받는다. `id` 중복, 선언되지 않은 상태·변수·액션, 액션별 필수 필드 누락을 거부한다. 단위 테스트에 정상 3건, 오류 10건 이상 |
 | **T1b** | Gemini `response_schema` 생성기 | ★`npcdoc/gemini_schema.py` | T1 | World Spec을 받아 enum이 채워진 스키마 dict를 만든다. 무시되는 키워드(`minLength` 등)와 `anyOf`가 없다는 것을 테스트로 확인한다. 중첩 깊이 4 이하 |
 | **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다. 생성 직후 `normalize_state_transitions`(1.3.2)를 적용하고 보정 건수를 metrics에 기록한다 |
@@ -743,9 +755,10 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | R-1 | Yarn: 옵션 조건 `-> 텍스트 <<if $x>>`, `<<once>>` 확인. `#line` 태그는 고유해야 하고 없으면 자동 부여(리서치 권고: 컴파일러에 맡김. 설계는 재export 안정성 때문에 결정적 태그를 직접 넣기로 함, 3.2). 최신 Core v3.3.x, Unity/Godot용 v3.2 | 확인됨 |
 | R-1 | ysc CLI가 `.yarnc`와 Lines/Metadata CSV를 만듦(공식 README). 최신 동작, 라이선스, 이미지 크기, 커스텀 커맨드 선언 문서 | 일부 확인, 나머지 미확인 |
 | R-3 | Docker + UnityEngine 스텁 + Roslyn 헤드리스 컴파일 | 1·2차 모두 근거를 찾지 못함(netstandard 참조 세트를 명시해야 할 가능성). **보류** |
-| R-4 | (1차) 동적 키 맵(dditionalProperties)은 거부된다는 보고 → (2차) 공식 문서는 dditionalProperties를 지원 목록에 올림. 2.5-flash 실제 동작은 실측 필요(T0) | 상충, 실측 필요 |
+| R-4 | (1차) 동적 키 맵(`additionalProperties`)은 거부된다는 보고 → (2차) 공식 문서는 `additionalProperties`를 지원 목록에 올림. 기본 모델(`gemini-3.5-flash-lite`)에서 실제로 어떻게 동작하는지는 실측 필요(T0) | 상충, 실측 필요 |
 | R-4 | 공식 지원: enum, minItems/maxItems(강제), additionalProperties, anyOf, $ref/$defs, prefixItems, minimum/maximum. 무시: minLength/maxLength, min/maxProperties, uniqueItems, contains. 깊은 중첩은 400 INVALID_ARGUMENT(상한 미공개). anyOf는 복잡도가 곱해짐. propertyOrdering 키워드는 미확인(정의 순서는 유지된다고 함) | 공식 페이지 요약본으로 확인(원문 전체는 미확인) |
-| R-4 | 가격(1M 토큰당 입력/출력): 2.5 Flash $0.30 / $2.50, Flash-Lite 약 $0.10 / $0.40 | 제3자 집계 |
+| R-4 | (옛 정보) 가격(1M 토큰당 입력/출력): 2.5 Flash $0.30 / $2.50, Flash-Lite 약 $0.10 / $0.40 | 제3자 집계. 아래 행으로 대체 |
+| R-4 | 2026-12-01부터 `gemini-2.5-flash`는 `gemini-3.5-flash-lite`로 라우팅되고 그 요금($0.30 / $2.50 per 1M, 출력에 thinking 토큰 포함)이 적용된다. temperature, top_p, top_k는 무시된다. 2.5 계열은 사용 이력이 없는 계정에서 접근이 제한될 수 있다. 3.5에서 `generateContent` + `response_schema` 지원 여부는 미확인 | 공식 지원 중단 페이지(메인 세션 확인). 실제 호출로는 미검증(T0) |
 | R-5 | 기존 도구(Dialog Generate AI, LoreCraft, NPCPilot, Inworld, Convai 등)는 텍스트 생성이나 런타임 대화 중 한쪽에 치우쳐 있다. 컨셉부터 검증, Yarn·데이터 export까지 한 흐름으로 묶은 도구는 검색에서 보이지 않았다 | 단정은 아님 |
 
 **제품 포지셔닝 (R-5 반영):** v2의 차별점은 생성 품질 자체보다 **"생성 → 결정적 검증 → 부분 편집 → 엔진에 바로 반영"으로 이어지는 반복 워크플로**에 있다. 그래서 로드맵 우선순위는 이 흐름을 끝까지 잇는 기능(검증기, export, 편집 API)을 생성 품질 개선보다 앞에 둔다. 런타임 대화(Inworld, Convai 방식)는 범위 밖이다. 출시하는 게임에 LLM 호출이 들어가지 않는다는 점을 비용과 심사 측면의 장점으로 내세운다.
