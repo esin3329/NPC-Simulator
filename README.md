@@ -12,7 +12,7 @@ NPC 제작은 기획 문서, 대화 트리, 런타임 코드, QA 검증이 분�
 
 ## 주요 기능
 
-- Gemini 기반 NPC design agent (기본 모델 Gemini 2.5 Flash, 환경 변수로 변경 가능)
+- Gemini 기반 NPC design agent (기본 모델 Gemini 3.5 Flash-Lite, 환경 변수로 변경 가능)
 - Gemini 호출 timeout과 일시 오류 자동 재시도
 - Unity C# FSM controller를 생성하는 developer agent
 - blueprint 상태·노드 연결·도달성·순환·요청 깊이를 검증하는 QA agent
@@ -80,7 +80,7 @@ curl http://127.0.0.1:8000/api/v1/health
 ```bash
 GEMINI_API_KEY=optional_demo_key
 GOOGLE_API_KEY=optional_demo_key
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_TIMEOUT_SECONDS=120 # 호출 1회당 timeout(초). 최소 10
 GEMINI_MAX_RETRIES=2       # 첫 호출 뒤 추가 재시도 횟수. 0이면 재시도 안 함
 SYNC_GENERATION_DEADLINE_SECONDS=240 # 동기 /generate 전체 시간 제한(초). 0이면 제한 없음
@@ -98,6 +98,8 @@ MAX_RETAINED_JOBS=100
 # Generate once: python -c "import secrets; print(secrets.token_hex(32))"
 CORS_ORIGINS=*
 ```
+
+기본 모델은 `gemini-3.5-flash-lite`입니다. Google의 [지원 중단 안내](https://ai.google.dev/gemini-api/docs/deprecations)에 따르면 2026-12-01부터 `gemini-2.5-flash` 요청은 이 모델로 연결됩니다. 기존 `.env`에 `GEMINI_MODEL=gemini-2.5-flash`가 남아 있다면 바꾸세요. 새 모델에서는 `temperature`가 무시되므로 에이전트는 이 값을 보내지 않습니다. 이 모델의 실제 API 호출과 생성 품질은 아직 검증하지 않았습니다.
 
 `MAX_ACTIVE_JOBS`는 동기 API와 비동기 job을 합친 프로세스별 동시 생성 상한입니다. `MAX_GENERATIONS_PER_HOUR`는 서명된 브라우저 세션당 시간당 생성 상한이며, `MAX_REQUEST_BODY_BYTES`는 API 본문 크기 상한입니다. Cloud Run 인스턴스별 메모리 제한이므로 전체 서비스의 절대 비용 한도는 아닙니다. 쿠키를 지우면 새 세션이 발급되므로 인증 계정 기반 과금 제한으로 간주하면 안 됩니다.
 
@@ -236,7 +238,7 @@ NPC Simulator는 소규모 게임 제작팀이 NPC 콘텐츠 제작과 검증을
 
 ## Gemini/Google Cloud 사용 지점
 
-- Gemini 2.5 Flash: NPC blueprint 생성, Unity C# 코드 생성, self-healing, 보너스 대사 생성
+- Gemini 3.5 Flash-Lite(기본값): NPC blueprint 생성, Unity C# 코드 생성, self-healing, 보너스 대사 생성
 - FastAPI on Google Cloud Run: 서버리스 API 및 대시보드 호스팅
 - Google Secret Manager 권장: Gemini API 키 관리
 - Artifact Registry 권장: Cloud Run 배포용 컨테이너 이미지 저장

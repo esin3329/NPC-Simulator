@@ -28,7 +28,6 @@ def run_developer_agent(blueprint_json_str: str, api_key: str | None = None) -> 
         prompt,
         types.GenerateContentConfig(
             system_instruction=system_instruction,
-            temperature=0.1,
         ),
         api_key=api_key,
     )

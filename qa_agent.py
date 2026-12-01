@@ -368,7 +368,6 @@ def run_self_healing_agent(
         prompt,
         types.GenerateContentConfig(
             system_instruction=system_instruction,
-            temperature=0.1,
         ),
         api_key=api_key,
     )

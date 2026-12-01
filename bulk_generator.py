@@ -13,7 +13,6 @@ def run_bulk_generator(blueprint_json_str: str, count: int = 5, api_key: str | N
         types.GenerateContentConfig(
             system_instruction=system_instruction,
             response_mime_type="application/json",
-            temperature=0.7,
         ),
         api_key=api_key,
     )

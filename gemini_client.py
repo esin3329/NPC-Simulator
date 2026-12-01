@@ -29,7 +29,7 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger("npc_simulator")
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 # google-genai 3.x defaults to v1, which lacks some preview models and "-latest" aliases.
 # The app was built against v1beta, so keep it unless the operator chooses otherwise.
 DEFAULT_API_VERSION = "v1beta"
