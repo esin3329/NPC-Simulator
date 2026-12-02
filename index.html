@@ -45,6 +45,9 @@
       pre { white-space: pre-wrap; overflow-wrap: anywhere; }
       .glass { background: linear-gradient(180deg, rgba(17, 23, 37, 0.96), rgba(13, 17, 29, 0.94)); }
       .app-tab-panel[hidden], .asset-panel[hidden] { display: none; }
+      /* Layout classes would otherwise override the hidden attribute. */
+      #v1App[hidden], #v2App[hidden], #v2App [hidden] { display: none !important; }
+      #v2Dialog::backdrop { background: rgba(0, 0, 0, 0.7); }
       @media (max-width: 767px) {
         .asset-panel { display: none; }
         #assetDetails[open] ~ .asset-panel:not([hidden]) { display: block; }
@@ -61,8 +64,15 @@
     </style>
   </head>
   <body class="min-h-screen text-slate-100 antialiased">
-    <main class="mx-auto grid min-h-screen max-w-[1500px] gap-4 px-3 py-3 sm:px-4 lg:grid-cols-[400px_minmax(0,1fr)] lg:px-6 lg:py-6">
+    <nav aria-label="대시보드 선택" class="mx-auto flex max-w-[1500px] gap-2 px-3 pt-3 sm:px-4 lg:px-6">
+      <button type="button" data-dashboard="v1" aria-pressed="true">NPC 생성 (v1)</button>
+      <button type="button" data-dashboard="v2" aria-pressed="false">NPC 프로젝트 (v2)</button>
+    </nav>
+    <main id="v1App" class="mx-auto grid min-h-screen max-w-[1500px] gap-4 px-3 py-3 sm:px-4 lg:grid-cols-[400px_minmax(0,1fr)] lg:px-6 lg:py-6">
       <p id="appStatus" class="col-span-full rounded-md border border-line bg-void/75 px-4 py-3 text-sm text-slate-300" role="status" aria-live="polite" aria-atomic="true">백엔드 연결을 확인하는 중입니다.</p>
+      <p id="storageBanner" role="status" class="rounded-md border border-amber/40 bg-amber/10 px-4 py-3 text-sm text-amber lg:col-span-2" hidden>
+        이 서버는 작업을 보관하지 않습니다. 번들을 내려받으세요.
+      </p>
       <aside class="glass flex flex-col rounded-lg border border-line shadow-deck">
         <header class="border-b border-line px-5 py-5">
           <div class="flex items-center justify-between gap-3">
@@ -323,6 +333,27 @@
         </article>
       </section>
     </main>
+
+    <section id="v2App" aria-labelledby="v2Title" class="mx-auto grid max-w-[1100px] gap-4 px-3 py-3 sm:px-4 lg:px-6" hidden>
+      <p id="v2Banner" role="status" class="rounded-md border border-amber/40 bg-amber/10 px-4 py-3 text-sm text-amber" hidden>
+        이 서버는 작업을 보관하지 않습니다. 번들을 내려받으세요.
+      </p>
+      <h1 id="v2Title" class="text-2xl font-bold text-white">NPC 프로젝트 (v2)</h1>
+      <p class="text-sm text-slate-400">NPC를 데이터 문서로 관리합니다. 작업은 이 브라우저 세션에만 보입니다. 새 NPC 생성은 아직 여기에서 할 수 없습니다.</p>
+      <p id="v2Alert" role="alert" class="rounded-md border border-rose/50 bg-rose/10 px-4 py-3 text-sm text-rose" hidden></p>
+      <p id="v2Status" role="status" aria-live="polite" class="min-h-5 text-sm text-cyan"></p>
+      <div id="v2Content" class="grid gap-4"></div>
+      <dialog id="v2Dialog" aria-labelledby="v2DialogTitle" aria-describedby="v2DialogText" class="w-[min(32rem,92vw)] rounded-lg border border-line bg-panel p-5 text-slate-100">
+        <h2 id="v2DialogTitle" class="text-lg font-semibold"></h2>
+        <p id="v2DialogText" class="mt-2 text-sm leading-6 text-slate-300"></p>
+        <p id="v2DialogNote" role="status" class="mt-2 min-h-5 text-sm text-cyan"></p>
+        <div class="mt-4 flex flex-wrap justify-end gap-2">
+          <button type="button" id="v2DialogBundle" class="rounded-md border border-acid/50 bg-acid/10 px-3 py-2 text-sm font-semibold text-acid">먼저 번들 내려받기</button>
+          <button type="button" id="v2DialogCancel" class="rounded-md border border-line bg-panelSoft px-3 py-2 text-sm">취소</button>
+          <button type="button" id="v2DialogConfirm" class="rounded-md border border-rose/70 bg-rose px-3 py-2 text-sm font-bold text-white">삭제</button>
+        </div>
+      </dialog>
+    </section>
 
     <script>
       const $ = (id) => document.getElementById(id);
@@ -679,6 +710,7 @@
           const payload = await readApiResponse(response);
           if (sequence !== healthSequence) return;
           serverPersistsGenerations = payload.config?.persist_generations !== false;
+          $("storageBanner").hidden = payload.v2_storage !== "memory";
           const canUpdateStatus = statusSequence === appStatusSequence && !generationActive;
           if (payload.status === "ok") {
             if (canUpdateStatus) setAppStatus("백엔드와 Gemini 설정이 준비되었습니다.", "success");
@@ -1073,6 +1105,594 @@
       // History rendering depends on persist_generations from /health, so load it first.
       checkBackendHealth().finally(loadHistory);
       lucide.createIcons();
+    </script>
+    <script>
+      // v2 project screens. Everything from the server or a file is inserted as text, never as HTML.
+      (() => {
+        const base = window.location.protocol === "file:" ? "http://127.0.0.1:8000" : window.location.origin;
+        const byId = (id) => document.getElementById(id);
+        const content = byId("v2Content");
+        const dialog = byId("v2Dialog");
+        let view = 0; // grows on every screen change, so that late responses are ignored
+        let opened = false;
+
+        const STYLE = {
+          card: "glass grid gap-3 rounded-lg border border-line p-4",
+          button: "rounded-md border border-line bg-panelSoft px-3 py-2 text-sm text-slate-100 hover:border-cyan focus:outline-none focus:ring-2 focus:ring-cyan disabled:opacity-50",
+          primary: "rounded-md border border-cyan/60 bg-cyan/15 px-3 py-2 text-sm font-semibold text-white focus:outline-none focus:ring-2 focus:ring-cyan disabled:opacity-50",
+          danger: "rounded-md border border-rose/60 bg-rose/10 px-3 py-2 text-sm font-semibold text-rose focus:outline-none focus:ring-2 focus:ring-rose",
+          link: "text-left text-sm font-semibold text-cyan underline underline-offset-2 focus:outline-none focus:ring-2 focus:ring-cyan",
+          input: "w-full rounded-md border border-line bg-void/90 px-3 py-2 text-sm text-slate-100 focus:border-cyan focus:outline-none focus:ring-2 focus:ring-cyan/40",
+          muted: "text-xs text-slate-400",
+        };
+        const BADGES = {
+          READY: "border-acid/50 bg-acid/10 text-acid",
+          NEEDS_REVIEW: "border-amber/50 bg-amber/10 text-amber",
+          FAILED: "border-rose/50 bg-rose/10 text-rose",
+        };
+
+        function el(tag, attributes = {}, ...children) {
+          const node = document.createElement(tag);
+          for (const [name, value] of Object.entries(attributes)) {
+            if (value === null || value === undefined || value === false) continue;
+            if (name === "class") node.className = value;
+            else if (name.startsWith("on")) node.addEventListener(name.slice(2), value);
+            else if (name === "value") node.value = value;
+            else node.setAttribute(name, value === true ? "" : String(value));
+          }
+          for (const child of children.flat()) {
+            if (child !== null && child !== undefined && child !== false) node.append(child);
+          }
+          return node;
+        }
+        const button = (label, onclick, style = "button", extra = {}) =>
+          el("button", { type: "button", class: STYLE[style], onclick, ...extra }, label);
+        const card = (title, ...children) =>
+          el("section", { class: STYLE.card }, el("h2", { class: "text-lg font-semibold text-white" }, title), ...children);
+        const field = (label, control, hint) =>
+          el("label", { class: "grid gap-1 text-sm text-slate-200" }, label, control, hint || null);
+        const badge = (readiness) =>
+          el("span", { class: `rounded border px-2 py-0.5 text-xs font-semibold ${BADGES[readiness] || "border-line text-slate-400"}` }, readiness || "확인 전");
+        const list = (items, render, empty) =>
+          items.length ? el("ul", { class: "grid gap-2" }, items.map((item) => el("li", {}, render(item)))) : el("p", { class: STYLE.muted }, empty);
+
+        // --- messages and requests -------------------------------------------------------
+
+        function say(message) { byId("v2Status").textContent = message || ""; }
+        function fail(message) {
+          const alert = byId("v2Alert");
+          alert.textContent = message || "";
+          alert.hidden = !message;
+        }
+
+        class ApiError extends Error {
+          constructor(status, message, detail, retryAfter) {
+            super(message);
+            this.status = status;
+            this.detail = detail;
+            this.retryAfter = retryAfter;
+          }
+        }
+
+        function describeDetail(detail) {
+          if (Array.isArray(detail)) return detail.map((item) => `${(item.loc || []).join(".")}: ${item.msg}`).join("; ");
+          if (detail && typeof detail === "object") return detail.message || JSON.stringify(detail);
+          return detail || "";
+        }
+
+        function humanMessage(status, detail, retryAfter) {
+          const text = describeDetail(detail);
+          const seconds = Number(retryAfter);
+          const wait = !retryAfter ? "잠시 후" : seconds >= 120 ? `약 ${Math.ceil(seconds / 60)}분 후` : `${retryAfter}초 후`;
+          const messages = {
+            404: "찾을 수 없습니다. 삭제되었거나, 다른 브라우저 세션의 데이터이거나, 메모리 모드에서 만료되었을 수 있습니다.",
+            409: `이미 있거나 개수 한도에 걸렸습니다. ${text}`,
+            412: "다른 곳에서 먼저 바뀌었습니다. 다시 불러온 뒤 변경을 적용하세요.",
+            413: detail && detail.reason === "owner_quota" ? text : `보낸 내용이 너무 큽니다. ${text}`,
+            422: `입력을 확인하세요. ${text}`,
+            428: "이미 있는 프로젝트를 덮어쓰는 요청입니다. 다른 프로젝트 ID를 쓰세요.",
+            429: `요청이 너무 많습니다. ${wait} 다시 시도하세요.`,
+            501: `이 서버에서는 할 수 없습니다. ${text}`,
+            503: `서버가 바쁘거나 저장 공간이 부족합니다. ${wait} 다시 시도하세요. ${text}`,
+          };
+          return messages[status] || `서버 오류가 발생했습니다 (HTTP ${status}). ${text}`;
+        }
+
+        // The server lets one session compute one thing at a time, so requests that may
+        // compute (writes, exports and NPC reads) are sent one after another. Without this
+        // the dashboard's own export preview would make its other requests answer 503.
+        let computing = Promise.resolve();
+        const mayCompute = (method, path) =>
+          method !== "GET" || /\/exports\/|\/npcs\/[^/?]+(\/revisions\/[^/?]+)?$/.test(path);
+
+        function request(method, path, options) {
+          if (!mayCompute(method, path)) return send(method, path, options);
+          const turn = computing.then(() => send(method, path, options));
+          computing = turn.catch(() => {});
+          return turn;
+        }
+
+        async function send(method, path, { body, headers = {} } = {}) {
+          let response;
+          try {
+            response = await fetch(`${base}/api/v2${path}`, {
+              method,
+              credentials: "same-origin",
+              headers: body === undefined ? headers : { "Content-Type": "application/json", ...headers },
+              body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+            });
+          } catch {
+            throw new ApiError(0, "서버에 연결할 수 없습니다.");
+          }
+          if (response.ok) return response;
+          const payload = await response.json().catch(() => null);
+          const retryAfter = response.headers.get("retry-after");
+          throw new ApiError(response.status, humanMessage(response.status, payload?.detail, retryAfter), payload?.detail, retryAfter);
+        }
+        const getJson = async (method, path, options) => (await request(method, path, options)).json();
+
+        // Reading a report that is not cached yet can find the CPU busy; wait as told and retry.
+        async function getWithRetry(path, attempts = 4) {
+          for (let attempt = 1; ; attempt += 1) {
+            try {
+              return await getJson("GET", path);
+            } catch (error) {
+              if (error.status !== 503 || attempt >= attempts) throw error;
+              await new Promise((resolve) => setTimeout(resolve, 1000 * (Number(error.retryAfter) || 2)));
+            }
+          }
+        }
+
+        // Runs a user action: one at a time per button, with errors shown in the alert area.
+        async function act(trigger, action) {
+          fail("");
+          if (trigger) trigger.disabled = true;
+          try {
+            await action();
+          } catch (error) {
+            say("");
+            fail(error.message);
+          } finally {
+            if (trigger) trigger.disabled = false;
+          }
+        }
+
+        function saveBlob(blob, fileName) {
+          const url = URL.createObjectURL(blob);
+          const link = el("a", { href: url, download: fileName });
+          document.body.append(link);
+          link.click();
+          link.remove();
+          URL.revokeObjectURL(url);
+        }
+
+        async function download(path, fallbackName) {
+          const response = await request("GET", path);
+          const named = /filename="([^"]+)"/.exec(response.headers.get("content-disposition") || "");
+          const fileName = named ? named[1] : fallbackName;
+          saveBlob(await response.blob(), fileName);
+          return fileName;
+        }
+
+        async function readJsonFile(input) {
+          const file = input.files[0];
+          if (!file) throw new ApiError(0, "JSON 파일을 먼저 고르세요.");
+          try {
+            return JSON.parse((await file.text()).replace(/^﻿/, ""));
+          } catch {
+            throw new ApiError(0, "파일이 올바른 JSON이 아닙니다.");
+          }
+        }
+
+        function parseSpec(text) {
+          let spec;
+          try {
+            spec = JSON.parse(text);
+          } catch (error) {
+            throw new ApiError(0, `World Spec이 올바른 JSON이 아닙니다. ${error.message}`);
+          }
+          if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new ApiError(0, "World Spec은 JSON 객체여야 합니다.");
+          return spec;
+        }
+
+        function projectIdProblem(id) {
+          if (!id) return "";
+          if (!/^[A-Za-z0-9_]+$/.test(id)) return "영문, 숫자, 밑줄(_)만 쓸 수 있습니다.";
+          if (id.length > 48) return `48자까지 쓸 수 있습니다. 지금 ${id.length}자입니다.`;
+          if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id)) return "Windows 예약어는 쓸 수 없습니다.";
+          return "";
+        }
+
+        function projectIdInput(attributes) {
+          const hint = el("span", { id: `${attributes.id}Hint`, class: "text-xs text-amber", role: "status" });
+          const input = el("input", { class: STYLE.input, autocomplete: "off", spellcheck: "false", "aria-describedby": hint.id, ...attributes });
+          const check = () => {
+            const problem = projectIdProblem(input.value.trim());
+            hint.textContent = problem;
+            input.setAttribute("aria-invalid", String(Boolean(problem)));
+            return problem;
+          };
+          input.addEventListener("input", check);
+          return { input, hint, check };
+        }
+
+        // --- screens ---------------------------------------------------------------------
+
+        function startScreen(heading, ...nodes) {
+          view += 1;
+          fail("");
+          const title = el("h2", { class: "text-xl font-semibold text-white", tabindex: "-1" }, heading);
+          content.replaceChildren(title, ...nodes);
+          return { token: view, title };
+        }
+        const stale = (token) => token !== view;
+
+        async function showProjects(message) {
+          const listArea = el("div", {}, el("p", { class: STYLE.muted }, "불러오는 중입니다."));
+          const { token, title } = startScreen("프로젝트", card("내 프로젝트", listArea), createCard(), restoreCard());
+          say(message);
+          if (opened) title.focus();
+          await act(null, async () => {
+            const { projects } = await getJson("GET", "/projects");
+            if (stale(token)) return;
+            listArea.replaceChildren(list(projects, (project) => el("div", { class: "flex flex-wrap items-center gap-3" },
+              button(project.name, () => showProject(project.project_id), "link"),
+              el("span", { class: STYLE.muted }, `${project.project_id} · World Spec ${project.world_spec_revision}`)),
+              "아직 프로젝트가 없습니다."));
+          });
+        }
+
+        function createCard() {
+          const name = el("input", { class: STYLE.input, id: "v2NewName", required: true, maxlength: "200" });
+          const id = projectIdInput({ id: "v2NewId", placeholder: "비워 두면 JSON의 project_id, 없으면 서버가 정합니다" });
+          const spec = el("textarea", { class: `${STYLE.input} min-h-40 font-mono`, id: "v2NewSpec", spellcheck: "false" });
+          spec.value = JSON.stringify({ states: ["Idle", "Guarded", "Trusting"], variables: [], factions: [], actions: [] }, null, 2);
+          const submit = el("button", { type: "submit", class: STYLE.primary }, "프로젝트 만들기");
+          const form = el("form", { class: "grid gap-3" }, field("이름", name),
+            field("project_id (선택, 최대 48자)", id.input, id.hint), field("World Spec (JSON)", spec), submit);
+          form.addEventListener("submit", (event) => {
+            event.preventDefault();
+            act(submit, async () => {
+              if (!name.value.trim()) throw new ApiError(0, "프로젝트 이름을 입력하세요.");
+              const problem = id.check();
+              if (problem) throw new ApiError(0, `project_id: ${problem}`);
+              const worldSpec = parseSpec(spec.value);
+              const chosen = id.input.value.trim();
+              if (chosen && "project_id" in worldSpec && worldSpec.project_id !== chosen) {
+                throw new ApiError(0, "project_id 칸과 World Spec JSON의 project_id가 다릅니다. 같게 맞추거나 한쪽을 지우세요.");
+              }
+              let created;
+              try {
+                created = await getJson("POST", "/projects", { body: { name: name.value, world_spec: chosen ? { ...worldSpec, project_id: chosen } : worldSpec } });
+              } catch (error) {
+                // The project count limit also answers 409 and keeps its own text.
+                const taken = error.status === 409 && /^project '(.+)' already exists$/.exec(describeDetail(error.detail));
+                if (taken) throw new ApiError(409, `'${taken[1]}'는 이미 있는 프로젝트 ID입니다. 다른 ID를 쓰세요. 아무것도 바꾸지 않았습니다.`);
+                throw error;
+              }
+              await showProject(created.project_id, "프로젝트를 만들었습니다.");
+            });
+          });
+          return card("새 프로젝트", form);
+        }
+
+        function restoreCard() {
+          const file = el("input", { class: STYLE.input, type: "file", accept: "application/json,.json", id: "v2RestoreFile" });
+          const id = projectIdInput({ id: "v2RestoreId", placeholder: "새 프로젝트 ID" });
+          const result = el("div", { class: "grid gap-2" });
+          file.addEventListener("change", () => act(null, async () => {
+            const bundle = await readJsonFile(file);
+            id.input.value = bundle?.world_spec?.project_id || "";
+            id.check();
+          }));
+          const restore = button("새 프로젝트로 복원", () => act(restore, async () => {
+            const bundle = await readJsonFile(file);
+            if (bundle?.bundle_type !== "npcsim.project") throw new ApiError(0, "v2 프로젝트 번들이 아닙니다. v1 파일은 프로젝트 안의 'v1 가져오기'를 쓰세요.");
+            const target = id.input.value.trim();
+            if (!target) throw new ApiError(0, "새 프로젝트 ID를 입력하세요.");
+            if (id.check()) throw new ApiError(0, `project_id: ${id.check()}`);
+            let restored;
+            try {
+              restored = await getJson("POST", `/projects/${encodeURIComponent(target)}/imports`, { body: bundle });
+            } catch (error) {
+              // An existing id is refused; the count limits also answer 409 and keep their own text.
+              if (error.status === 428 || /already has NPCs/.test(describeDetail(error.detail))) {
+                throw new ApiError(error.status, `'${target}'는 이미 있는 프로젝트 ID입니다. 다른 ID를 쓰세요. 아무것도 바꾸지 않았습니다.`);
+              }
+              throw error;
+            }
+            const projectId = restored.project.project_id;
+            const pending = restored.npcs.filter((npc) => npc.production_readiness !== "READY");
+            say(`복원했습니다. NPC ${restored.npcs.length}개 중 ${restored.needs_attention_count}개 확인 필요.`);
+            result.replaceChildren(
+              el("p", { class: "text-sm font-semibold text-white" }, `${restored.needs_attention_count}개 NPC 확인 필요`),
+              list(pending, (npc) => el("div", { class: "flex flex-wrap items-center gap-2" },
+                button(npc.npc_id, () => showNpc(projectId, npc.npc_id), "link"), badge(npc.production_readiness)), "모든 NPC가 READY입니다."),
+              restored.warnings.length ? list(restored.warnings, (warning) => el("span", { class: "text-sm text-amber" }, warning), "") : null,
+              button("복원한 프로젝트 열기", () => showProject(projectId), "primary"),
+            );
+          }), "primary");
+          return card("번들에서 복원", field("프로젝트 번들 파일", file),
+            field("project_id (최대 48자)", id.input, id.hint), restore, result);
+        }
+
+        const SECTIONS = [["npcs", "NPC 목록"], ["spec", "World Spec"], ["import", "v1 가져오기"], ["export", "번들과 Unity export"]];
+
+        async function showProject(projectId, message, section = "npcs") {
+          const body = el("div", { class: "grid gap-4" }, el("p", { class: STYLE.muted }, "불러오는 중입니다."));
+          const nav = el("nav", { "aria-label": "프로젝트 화면", class: "flex flex-wrap gap-2" },
+            SECTIONS.map(([key, label]) => button(label, () => showProject(projectId, "", key), key === section ? "primary" : "button",
+              { "aria-current": key === section ? "page" : null })));
+          const { token, title } = startScreen("프로젝트", button("← 프로젝트 목록", () => showProjects(), "link"), nav, body);
+          say(message);
+          title.focus();
+          await act(null, async () => {
+            const project = await getJson("GET", `/projects/${encodeURIComponent(projectId)}`);
+            if (stale(token)) return;
+            title.textContent = `${project.name} (${project.project_id})`;
+            const renderers = { npcs: npcListScreen, spec: specScreen, import: importScreen, export: exportScreen };
+            await renderers[section](project, body, token);
+          });
+        }
+
+        const projectPath = (project) => `/projects/${encodeURIComponent(project.project_id)}`;
+
+        // For the export preview, which has to name every NPC that will be skipped. The list
+        // gives readiness only for cached reports; for the rest (null) the detail is read,
+        // which computes it, one NPC after another.
+        async function loadReadiness(project, npcs, token, onResult) {
+          for (const npc of npcs) if (npc.readiness) onResult(npc, npc.readiness);
+          for (const npc of npcs.filter((item) => !item.readiness)) {
+            if (stale(token)) return;
+            try {
+              const detail = await getWithRetry(`${projectPath(project)}/npcs/${encodeURIComponent(npc.npc_id)}`);
+              if (!stale(token)) onResult(npc, detail.validation.production_readiness);
+            } catch (error) {
+              if (!stale(token)) {
+                onResult(npc, null);
+                fail(`${npc.npc_id}: ${error.message}`);
+              }
+            }
+          }
+        }
+
+        async function npcListScreen(project, body, token) {
+          const { npcs } = await getJson("GET", `${projectPath(project)}/npcs`);
+          if (stale(token)) return;
+          // A null readiness is not computed here: opening the NPC computes it.
+          const rows = list(npcs, (npc) => {
+            return el("div", { class: "flex flex-wrap items-center gap-3 rounded-md border border-line p-3" },
+              button(npc.display_name, () => showNpc(project.project_id, npc.npc_id), "link"),
+              el("span", { class: STYLE.muted }, npc.npc_id), badge(npc.readiness),
+              el("span", { class: STYLE.muted }, `가져오기 손실 ${npc.import_loss_count}건`),
+              el("span", { class: STYLE.muted }, `${npc.revision_id} · ${new Date(npc.latest_revision_at).toLocaleString()}`));
+          }, "아직 NPC가 없습니다. 'v1 가져오기'로 추가할 수 있습니다.");
+          const remove = button("프로젝트 삭제", () => confirmDelete(project, null), "danger");
+          const unknown = npcs.some((npc) => !npc.readiness)
+            ? el("p", { class: STYLE.muted }, "'확인 전'은 아직 검증 결과를 계산하지 않은 NPC입니다. 이름을 눌러 상세를 열면 계산합니다.")
+            : "";
+          body.replaceChildren(card("NPC 목록", rows, unknown), el("div", {}, remove));
+        }
+
+        async function specScreen(project, body, token) {
+          const editor = el("textarea", { class: `${STYLE.input} min-h-96 font-mono`, spellcheck: "false" });
+          let revision;
+          const result = el("div", { class: "grid gap-2" });
+          const fill = (loaded) => {
+            revision = loaded.world_spec_revision;
+            editor.value = JSON.stringify(loaded.world_spec, null, 2);
+          };
+          fill(project);
+          const reload = button("다시 불러오기", () => act(reload, async () => {
+            fill(await getJson("GET", projectPath(project)));
+            result.replaceChildren();
+            say(`World Spec ${revision}을 불러왔습니다.`);
+          }));
+          const save = button("저장", () => act(save, async () => {
+            const spec = parseSpec(editor.value);
+            let saved;
+            try {
+              saved = await getJson("PUT", `${projectPath(project)}/world-spec`, { body: spec, headers: { "If-Match": `"${revision}"` } });
+            } catch (error) {
+              if (error.status === 412) {
+                throw new ApiError(412, `${error.message} 지금 서버의 리비전은 ${error.detail?.latest_revision_id}입니다. 편집한 내용을 복사해 둔 뒤 '다시 불러오기'를 누르세요.`);
+              }
+              throw error;
+            }
+            fill({ world_spec: saved.world_spec, world_spec_revision: saved.revision_id });
+            say(`저장했습니다 (${saved.revision_id}). NPC ${saved.npcs.length}개를 다시 검증했습니다.`);
+            result.replaceChildren(list(saved.npcs, (npc) => el("div", { class: "flex flex-wrap items-center gap-2" },
+              button(npc.npc_id, () => showNpc(project.project_id, npc.npc_id), "link"), badge(npc.production_readiness),
+              el("span", { class: STYLE.muted }, `이슈 ${npc.issue_count}건`)), "NPC가 없습니다."));
+          }), "primary");
+          body.replaceChildren(card("World Spec", field("JSON", editor), el("div", { class: "flex gap-2" }, save, reload), result));
+        }
+
+        function lossList(losses) {
+          return list(losses, (loss) => el("div", { class: "rounded-md border border-amber/40 p-2 text-sm" },
+            el("p", { class: "font-mono text-xs text-slate-300" }, loss.location),
+            el("p", {}, `원래 조건: ${loss.condition}`), el("p", { class: "text-amber" }, `사유: ${loss.reason}`)), "손실이 없습니다.");
+        }
+        const textList = (items, empty) => list(items, (item) => el("span", { class: "text-sm" }, item), empty);
+
+        async function importScreen(project, body) {
+          const file = el("input", { class: STYLE.input, type: "file", accept: "application/json,.json" });
+          const npcId = el("input", { class: STYLE.input, autocomplete: "off", placeholder: "비워 두면 v1의 system_name을 씁니다" });
+          const result = el("div", { class: "grid gap-3" });
+          const submit = button("가져오기", () => act(submit, async () => {
+            const bundle = await readJsonFile(file);
+            if (bundle?.bundle_type === "npcsim.project") throw new ApiError(0, "v2 프로젝트 번들입니다. 프로젝트 목록의 '번들에서 복원'을 쓰세요.");
+            const query = npcId.value.trim() ? `?npc_id=${encodeURIComponent(npcId.value.trim())}` : "";
+            result.replaceChildren();
+            say("변환하는 중입니다.");
+            let imported;
+            try {
+              imported = await getJson("POST", `${projectPath(project)}/imports${query}`, { body: bundle });
+            } catch (error) {
+              const report = error.detail?.report;
+              if (report) result.replaceChildren(el("h3", { class: "font-semibold" }, "저장하지 않은 이유"), textList(report.issues, ""));
+              const duplicate = error.status === 409 && /^NPC '(.+)' already exists$/.exec(describeDetail(error.detail));
+              if (duplicate) {
+                throw new ApiError(409, `'${duplicate[1]}' NPC가 이미 있습니다. 'npc_id (선택)'에 다른 ID를 넣고 다시 가져오세요. 아무것도 바꾸지 않았습니다.`);
+              }
+              throw error;
+            }
+            const conversion = imported.validation.conversion;
+            say(`'${imported.npc_id}'를 가져왔습니다.`);
+            const heading = el("h3", { class: "text-base font-semibold text-white", tabindex: "-1" }, "변환 결과");
+            result.replaceChildren(heading, el("div", { class: "flex items-center gap-2" }, badge(imported.validation.production_readiness),
+              button(`${imported.npc_id} 열기`, () => showNpc(project.project_id, imported.npc_id), "primary")),
+              el("h4", { class: "font-semibold" }, `잃은 게임 로직 (${imported.validation.import_losses.length}건)`), lossList(imported.validation.import_losses),
+              el("h4", { class: "font-semibold" }, "변환 경고"), textList(conversion.warnings, "경고가 없습니다."),
+              el("p", { class: STYLE.muted }, `옮기지 않은 항목: ${conversion.dropped.join(", ") || "없음"}`));
+            heading.focus();
+          }), "primary");
+          body.replaceChildren(card("v1 번들 가져오기", field("v1 full bundle 파일", file), field("npc_id (선택)", npcId), submit, result));
+        }
+
+        async function exportScreen(project, body, token) {
+          const downloadBundle = button("프로젝트 번들 내려받기", () => act(downloadBundle, async () => {
+            say(`${await download(`${projectPath(project)}/bundle`, `${project.project_id}.npcsim.json`)} 저장`);
+          }), "primary");
+          const runtime = el("input", { type: "checkbox", class: "h-4 w-4" });
+          const failed = el("input", { type: "checkbox", class: "h-4 w-4" });
+          const preview = el("div", { class: "grid gap-2", role: "status" }, el("p", { class: STYLE.muted }, "빠질 NPC를 확인하는 중입니다."));
+          const outcome = new Map();
+          const renderPreview = (complete) => {
+            const failing = [...outcome].filter(([, readiness]) => readiness === "FAILED").map(([id]) => id);
+            const text = failed.checked
+              ? `FAILED NPC ${failing.length}개도 포함합니다. Unity에서 임포트 경고나 진행 불가 대화가 생길 수 있습니다.`
+              : `FAILED라서 빠질 NPC: ${failing.length}개`;
+            preview.replaceChildren(el("p", { class: "text-sm font-semibold" }, complete ? text : `${text} (확인 중)`),
+              failing.length ? list(failing, (id) => button(id, () => showNpc(project.project_id, id), "link"), "") : "");
+          };
+          let ready = false;
+          failed.addEventListener("change", () => renderPreview(ready));
+          const start = button("Unity zip 내려받기", () => act(start, async () => {
+            say("zip을 만드는 중입니다.");
+            const query = `?include_runtime=${runtime.checked}&include_failed=${failed.checked}`;
+            try {
+              say(`${await download(`${projectPath(project)}/exports/unity.zip${query}`, "npcsim.zip")} 저장`);
+            } catch (error) {
+              // Here 409 means the ids or paths cannot become files, not "exists" or a limit.
+              if (error.status === 409) throw new ApiError(409, `export할 수 없습니다. ${describeDetail(error.detail)}`);
+              throw error;
+            }
+          }), "primary");
+          const check = (control, label) => el("label", { class: "flex items-center gap-2 text-sm" }, control, label);
+          body.replaceChildren(card("번들", el("p", { class: STYLE.muted }, "World Spec과 NPC의 최신 리비전, 가져오기 손실 기록이 들어 있습니다. 이 서버나 다른 서버에서 복원할 수 있습니다."), downloadBundle),
+            card("Unity export", check(runtime, "런타임 패키지(tgz) 함께 담기"), check(failed, "FAILED NPC도 포함"), preview, start,
+              el("p", { class: STYLE.muted }, "받은 zip은 Unity 프로젝트 루트에 풉니다.")));
+          const { npcs } = await getJson("GET", `${projectPath(project)}/npcs`);
+          if (stale(token)) return;
+          await loadReadiness(project, npcs, token, (npc, readiness) => { outcome.set(npc.npc_id, readiness); renderPreview(false); });
+          if (stale(token)) return;
+          ready = true;
+          renderPreview(true);
+        }
+
+        async function showNpc(projectId, npcId) {
+          const body = el("div", { class: "grid gap-4" }, el("p", { class: STYLE.muted }, "불러오는 중입니다."));
+          const { token, title } = startScreen(npcId, button("← NPC 목록", () => showProject(projectId), "link"), body);
+          say("");
+          title.focus();
+          await act(null, async () => {
+            const npc = await getWithRetry(`/projects/${encodeURIComponent(projectId)}/npcs/${encodeURIComponent(npcId)}`);
+            if (stale(token)) return;
+            const report = npc.validation;
+            title.textContent = `${npc.document.profile.display_name} (${npc.npc_id})`;
+            const bySeverity = [["critical", "심각 (critical)"], ["major", "중요 (major)"], ["minor", "경미 (minor)"]].map(([severity, label]) => {
+              const found = report.issue_details.filter((issue) => issue.severity === severity);
+              return el("div", { class: "grid gap-1" }, el("h3", { class: "font-semibold" }, `${label}: ${found.length}건`),
+                found.length ? list(found, (issue) => el("div", { class: "text-sm" },
+                  el("span", { class: "font-mono text-xs text-slate-400" }, `${issue.location} · ${issue.code}`),
+                  el("p", {}, issue.message)), "") : null);
+            });
+            const simulations = list(report.simulation, (run) => el("p", { class: "text-sm" }, run.status !== "ok"
+              ? `${run.scenario}: 건너뜀 (${run.reason})`
+              : `${run.scenario}: 경로 ${run.truncated ? "확인 불가" : `${run.path_count}${run.path_count_capped ? " 이상" : ""}개`}, 최장 깊이 ${run.truncated ? "확인 불가" : run.max_depth}${run.truncated ? " · truncated: 탐색 상한에 걸렸습니다" : ""}${run.unvisited_nodes?.length ? ` · 기본값으로 닿지 않는 노드: ${run.unvisited_nodes.join(", ")}` : ""}`),
+              "시뮬레이션 결과가 없습니다.");
+            const remove = button("NPC 삭제", () => confirmDelete({ project_id: projectId }, npc.npc_id), "danger");
+            body.replaceChildren(
+              card("검증 결과", el("div", { class: "flex items-center gap-2" }, badge(report.production_readiness),
+                el("span", { class: STYLE.muted }, `점수 ${report.overall_score} · 이슈 ${report.issue_count}건 · ${npc.revision_id}`)), bySeverity),
+              card("경고 (점수에 영향 없음)", textList(report.warnings, "경고가 없습니다.")),
+              card("안내 (info)", textList(report.info || [], "안내가 없습니다.")),
+              card("시뮬레이션", simulations),
+              card(`가져오기 손실 (${npc.import_losses.length}건)`, lossList(npc.import_losses)),
+              card("문서 JSON", el("details", {}, el("summary", { class: "cursor-pointer text-sm text-cyan" }, "JSON 보기"),
+                el("pre", { class: "mt-2 max-h-96 overflow-auto rounded-md bg-void/90 p-3 text-xs", tabindex: "0" }, JSON.stringify(npc.document, null, 2)))),
+              el("div", {}, remove));
+          });
+        }
+
+        // --- delete ----------------------------------------------------------------------
+
+        function confirmDelete(project, npcId) {
+          const path = `/projects/${encodeURIComponent(project.project_id)}`;
+          const what = npcId ? `NPC '${npcId}'` : `프로젝트 '${project.project_id}'와 그 안의 모든 NPC`;
+          byId("v2DialogTitle").textContent = "삭제할까요?";
+          byId("v2DialogText").textContent = `${what}의 모든 리비전을 삭제합니다. 되돌릴 수 없습니다. 먼저 번들을 내려받으세요.`;
+          byId("v2DialogNote").textContent = "";
+          byId("v2DialogBundle").onclick = async (event) => {
+            event.target.disabled = true;
+            try {
+              byId("v2DialogNote").textContent = `${await download(`${path}/bundle`, `${project.project_id}.npcsim.json`)} 저장`;
+            } catch (error) {
+              byId("v2DialogNote").textContent = error.message;
+            } finally {
+              event.target.disabled = false;
+            }
+          };
+          byId("v2DialogCancel").onclick = () => dialog.close();
+          byId("v2DialogConfirm").onclick = (event) => act(event.target, async () => {
+            try {
+              const { deleted } = await getJson("DELETE", npcId ? `${path}/npcs/${encodeURIComponent(npcId)}` : path);
+              const message = `삭제했습니다. 리비전 ${deleted.revisions}개를 지웠습니다.`;
+              dialog.close();
+              if (npcId) await showProject(project.project_id, message);
+              else await showProjects(message);
+            } catch (error) {
+              dialog.close();
+              throw error;
+            }
+          });
+          dialog.showModal();
+          // The safe choice has the focus.
+          byId("v2DialogCancel").focus();
+        }
+
+        // --- switching between the v1 and v2 dashboards ----------------------------------
+
+        async function checkStorageMode() {
+          try {
+            const health = await (await fetch(`${base}/api/v1/health`)).json();
+            byId("v2Banner").hidden = health.v2_storage !== "memory";
+          } catch {
+            byId("v2Banner").hidden = true;
+          }
+        }
+
+        function showDashboard(name) {
+          const v2 = name === "v2";
+          byId("v1App").hidden = v2;
+          byId("v2App").hidden = !v2;
+          for (const control of document.querySelectorAll("[data-dashboard]")) {
+            const selected = control.dataset.dashboard === name;
+            control.setAttribute("aria-pressed", String(selected));
+            control.className = STYLE[selected ? "primary" : "button"];
+          }
+          history.replaceState(null, "", v2 ? "#v2" : window.location.pathname);
+          if (v2 && !opened) {
+            checkStorageMode();
+            showProjects().finally(() => { opened = true; });
+          }
+        }
+        for (const control of document.querySelectorAll("[data-dashboard]")) {
+          control.addEventListener("click", () => showDashboard(control.dataset.dashboard));
+        }
+        showDashboard(window.location.hash === "#v2" ? "v2" : "v1");
+      })();
     </script>
   </body>
 </html>

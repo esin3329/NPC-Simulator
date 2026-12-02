@@ -1,10 +1,12 @@
 import hashlib
 import hmac
 import os
+import re
 import secrets
 import time
 from urllib.parse import quote
 
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -71,7 +73,7 @@ class SessionCookieMiddleware:
         async def send_with_session_cookie(message) -> None:
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
-                if scope.get("path", "").startswith("/api/v1/"):
+                if scope.get("path", "").startswith("/api/"):
                     headers.append((b"cache-control", b"private, no-store"))
                 if issue_cookie:
                     cookie = (
@@ -88,24 +90,37 @@ class SessionCookieMiddleware:
 
 
 class RequestBodyLimitMiddleware:
-    def __init__(self, app, max_bytes: int = 65_536) -> None:
+    """Reject request bodies over `max_bytes`, or over a route's own limit.
+
+    `route_limits` holds (method, path pattern, limit); the first full match wins. A limit
+    may be a function of the request scope returning (bytes, note for the 413 message);
+    None for the bytes keeps `max_bytes`."""
+
+    def __init__(self, app, max_bytes: int = 65_536, route_limits=()) -> None:
         self.app = app
         self.max_bytes = max(1, max_bytes)
+        self.route_limits = [(method, re.compile(pattern), limit) for method, pattern, limit in route_limits]
+
+    def limit_for(self, scope) -> tuple[int, str | None]:
+        for route_method, pattern, limit in self.route_limits:
+            if scope["method"] == route_method and pattern.fullmatch(scope.get("path", "")):
+                max_bytes, note = limit(scope) if callable(limit) else (limit, None)
+                return (self.max_bytes if max_bytes is None else max_bytes), note
+        return self.max_bytes, None
 
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] != "http" or scope.get("method") not in {"POST", "PUT", "PATCH"}:
             await self.app(scope, receive, send)
             return
 
+        max_bytes, note = self.limit_for(scope)
+        too_large = {"detail": f"Request body exceeds the {max_bytes}-byte limit." + (f" {note}" if note else "")}
         headers = dict(scope.get("headers", []))
         content_length = headers.get(b"content-length")
         if content_length:
             try:
-                if int(content_length) > self.max_bytes:
-                    await JSONResponse(
-                        status_code=413,
-                        content={"detail": f"Request body exceeds the {self.max_bytes}-byte limit."},
-                    )(scope, receive, send)
+                if int(content_length) > max_bytes:
+                    await JSONResponse(status_code=413, content=too_large)(scope, receive, send)
                     return
             except ValueError:
                 pass
@@ -117,18 +132,17 @@ class RequestBodyLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received_bytes += len(message.get("body", b""))
-                if received_bytes > self.max_bytes:
-                    raise _RequestBodyTooLarge
+                if received_bytes > max_bytes:
+                    raise _RequestBodyTooLarge(status_code=413, detail=too_large["detail"])
             return message
 
         try:
             await self.app(scope, limited_receive, send)
         except _RequestBodyTooLarge:
-            await JSONResponse(
-                status_code=413,
-                content={"detail": f"Request body exceeds the {self.max_bytes}-byte limit."},
-            )(scope, receive, send)
+            await JSONResponse(status_code=413, content=too_large)(scope, receive, send)
 
 
-class _RequestBodyTooLarge(Exception):
+# An HTTPException, because FastAPI turns any other error raised while it reads the body
+# into "400 There was an error parsing the body".
+class _RequestBodyTooLarge(HTTPException):
     pass

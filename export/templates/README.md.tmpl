@@ -1,0 +1,68 @@
+# NPC Simulator export: {{project_name}}
+
+이 폴더(`Assets/NpcSim/{{project_id}}/`)는 NPC Simulator가 만든 데이터입니다. C# 코드는 들어 있지 않으며, 고정 런타임 패키지 `com.npcsim.runtime`이 이 데이터를 읽어 실행합니다.
+
+## 1. 런타임 설치 (둘 중 하나)
+
+Unity **2022.3 이상**이 필요합니다.
+
+- **git URL (기본):** Package Manager에서 **+ > Add package from git URL...**을 누르고 아래 주소를 입력합니다.
+
+  ```
+  {{git_url}}
+  ```
+
+  이 방법은 저장소가 공개되어 있고 해당 태그가 있어야 동작합니다.
+
+- **tarball (오프라인·비공개):** {{tarball_instruction}}
+
+## 2. 데이터 넣기
+
+Windows의 경로 길이 제한(260자) 때문에 **Unity 프로젝트 경로는 짧게(100자 이하 권장)** 두세요.
+
+받은 zip을 **Unity 프로젝트 루트**(`Assets`, `Packages` 폴더가 있는 곳)에 풉니다. zip 루트에는 파일이 없어서 프로젝트의 기존 `README.md`나 `Packages/manifest.json`은 덮어쓰지 않습니다.
+
+`WorldSpec.npcworld.json`은 이 폴더에 **하나만** 두세요. 임포터는 NPC 파일의 폴더부터 위로 올라가며 처음 찾은 WorldSpec을 씁니다. `Assets/NpcSim/` 바로 아래에는 두지 마세요.
+
+## 3. 연결 3단계
+
+1. NPC GameObject에 `NpcController`를 추가합니다.
+2. `definition`에 `Npcs/` 안의 `{npc_id}.npc` 에셋을 지정합니다.
+3. `NodeEntered`와 `DialogueEnded` 이벤트를 UI에 연결하고, `StartDialogue()`와 `ChooseOption(index)`를 호출합니다. 예시는 패키지 샘플 **Basic Dialogue (uGUI)**를 보세요.
+
+Unity는 임포트한 에셋 이름을 파일 이름(`guard_kim.npc`)으로 바꿉니다. 게임 코드에서 NPC를 구분할 때는 에셋 이름이 아니라 `NpcDefinition`의 **`npc_id`** 필드를 쓰세요.
+
+## 4. 대화를 시작하거나 이어 갈 수 없을 때
+
+- **시작 불가:** 현재 상태에서 root 노드가 열리지 않으면 `StartDialogue()`는 경고만 남기고 대화를 시작하지 않습니다. 미리 `CanStartDialogue`로 확인할 수 있습니다.
+- **진행 불가:** 액션 핸들러가 상태를 바꿔 다음 노드에 들어갈 수 없게 되면, 경고를 남기고 대화를 끝냅니다(`DialogueEnded` 발생).
+
+## 5. 액션 핸들러 등록
+
+`set_state`와 `set_variable`은 런타임이 직접 처리합니다. `give_item`, `start_quest`, 프로젝트 고유 액션은 `IActionHandler`를 구현해 등록해야 합니다. NPC GameObject에 구현 컴포넌트를 붙이거나, `NpcController.RegisterActionHandler` 또는 `NpcActionRegistry.Register`를 씁니다. 등록하지 않은 액션이 실행되면 경고가 납니다.
+
+```csharp
+using UnityEngine;
+
+public class GiveItem : MonoBehaviour, NpcSim.IActionHandler
+{
+    public string ActionId => "give_item";
+    public void Execute(NpcSim.ActionCall call, NpcSim.NpcController npc) => Debug.Log(call.ItemId);
+}
+```
+
+이 프로젝트가 선언한 액션: {{actions}}
+
+## 6. 다시 export할 때
+
+같은 위치에 풀면 파일을 덮어쓰며, 씬과 프리팹의 `definition` 참조는 유지됩니다. **지웠거나 이번에 빠진 NPC의 예전 파일은 자동으로 지워지지 않습니다.** `npcsim-manifest.json`의 `npcs[]` 목록과 `Npcs/` 폴더를 비교해 직접 지우세요.
+
+## 7. 검증 리포트 확인
+
+`Reports/validation-report.json`에서 `NEEDS_REVIEW`인 NPC와 `import_losses`(v1에서 가져오며 잃은 조건. 해당 선택지는 원래보다 쉽게 열립니다)를 확인하세요. `FAILED`인 NPC는 기본으로 빠지며 `npcsim-manifest.json`의 `skipped`에 이유가 적힙니다.
+
+자동 검증은 데이터만 검사합니다. Unity Console에 임포트 오류와 경고가 없는지 직접 확인하세요.
+
+## 이번 export
+
+{{summary}}

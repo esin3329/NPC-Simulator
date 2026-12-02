@@ -1,5 +1,86 @@
 # NPC Simulator Test Report
 
+## Dashboard v2 tab (design-v2 T12) — 2026-11-29
+
+Run on Windows with Python 3.11 (`-c constraints.txt`) against a local Uvicorn server in the desktop app's built-in Chromium browser. No Gemini key was set and no live model call was made. The tab uses the v2 API plus the existing `/api/v1/health`. The first version needed no server change; two follow-ups did (below). In `index.html` the only change to the v1 markup is `id="v1App"` on its `<main>`.
+
+- `python -m unittest discover -s tests`: 375 tests passed.
+- `node --check` passed for all 3 inline scripts. The v2 script has no `innerHTML`, `eval`, or similar sink.
+
+### Scenario: memory and file mode (40/40 checks in each, on `18bdd59`)
+
+A script run inside the page clicked the real buttons. It put files into the file inputs with `DataTransfer`, caught download links so nothing was saved to disk, and recorded the requests the page sent.
+
+| Step | Checked | memory | file |
+| --- | --- | --- | --- |
+| Banner | Shown in memory mode only; v1 screen hidden while v2 is open | Passed | Passed |
+| Create project | Reserved name, 49 characters, and an id differing from the JSON's are not sent; a bad id in the JSON gets the server's 422; a chosen `project_id` is kept through `POST /api/v2/projects` with no import request; a taken id is refused and the project keeps its name; a blank id gets a server-made one | Passed | Passed |
+| v1 import | One lost condition with its original text; conversion warnings and dropped fields | Passed | Passed |
+| NPC detail and list | Issues by severity with location; warnings, info, simulation, document JSON; readiness badges, loss counts, revision times. With cached reports the list reads no NPC detail. On `18bdd59` it also read each uncached NPC once; that changed afterwards (below) | Passed | Passed |
+| Export | Skipped FAILED NPC previewed; zip keeps the server's file name; `include_runtime` adds the runtime tarball | Passed | Passed |
+| Bundle | Holds both NPCs and the import loss | Passed | Passed |
+| World Spec | `If-Match` conflict keeps the edit and says to reload; saving after reload re-validates both NPCs; a 422 is shown as a sentence | Passed | Passed |
+| Delete project | Dialog warns it cannot be undone and focuses Cancel; Cancel deletes nothing; bundle download inside the dialog; deleted revision count shown | Passed | Passed |
+| Restore | "2개 NPC 확인 필요" with links; restoring onto an existing project is refused and the earlier result stays | Passed | Passed |
+| After restore | Unity zip downloads | Passed | Passed |
+| Safety | A name containing markup stays text; no password or API key input; switching back shows v1 | Passed | Passed |
+
+In file mode the projects were still listed after a server restart.
+
+### Other checks
+
+These were run on the first version (`2c8a068`) and not repeated after the follow-ups.
+
+| Check | How | Result |
+| --- | --- | --- |
+| Delete one NPC | Real server, memory mode: dialog names the NPC, revision count shown, NPC returns 404, project stays | Passed |
+| List row | `npc_id`, display name, badge, loss count, revision and update time | Passed |
+| `truncated` simulation | Detail response altered in the page | Passed |
+| Duplicate NPC on import | Real 409; the message says to enter another `npc_id` and that nothing changed | Passed |
+| 429 | Real v2 import limit (10 per hour) with its `Retry-After`. The minute wording for waits of 120 seconds or more, added after that run, was checked with `fetch` replaced | Passed |
+| 409 count limit, 413, owner quota, 422 list, 503, server unreachable | `fetch` replaced in the page | Passed |
+| Keyboard only | Real key presses: open v2, Tab through the project links to the new project form and submit it with Enter, reach delete with Tab; the dialog focuses Cancel; Esc and Cancel delete nothing; Tab then Enter on confirm sends exactly one DELETE | Passed |
+| Console | Errors are only the HTTP responses the checks provoked. The `package-down` icon warning predates this change | Passed |
+
+The first browser run found one defect, now fixed and covered by the scenario: a refused second restore erased the earlier restore result and showed the server's English message.
+
+### Not verified
+
+- Keyboard-only operation was checked on the flow above, not on every screen. File selection uses the browser's native picker and was not exercised.
+- Errors, banners, and status lines carry `role="alert"` or `role="status"`; no screen reader was run.
+- The 501 message (runtime package missing on the server) was not triggered.
+- The downloaded zip was not imported into a Unity project. Browsers other than Chromium were not tried.
+
+### Server follow-ups (changed after the first version)
+
+1. `POST /api/v2/projects` replaced a client-supplied `project_id` with its own. It now keeps it, answers 422 for a bad format, more than 48 characters, or a Windows reserved name, and 409 for a taken id, and names the project itself only when the id is omitted. An id with surrounding spaces or a line break, which the model would have trimmed, is also 422. The tab no longer creates projects by restoring an empty bundle, so creating does not count against the import limit.
+2. The NPC list now has `readiness` (from the cached report only, `null` when not computed; listing never validates) and `latest_revision_at`, which replaces `updated_at`. `import_loss_count` was already there. The list shows a `null` readiness as "확인 전" and reads no detail; opening the NPC computes it. Only the export preview, which has to name every skipped NPC, reads the details of those that are `null`.
+3. A `project_id` differing only in letter case from another of the same owner's projects is 422 on create and on bundle restore, naming the existing id. Another owner may use it. The Unity export answers 409 for such pairs saved before this rule; their bundles can still be downloaded. The 413 of the create route says to send a large World Spec with `PUT world-spec` (2MB) after creating.
+
+### Scenario after follow-up 3: memory and file mode (19/19 checks in each)
+
+A shorter run on the final code; the 40-check run above was not repeated in full. It covered: the large-spec 413 guidance; a chosen id and the refusal of its other spelling; v1 import with its lost condition; cached readiness in the list; after a World Spec change, "확인 전" with no detail read, one NPC computed by opening it, and the export preview reading only the other; Unity zip; bundle; delete; restore; refusal of a restore under another spelling; export after restore; switching back to v1. The export 409 wording was checked with a replaced response, because the API can no longer create such a pair; the 409 itself is covered by unit tests on both storage backends.
+
+## v2 review follow-up: five findings (reviewed range `ab65240..b7fde5e`) — 2026-12-01
+
+Each finding had a failing test before its fix. No Gemini call was made.
+
+| # | Reproduced | Fix | Commit |
+|---|---|---|---|
+| 1 Uncached report reads | Yes: two parallel GETs of one session took both CPU slots and another session got 503; near the owner quota every GET validated again | One CPU slot per session; reads that compute count against 120 a minute (`V2_REPORT_COMPUTES_PER_MINUTE`); the dashboard sends computing requests one at a time | `87cf67e` |
+| 2 Restore killed part way | Yes (a child process ended with `os._exit`): NPCs stayed under the old WorldSpec and the retry failed | A marker lists what the restore writes; startup cleanup or the retry removes only NPCs still exactly as written. Removing any of the three guards makes a test fail | `8480673` |
+| 3 Same `loc_key` in two NPCs | Yes: both were exported as READY | Keys unchanged; each NPC that shares one gets a major `duplicate_loc_key` issue in the export and is `NEEDS_REVIEW` | `119ae30` |
+| 5 Unbounded import bodies | Yes: eight bodies were being received at once | Four in progress, one per session; 408 after 120 seconds (`V2_MAX_CONCURRENT_UPLOADS`, `V2_UPLOAD_TIMEOUT_SECONDS`) | `8d2ebdb` |
+| 4 Actions by tag | Yes: all nine `uses:` named a tag. The Unity test runner also downloads `game-ci/cli`, the latest release by default | Pinned to the commits the tags pointed to, and `cliVersion: v0.1.77` | `3ef9399` |
+
+- `python -m unittest discover -s tests`, without Gemini keys: 396 tests passed.
+- Local server in memory mode, each report computation slowed by 0.6s: two direct parallel reads of one session gave 200 and 503. In the dashboard, downloading the Unity zip while the export preview was reading, and opening an NPC during the preview, both succeeded with at most one computing request at a time. File mode was not run in the browser.
+- The same real server: a second import of a session got 503 with `Retry-After: 2` (20 bytes and 5MB bodies), a stalled upload got 408 at the 10 seconds set for this run, and the next import was handled.
+- Not verified: the GitHub workflows were not run (and no YAML parser was available; the change was read by eye). `game-ci/cli` is downloaded without a checksum and the `unityci/editor` image is chosen by tag.
+- Remaining limits: several browser sessions can still take every CPU slot or upload place (a cookie costs nothing); near the owner quota reports are still computed on every read, within the limit; `/validate` and `PUT world-spec` bodies (2MB) have no concurrency cap; the dashboard's per-NPC grade does not include keys shared between NPCs.
+
+## Earlier reports
+
 Date: 2026-10-09
 
 ## Latest implementation verification

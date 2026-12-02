@@ -1,0 +1,138 @@
+# Unity runtime package (unity/com.npcsim.runtime): compile with warnings as errors and run
+# the EditMode and PlayMode tests on Unity 2022.3 LTS and Unity 6 LTS. A runtime-v* tag also
+# packs the package into a .tgz artifact.
+#
+# Needs repository secrets (Settings > Secrets and variables > Actions), see
+# https://game.ci/docs/github/activation :
+#   UNITY_LICENSE   contents of the Unity license file (.ulf)
+#   UNITY_EMAIL     Unity account e-mail
+#   UNITY_PASSWORD  Unity account password
+#
+# Actions are pinned to a commit, with the release it was tagged as in a comment. To update
+# one, read the new commit from its repository (git ls-remote --tags). The test runner also
+# downloads the game-ci/cli release named by cliVersion, which it does not checksum, and
+# runs Unity in a unityci/editor image chosen by tag; neither is pinned by content.
+name: unity-runtime
+
+on:
+  push:
+    branches: [main]
+    tags: ["runtime-v*"]
+    paths:
+      - "unity/**"
+      - ".github/workflows/unity-runtime.yml"
+  pull_request:
+    paths:
+      - "unity/**"
+      - ".github/workflows/unity-runtime.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  checks: write
+
+env:
+  PACKAGE_PATH: unity/com.npcsim.runtime
+
+jobs:
+  test:
+    name: Test (Unity ${{ matrix.unityVersion }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        unityVersion:
+          - 2022.3.76f1
+          - 6000.0.86f1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Check the Unity license secrets
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        run: |
+          if [ -z "$UNITY_LICENSE" ] || [ -z "$UNITY_EMAIL" ] || [ -z "$UNITY_PASSWORD" ]; then
+            echo "::error::Set the UNITY_LICENSE, UNITY_EMAIL and UNITY_PASSWORD secrets (https://game.ci/docs/github/activation)."
+            exit 1
+          fi
+
+      # CI only: make every compiler warning in the package an error ("warnings 0"). This is
+      # not committed, so a warning a future Unity version adds does not break users' projects.
+      # The sample is compiled too, so it is copied out of Samples~ and gets uGUI.
+      - name: Treat warnings as errors and include the sample
+        working-directory: ${{ env.PACKAGE_PATH }}
+        run: |
+          mkdir -p Samples
+          cp -r "Samples~/BasicDialogue" Samples/BasicDialogue
+          find Runtime Editor Tests Samples -name '*.asmdef' | while read -r asmdef; do
+            printf -- '-warnaserror+\n' > "$(dirname "$asmdef")/csc.rsp"
+          done
+          jq '.dependencies["com.unity.ugui"] = "1.0.0"' package.json > package.json.tmp
+          mv package.json.tmp package.json
+
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.PACKAGE_PATH }}/Library
+          key: Library-runtime-${{ matrix.unityVersion }}-${{ hashFiles('unity/com.npcsim.runtime/**/*.asmdef', 'unity/com.npcsim.runtime/package.json') }}
+          restore-keys: Library-runtime-${{ matrix.unityVersion }}-
+
+      - name: Run EditMode and PlayMode tests
+        uses: game-ci/unity-test-runner@32e57712352b500e17974b245a6dce9e11a73213 # v4.4.0
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          # Without this the action downloads the latest game-ci/cli release at run time.
+          cliVersion: v0.1.77
+          unityVersion: ${{ matrix.unityVersion }}
+          packageMode: true
+          projectPath: ${{ env.PACKAGE_PATH }}
+          testMode: all
+          artifactsPath: test-results
+          githubToken: ${{ secrets.GITHUB_TOKEN }}
+          checkName: Unity runtime tests (${{ matrix.unityVersion }})
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: test-results-${{ matrix.unityVersion }}
+          path: test-results
+
+  package:
+    name: Pack .tgz
+    if: startsWith(github.ref, 'refs/tags/runtime-v')
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 20
+
+      - name: Check that the tag matches package.json
+        working-directory: ${{ env.PACKAGE_PATH }}
+        run: |
+          version="$(jq -r .version package.json)"
+          tag="${GITHUB_REF_NAME#runtime-v}"
+          if [ "$version" != "$tag" ]; then
+            echo "::error::tag runtime-v$tag does not match package.json version $version"
+            exit 1
+          fi
+
+      - name: npm pack
+        id: pack
+        working-directory: ${{ env.PACKAGE_PATH }}
+        run: |
+          file="$(npm pack --silent)"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          tar -tzf "$file" | head -50
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: com.npcsim.runtime-${{ github.ref_name }}
+          path: ${{ env.PACKAGE_PATH }}/${{ steps.pack.outputs.file }}
+          if-no-files-found: error

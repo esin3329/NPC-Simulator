@@ -1,0 +1,24 @@
+{
+  "name": "com.npcsim.runtime",
+  "version": "0.1.0",
+  "displayName": "NPC Simulator Runtime",
+  "description": "Plays NPC Simulator v2 dialogue data (*.npc.json, *.npcworld.json): imports the JSON as ScriptableObjects and runs dialogue, conditions, NPC state and variable effects. No generated C# and no UI; a uGUI dialogue window ships as a sample.",
+  "unity": "2022.3",
+  "license": "MIT",
+  "keywords": [
+    "npc",
+    "dialogue",
+    "npcsim"
+  ],
+  "author": {
+    "name": "NPC Simulator"
+  },
+  "dependencies": {},
+  "samples": [
+    {
+      "displayName": "Basic Dialogue (uGUI)",
+      "description": "A uGUI dialogue window built in code, driven by NpcController events, with a sample NPC and WorldSpec.",
+      "path": "Samples~/BasicDialogue"
+    }
+  ]
+}

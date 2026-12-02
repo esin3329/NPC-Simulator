@@ -1,0 +1,17 @@
+{
+    "name": "NpcSim.Samples.BasicDialogue",
+    "rootNamespace": "NpcSim.Samples",
+    "references": [
+        "NpcSim.Runtime",
+        "UnityEngine.UI"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
