@@ -14,7 +14,9 @@ Three kinds of limit meet here, from soft to hard:
   cycle, depth over max_dialogue_depth) are hard. A document that breaks them is sent back
   to the model with the error (previous_error), at most MAX_RETRIES times. READY and
   NEEDS_REVIEW documents are accepted as they are.
-* max_output_tokens caps what one call can cost, thinking tokens included.
+* max_output_tokens caps what one call can cost, thinking tokens included. It defaults to
+  DEFAULT_MAX_OUTPUT_TOKENS (T0: 30 uncapped calls peaked at 1,333 tokens; 4096 finished
+  STOP+READY; 512 truncated once).
 
 Gemini errors (429, 403, a deadline) are not retried here. gemini_client.generate_text has
 already retried the transient ones, and orchestrator.public_error_message maps what is left.
@@ -50,6 +52,9 @@ MAX_RETRIES = 2
 DEFAULT_MAX_DIALOGUE_DEPTH = 3
 # Smallest max_output_tokens the setting accepts: below this almost nothing could be written.
 MIN_OUTPUT_TOKENS = 256
+# Default cap per call, thinking included: about three times the largest unbounded output seen
+# in T0 (1,333 tokens), so a normal document is never cut short.
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
 _MAX_ERROR_CHARS = 1000
 
 SYSTEM_INSTRUCTION = (
@@ -102,10 +107,13 @@ def _env_int(name: str, minimum: int) -> int | None:
         return None
 
 
-def get_max_output_tokens() -> int | None:
-    """V2_GENERATE_MAX_OUTPUT_TOKENS, or None (not sent) while it is unset. The value is to come
-    from the T0 re-measurement: about three times the average output, thinking tokens included."""
-    return _env_int("V2_GENERATE_MAX_OUTPUT_TOKENS", MIN_OUTPUT_TOKENS)
+def get_max_output_tokens() -> int:
+    """V2_GENERATE_MAX_OUTPUT_TOKENS (at least MIN_OUTPUT_TOKENS), or DEFAULT_MAX_OUTPUT_TOKENS
+    while it is unset or invalid. The default comes from the 2026-12-03 T0 live measurement:
+    unbounded output peaked at 1,333 tokens over 30 calls, 4096 finished STOP+READY 2/2, and
+    512 truncated once (MAX_TOKENS)."""
+    value = _env_int("V2_GENERATE_MAX_OUTPUT_TOKENS", MIN_OUTPUT_TOKENS)
+    return DEFAULT_MAX_OUTPUT_TOKENS if value is None else value
 
 
 def get_enum_baseline() -> int:
@@ -237,14 +245,12 @@ def generate_npc(
     if max_output_tokens is None:
         max_output_tokens = get_max_output_tokens()
     build = build_npc_schema(world_spec, enum_baseline=get_enum_baseline() if enum_baseline is None else enum_baseline)
-    config_options = {
-        "system_instruction": SYSTEM_INSTRUCTION,
-        "response_mime_type": "application/json",
-        "response_schema": build.schema,
-    }
-    if max_output_tokens is not None:
-        config_options["max_output_tokens"] = max_output_tokens
-    config = types.GenerateContentConfig(**config_options)
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        response_mime_type="application/json",
+        response_schema=build.schema,
+        max_output_tokens=max_output_tokens,
+    )
 
     previous_error = None
     model_calls = 0

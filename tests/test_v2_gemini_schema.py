@@ -125,6 +125,17 @@ class GeminiSchemaTests(unittest.TestCase):
                     self.assertEqual((build.demoted, build.allowed), ((), {}))
                     self.assertEqual(set(enum_fields(build.schema).values()), {True})
 
+    def test_the_default_baseline_keeps_every_enum_of_a_maximum_world_spec(self):
+        # T0 (2026-12-03): 50 states, 200 variables, 100 actions, 100 factions and the 2 built-in
+        # actions (452 enum values in all) were accepted 6/6 with HTTP 200.
+        world = big_spec(variables=200, factions=100, actions=100, states=50)
+        build = build_npc_schema(world)
+
+        self.assertGreaterEqual(DEFAULT_ENUM_BASELINE, 452)
+        self.assertEqual((build.demoted, build.allowed), ((), {}))
+        self.assertEqual(set(enum_fields(build.schema).values()), {True})
+        self.assertEqual(len(npc_response_schema(world)["properties"]["profile"]["properties"]["faction"]["enum"]), 100)
+
     def test_enums_are_demoted_in_order_until_the_rest_fit(self):
         world = big_spec()  # variables 30, factions 10, actions 22, states 5: 67 in all
         expected = (

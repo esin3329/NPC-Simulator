@@ -44,9 +44,12 @@ _DOCUMENT_MAX_CONDITIONS = 20
 _DOCUMENT_MAX_TAGS = 50
 
 # Most enum values (states, variable keys, factions, actions) the schema may hold before whole
-# enums are turned into strings. T0 has only passed a World Spec with about a dozen values, so
-# this is a placeholder to be set from the T0 re-measurement. Settable by the caller.
-DEFAULT_ENUM_BASELINE = 100
+# enums are turned into strings. Set from the 2026-12-03 T0 live measurement: a World Spec at
+# the document maximum (50 states, 200 variables, 100 actions, 100 factions, plus 2 built-in
+# actions = 452 enum values) was accepted 6/6 with HTTP 200 and no enum violations, so 500
+# covers every legal World Spec. DEMOTION_ORDER only applies above it, or when the caller (or
+# V2_SCHEMA_ENUM_BASELINE) sets a lower value.
+DEFAULT_ENUM_BASELINE = 500
 # Biggest first: a project has far more variable keys than states.
 DEMOTION_ORDER = ("variables", "factions", "actions", "states")
 _CONDITION_OPERATORS = ["==", "!=", ">", ">=", "<", "<="]
