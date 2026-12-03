@@ -130,7 +130,13 @@ class GitignoreTests(unittest.TestCase):
         return result.returncode == 0
 
     def test_secrets_and_outputs_are_ignored(self):
-        for path in (".env", ".env.local", ".env.txt", "outputs/generations/sample.json"):
+        for path in (
+            ".env",
+            ".env.local",
+            ".env.txt",
+            "outputs/generations/sample.json",
+            "npc-cookies.txt",
+        ):
             with self.subTest(path=path):
                 self.assertTrue(self._is_ignored(path))
 
@@ -143,7 +149,14 @@ class GitignoreTests(unittest.TestCase):
 class DockerignoreTests(unittest.TestCase):
     def test_secrets_history_and_outputs_stay_out_of_the_image(self):
         text = _read(".dockerignore")
-        for path in (".env", ".env.local", ".env.txt", ".git/config", "outputs/v2/sample.json"):
+        for path in (
+            ".env",
+            ".env.local",
+            ".env.txt",
+            ".git/config",
+            "outputs/v2/sample.json",
+            "npc-cookies.txt",
+        ):
             with self.subTest(path=path):
                 self.assertTrue(dockerignore_excludes(text, path))
 
@@ -177,7 +190,15 @@ class DockerignoreMatcherTests(unittest.TestCase):
     def test_a_wildcard_that_swallows_the_unity_package_is_detected(self):
         package = "unity/com.npcsim.runtime/package.json"
         self.assertFalse(dockerignore_excludes(self.real, package))
-        for rule in ("uni*", "unity", "/unity/", "unity/**", "**/com.npcsim.runtime", "u?ity"):
+        for rule in (
+            "*",
+            "uni*",
+            "unity",
+            "/unity/",
+            "unity/**",
+            "**/com.npcsim.runtime",
+            "u?ity",
+        ):
             with self.subTest(rule=rule):
                 broken = self.real + "\n" + rule + "\n"
                 self.assertTrue(dockerignore_excludes(broken, package))
