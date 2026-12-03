@@ -15,22 +15,38 @@ LLM이나 서버는 C# 코드를 만들지 않습니다. 데이터를 이 고정
 Package Manager에서 **+ > Add package from git URL...**을 누르고 아래 주소를 입력합니다.
 
 ```
-https://github.com/<owner>/<repo>.git?path=unity/com.npcsim.runtime#runtime-v0.1.0
+https://github.com/esin3329/NPC-Simulator.git?path=/unity/com.npcsim.runtime#runtime-v0.1.0
 ```
 
 또는 `Packages/manifest.json`에 직접 넣습니다.
 
 ```json
-"com.npcsim.runtime": "https://github.com/<owner>/<repo>.git?path=unity/com.npcsim.runtime#runtime-v0.1.0"
+"com.npcsim.runtime": "https://github.com/esin3329/NPC-Simulator.git?path=/unity/com.npcsim.runtime#runtime-v0.1.0"
 ```
 
-`<owner>/<repo>`는 이 저장소가 공개되면 실제 주소로 바꿉니다. 태그마다 CI가 만드는 `.tgz`는 **Add package from tarball...**로 설치할 수 있습니다.
+`#runtime-v0.1.0`은 버전을 고정하는 태그입니다. **이 태그는 아직 만들어지지 않았습니다.** 릴리스할 때 만들며, 그 전에는 위 주소로 설치할 수 없습니다. 태그가 생기기 전에는 `#runtime-v0.1.0` 대신 `#main`을 쓰세요. 이 경우 버전이 고정되지 않아, 저장소가 바뀌면 설치되는 내용도 바뀝니다.
+
+태그를 만들면 CI가 `.tgz`를 만들어 아티팩트로 올립니다. 이 파일은 **Add package from tarball...**로 설치할 수 있습니다. 서버의 Unity export에서 **런타임 패키지(tgz) 함께 담기**를 켜면 같은 패키지가 zip의 `Packages/`에 들어 있어서, `Packages/manifest.json`의 `dependencies`에 `"com.npcsim.runtime": "file:com.npcsim.runtime-0.1.0.tgz"`를 넣어 설치할 수도 있습니다.
 
 ## 빠른 시작
 
-1. export zip의 `Assets/NpcSim/{Project}/` 폴더를 프로젝트의 `Assets/` 아래에 복사합니다. `WorldSpec.npcworld.json`과 `Npcs/*.npc.json`이 들어 있습니다.
-2. NPC GameObject에 `NpcController`를 붙이고 `definition`에 NPC 에셋을 넣습니다.
-3. 이벤트를 받아 UI를 그립니다.
+NPC 데이터를 만들어 export zip을 받는 과정(서버 실행, 프로젝트 만들기, v1 가져오기)은 [저장소 README의 v2 빠른 시작](../../README.md#v2-빠른-시작-unity에서-대화를-보기까지)에 있습니다. 서버 없이 패키지만 먼저 써 보려면 아래 "샘플로 먼저 보기"를 따르세요.
+
+### zip을 받은 뒤 (약 5분)
+
+1. **프로젝트 경로는 짧게(100자 이하 권장)** 합니다. Windows의 경로 길이 제한(260자) 때문입니다.
+2. 위 방법으로 패키지를 설치합니다.
+3. export zip을 **Unity 프로젝트 루트**(`Assets`와 `Packages`가 있는 폴더)에 풉니다. `Assets/NpcSim/{project_id}/`가 생기며 그 안에 `WorldSpec.npcworld.json`과 `Npcs/*.npc.json`이 들어 있습니다. 기존 파일은 덮어쓰지 않습니다.
+4. NPC GameObject에 `NpcController`를 붙이고 `definition`에 `Npcs/{npc_id}` 에셋을 넣습니다. 게임 코드에서 NPC를 가리킬 때는 에셋 이름이 아니라 `NpcDefinition`의 `npc_id` 필드를 쓰세요. Unity가 임포트한 에셋 이름을 파일 이름(`guard_kim.npc`)으로 바꾸기 때문입니다.
+5. 이벤트를 받아 UI를 그립니다.
+
+### 샘플로 먼저 보기 (약 3분)
+
+Package Manager에서 NPC Simulator Runtime을 고르고 **Samples > Basic Dialogue (uGUI) > Import**를 누릅니다. 빈 씬의 빈 GameObject에 `NpcController`와 `BasicDialogueWindow`를 붙이고, `NpcController.definition`에 샘플의 `Data/Npcs/guard_kim`을 넣은 뒤 Play를 누릅니다. 자세한 내용은 샘플 폴더의 `README.md`에 있습니다.
+
+> **확인 상태:** 이 단계들은 Unity가 없는 환경에서 문서를 쓰며 **직접 실행해 보지 못했습니다.** 패키지 테스트(EditMode, PlayMode)를 Unity에서 실행한 결과도 이 저장소에는 없습니다. CI는 Unity 라이선스 secret이 등록되지 않아 테스트 단계 전에 실패하는 상태입니다. "README만 보고 10분 안에 끝낼 수 있는가"는 측정하지 않았습니다.
+
+이벤트로 UI를 그리는 예:
 
 ```csharp
 using NpcSim;
@@ -55,8 +71,6 @@ public class MyDialogueUI : MonoBehaviour
     public void OnOptionClicked(int index) => npc.ChooseOption(index);
 }
 ```
-
-샘플을 보려면 Package Manager에서 **Samples > Basic Dialogue (uGUI) > Import**를 누릅니다.
 
 ## 동작 규칙
 
