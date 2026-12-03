@@ -150,6 +150,35 @@ class V2DashboardScriptTests(unittest.TestCase):
                 self.assertIn(rule, css)
         self.assertNotRegex(css, r"@import|url\(\s*[\"']?(?:https?:)?//")
 
+    def test_stylesheet_cascade_lets_accent_and_state_classes_override_their_defaults(self):
+        css = DASHBOARD_CSS.read_text(encoding="utf-8")
+
+        def position(token: str) -> int:
+            match = css_selector_pattern(token).search(css)
+            self.assertIsNotNone(match, f"{token} is not defined")
+            return match.start()
+
+        # updateSteps() toggles border-cyan/50 and bg-cyan/5 on .step-item, which keeps border-line bg-void/75.
+        self.assertLess(position("border-line"), position("border-cyan/50"))
+        self.assertLess(position("bg-void/75"), position("bg-cyan/5"))
+        # The same holds for every default theme colour against every accent colour (config order: void, panel,
+        # panelSoft, line, then cyan, rose, acid, amber).
+        tokens = class_tokens()
+        for family in ("border", "bg", "text"):
+            defaults = [t for t in tokens if re.fullmatch(rf"{family}-(?:void|panel|panelSoft|line)(?:/\d+)?", t)]
+            accents = [t for t in tokens if re.fullmatch(rf"{family}-(?:cyan|rose|acid|amber)(?:/\d+)?", t)]
+            for default in defaults:
+                for accent in accents:
+                    with self.subTest(default=default, accent=accent):
+                        self.assertLess(position(default), position(accent))
+        # Variants come after the plain utilities, and breakpoints grow: base < hover < focus < disabled < sm < md < lg < xl.
+        ordered = [
+            "px-3", "hover:text-cyan", "focus:outline-none", "disabled:opacity-50",
+            "sm:px-4", "md:block", "lg:px-6", "xl:grid-cols-4",
+        ]
+        positions = [position(token) for token in ordered]
+        self.assertEqual(positions, sorted(positions), ordered)
+
     def test_api_key_is_cleared_from_the_input_before_the_request_is_sent(self):
         script = v2_script()
         cleared = script.index('const apiKey = keyInput.value.trim(); keyInput.value = "";')
