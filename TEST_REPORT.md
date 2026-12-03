@@ -1,5 +1,39 @@
 # NPC Simulator Test Report
 
+## `main` `d892b5c` (PR #17·#18 merged) + T13 20-concept live benchmark — 2026-12-03
+
+Run on Windows with Python 3.11 (`UV_CONSTRAINT=constraints.txt uv run --no-project --python 3.11 --with-requirements requirements.txt python -m unittest discover -s tests`). The tree was `main` `d892b5c` (merge of PR #18 after PR #17) plus documentation changes only. The unit tests are offline and mock every model call. The T13 benchmark is the only part that called Gemini.
+
+- `python -m unittest discover -s tests`: **564 tests passed** (`Ran 564 tests ... OK` in `27.355s` on this run, `25.424s` on the earlier run of the same tree; 0 failures, 0 errors). That is 1 more than the 563 on `0a52b93`: PR #17 fixed the T0 defaults (`DEFAULT_ENUM_BASELINE = 500`, `DEFAULT_MAX_OUTPUT_TOKENS = 4096`) with its test updates and one added test; PR #18 is documentation only.
+
+### T13 live benchmark (`scripts/bench_v1_v2.py --live --mode both --limit 20`, 40 runs, `stopped: completed`)
+
+The same 20 concepts were generated once by v1 (`Orchestrator.execute_pipeline`: LLM design, LLM C#, self-healing) and once by v2 (`run_generate_npc_pipeline` plus Unity zip export), both with `gemini-3.5-flash-lite`, v2 on the confirmed defaults `500`/`4096`. Prices assumed: $0.30 per 1M input tokens, $2.50 per 1M output tokens (thinking included; no thinking tokens were reported, `0`). Total estimated cost **$0.263606** (v1 $0.228904 + v2 $0.034702). Every one of the 40 runs finished without an error. Full per-run table (all 40 rows) and notes: [docs/poc/bench-v1-v2.md](docs/poc/bench-v1-v2.md).
+
+| Metric | v1 | v2 | Change |
+| --- | --- | --- | --- |
+| Succeeded (no error) | 20/20 | 20/20 | |
+| Readiness | `NEEDS_UNITY_COMPILE` 20/20 | **`READY` 20/20 (100%)**, `issue_count = 0` 20/20, `budget_overrun = 0` 20/20 | not the same assurance (see below) |
+| Artifacts | C# 20 (`v1_cs/*.cs`) | Unity zip export 20/20 (`v2_exports/*.zip`) | stored under `outputs/`, git-ignored |
+| Mean LLM calls | **3.85** (3-5; 14 of 20 runs self-healed, 15 loops in total: 13 runs once, 1 run twice) | **1.0** (retries 0/20) | **-74.0%** |
+| Mean input tokens | 4,701.4 | 348.8 | -92.6% |
+| Mean output tokens | 4,013.9 | 652.1 | -83.8% |
+| Mean thinking tokens | 0.0 | 0.0 | not reported by the responses |
+| Median latency | 11.38 s | 2.38 s | -79.1% (4.78x faster) |
+| Mean estimated cost per NPC | $0.011445 | $0.001735 | -84.8% (about 6.6x cheaper) |
+
+- v1 `NEEDS_UNITY_COMPILE` is the top grade of the static QA and means the C# still has to be compiled in Unity. v2 `READY` means the deterministic server validation passed. The two are **not the same assurance**; neither was exercised in Unity.
+- The self-healing count is v1's whole repair loop, not only JSON parse retries; v1 parse-error retries were not counted separately.
+- Small sample: 20 concepts, one run per mode; latency is a single point in time on one network. Concept quality was not compared.
+
+### Not verified
+
+- **Unity compile success rate of the 20 v1 `.cs` files:** not measured. The files are stored (`v1_cs/<slug>.cs`); they still have to be compiled in Unity Editor or the T11 CI.
+- **Unity Editor import of the 20 v2 `.zip` files, PlayMode tests and the `unity-runtime` CI:** not executed (the workflow needs Unity license secrets that are not registered). No exported zip or runtime tarball was imported into a Unity project, and the 10-minute tester measurement was not done.
+- **No real Docker daemon was used:** the image was not built and no container was started; the Dockerfile is checked only as text.
+- **No browser generation on the dashboard v2 tab with a real Gemini key was run.** The benchmark script calls the pipeline functions directly, so the dashboard path and its job polling were not exercised against Gemini.
+- GitHub Actions on `d892b5c` were not checked for this entry.
+
 ## `main` `0a52b93` (P2 merged) + T0 live measurement — 2026-12-03
 
 Run on Windows with Python 3.11 (`UV_CONSTRAINT=constraints.txt uv run --no-project --python 3.11 --with-requirements requirements.txt python -m unittest discover -s tests`). The tree was `main` `0a52b93` (merge of P2 PR #16, after PR #13, #14 and #15) plus documentation changes only. The unit tests are offline and mock every model call. The T0 measurement is the only part that called Gemini.
