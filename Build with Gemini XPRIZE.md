@@ -1,3 +1,5 @@
+> **⚠️ 초기 XPRIZE/v1 설계 스냅샷 문서입니다.** 이 문서는 제출 당시의 초기 구상을 보존한 것이며 현재 구현과 다를 수 있습니다. 현재 구현 기준 문서는 [`README.md`](README.md)와 [`docs/design-v2.md`](docs/design-v2.md)입니다.
+
 # 📋 [Specification] NPC Design Agent Task Instruction
 
 ## 1. Persona & Goal
@@ -36,7 +38,9 @@ JSON
     
 4. **Conditional Triggers**: 친밀도(`friendship_stat`) 등의 변수에 따라 특정 대사 분기가 열리는 트리거 조건을 명시합니다.
 5. **🌟 Virtual Runtime Simulation (MOC 고도화)**: 기획자가 설계한 성격대로 대화가 안정적으로 구동되는지 사전 검증하기 위해, **'가상 플레이어 에이전트'와 'NPC 에이전트'가 주고받은 3턴 이상의 가상 대화 샌드박스 시뮬레이션 로그**를 자율 생성합니다.
-6. **Output Contract Enforcement**: 실제 구현의 `schemas.py`에 정의된 `NPC_BLUEPRINT_RESPONSE_SCHEMA`를 Gemini `response_schema`로 전달하여, 문서와 코드가 동일한 JSON 구조를 공유하도록 강제합니다.
+6. **Output Contract Enforcement**: *(초기 구상: `schemas.py`의 `NPC_BLUEPRINT_RESPONSE_SCHEMA`를 Gemini `response_schema`로 전달.)* 현재 v1은 이 상수를 사용하지 않고 `design_agent.py`의 프롬프트 JSON 계약을 따르게 한 뒤 `schemas.NpcBlueprint` Pydantic 검증으로 출력 구조를 확인합니다. 정상 생성 결과로 채택되는 blueprint는 이 검증을 통과한 것이지만, 설계 재시도가 모두 실패하면 `orchestrator.py`가 `status: "NEEDS_REVIEW"`, `qa_report.schema_valid: false`, 빈 `blueprint: "{}"`를 반환하므로 모든 경로에서 유효한 blueprint가 보장되는 것은 아닙니다. Gemini `response_schema` 기반 출력 제약은 v2(`npcdoc/gemini_schema.py`, `agents/generate.py`)에서 구현됩니다. 아래 "Shared Runtime Schema Source" 참고.
+
+> **현행화 노트 (`runtime_simulation_sandbox`):** v1에서 `design_agent.py` 프롬프트는 `validation_status`에 `EXAMPLE_ONLY`를 출력하도록 요청하며(`schemas.py`는 비어 있지 않은 문자열인지만 검증합니다), 이 필드는 실제 런타임 실행 로그가 아니라 모델이 생성한 예시 대화입니다. v2에서는 결정적 시뮬레이터(`validation/simulate.py`)로 대체되었습니다.
     
 
 ## 4. Strict Constraints (제약 조건)
@@ -100,7 +104,7 @@ JSON
     }
   },
   "runtime_simulation_sandbox": {
-    "validation_status": "PASSED",
+    "validation_status": "EXAMPLE_ONLY",
     "agent_conversations": [
       {
         "turn": 1,
@@ -124,7 +128,9 @@ JSON
 
 ### Shared Runtime Schema Source
 
-실제 서버 코드는 위 출력 스키마를 `schemas.py`의 `NPC_BLUEPRINT_RESPONSE_SCHEMA`로 관리합니다. API 입력 스키마도 같은 파일의 `GenerateNpcRequest`를 사용하며, `/api/v1/generate` 요청 본문은 아래 필드를 받습니다.
+> **현행화 노트:** 이 문서의 초기 구상은 `schemas.py`의 `NPC_BLUEPRINT_RESPONSE_SCHEMA`를 Gemini `response_schema`로 관리한다고 서술했으나, 현재 v1에는 해당 상수가 없습니다. `TEST_REPORT.md` #8~#9 기준 제거는 두 단계였습니다. (1) 초기 라이브 테스트에서 Gemini API가 `additionalProperties`를 거부해 스키마에서 이를 먼저 제거했고, (2) 그 결과 동적 키 `dialogue_system.nodes` 제약이 약해져 빈 `nodes: {}`가 생성되자 v1은 `response_schema`(`NPC_BLUEPRINT_RESPONSE_SCHEMA`) 전달을 중단하고 `design_agent.py`의 프롬프트 계약과 `schemas.NpcBlueprint` Pydantic 검증으로 전환했습니다. 최신 모델·지원 스펙에서의 `additionalProperties` 동작은 확정되지 않았으며(공식 문서와 과거 거부 보고가 상충, `docs/design-v2.md` 기준 실측 대상) 현재 API의 확정 사실로 단정하지 않습니다. 정상 생성 결과의 blueprint는 `schemas.NpcBlueprint` 검증을 통과한 것이나, 설계 재시도가 모두 실패하면 `orchestrator.py`가 `status: "NEEDS_REVIEW"`, `schema_valid: false`, 빈 `blueprint: "{}"`를 반환합니다. Gemini `response_schema` 강제는 v2의 배열 기반 모델(`npcdoc/gemini_schema.py`의 `build_npc_schema` / `npc_response_schema`, `agents/generate.py`)에서 구현되어 있습니다.
+
+실제 서버 코드의 v1 입력 스키마는 `schemas.py`의 `GenerateNpcRequest`이며, `/api/v1/generate` 요청 본문은 아래 필드를 받습니다.
 
 JSON
 
