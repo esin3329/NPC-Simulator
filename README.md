@@ -5,7 +5,7 @@ Gemini 기반 멀티 에이전트가 게임 NPC 설계서, Unity C# FSM 컨트�
 이 저장소에는 두 가지 방식이 함께 있습니다.
 
 - **v1**(`/api/v1/*`, 대시보드의 기본 화면): LLM이 NPC 설계와 C# 코드를 만듭니다. 지금도 그대로 동작합니다.
-- **v2**(`/api/v2/*`, 대시보드의 **NPC 프로젝트 (v2)** 탭): NPC를 JSON 데이터로 다루고, 서버가 결정적으로 검증한 뒤 Unity 패키지 `com.npcsim.runtime`이 읽는 파일로 내보냅니다. C# 코드는 만들지 않습니다. 설계는 [docs/design-v2.md](docs/design-v2.md)에 있습니다. **v2 API로 NPC를 새로 생성하는 기능(`POST /api/v2/projects/{pid}/npcs`)과 job 조회(`GET /api/v2/jobs/{job_id}`), 그리고 대시보드 v2 탭의 NPC 생성 화면(T12b)은 구현·병합되어 있고, Gemini를 mock한 자동 테스트와 모의 서버 브라우저 스모크를 통과했습니다. 다만 실제 Gemini API 키를 쓴 T0 재측정(38회)과 컨셉 20개 생성 품질 측정, Unity Editor·Unity CI 실행은 아직 하지 않았습니다(미확인).** 대시보드에서는 v2 탭의 **NPC 생성**으로 컨셉에서 NPC를 만들거나 v1 번들을 가져와 검증하고 Unity로 내보낼 수 있으며, API는 [v2 API](#v2-api-개발-중)로 직접 호출할 수도 있습니다.
+- **v2**(`/api/v2/*`, 대시보드의 **NPC 프로젝트 (v2)** 탭): NPC를 JSON 데이터로 다루고, 서버가 결정적으로 검증한 뒤 Unity 패키지 `com.npcsim.runtime`이 읽는 파일로 내보냅니다. C# 코드는 만들지 않습니다. 설계는 [docs/design-v2.md](docs/design-v2.md)에 있습니다. **v2 API로 NPC를 새로 생성하는 기능(`POST /api/v2/projects/{pid}/npcs`)과 job 조회(`GET /api/v2/jobs/{job_id}`), 그리고 대시보드 v2 탭의 NPC 생성 화면(T12b)은 구현·병합되어 있고, Gemini를 mock한 자동 테스트와 모의 서버 브라우저 스모크를 통과했습니다. 2026-12-03에 실제 Gemini 키로 T0 실측(38회, 모델 `gemini-3.5-flash-lite`)을 마쳤고, 스키마 수용·토큰·비용·지연은 [docs/poc/gemini-schema.md](docs/poc/gemini-schema.md)에 있습니다(기본 24/24 `READY`, 최대 World Spec 6/6 HTTP 200). 다만 컨셉 20개로 v1과 v2를 견주는 실측(T13 `--live`), Unity Editor·Unity CI 실행, 실제 Docker 빌드·실행은 아직 하지 않았습니다(미확인).** 대시보드에서는 v2 탭의 **NPC 생성**으로 컨셉에서 NPC를 만들거나 v1 번들을 가져와 검증하고 Unity로 내보낼 수 있으며, API는 [v2 API](#v2-api-개발-중)로 직접 호출할 수도 있습니다.
 
 v2를 쓰는 방법은 바로 아래 빠른 시작에, v1의 앞으로의 일정은 [v1 deprecated 일정](#v1-deprecated-일정)에 있습니다.
 
@@ -65,8 +65,8 @@ v2 설계의 원칙은 "v1은 1단계 동안 유지하고 이후 deprecated로 �
 
 | 시점 | v1 (`/api/v1/*`, v1 화면, LLM이 만든 C#) | v2 (`/api/v2/*`) |
 | --- | --- | --- |
-| 1단계 (지금) | 그대로 유지합니다. 변경과 deprecated 표시 모두 없습니다 | 프로젝트, 검증, v1 가져오기, 번들, Unity export를 쓸 수 있고, API와 대시보드 NPC 생성 화면으로 NPC 생성 job을 시작하고 조회할 수 있습니다(mock 테스트와 모의 서버 브라우저 스모크까지만 통과). 실제 Gemini 키를 쓴 T0 재측정과 생성 품질 측정은 아직 하지 않았습니다 |
-| 1단계 완료 기준을 통과한 뒤 | deprecated로 표시합니다. 표시 방법(문서, 화면, 응답 헤더)은 그때 정합니다 | 실제 Gemini 측정 결과(T0 재측정, 컨셉 20개)와 Unity CI 통과까지 갖춥니다. 대시보드의 NPC 생성 화면은 이미 있습니다 |
+| 1단계 (지금) | 그대로 유지합니다. 변경과 deprecated 표시 모두 없습니다 | 프로젝트, 검증, v1 가져오기, 번들, Unity export를 쓸 수 있고, API와 대시보드 NPC 생성 화면으로 NPC 생성 job을 시작하고 조회할 수 있습니다(자동 테스트는 mock, 실제 Gemini 호출은 T0 38회 실측뿐). T0 38회 실측([docs/poc/gemini-schema.md](docs/poc/gemini-schema.md))은 끝났지만, 컨셉 20개 v1 vs v2 실측(T13 `--live`, 하네스 `scripts/bench_v1_v2.py`는 구현됨)과 Unity Editor·CI 실행은 아직 하지 않았습니다 |
+| 1단계 완료 기준을 통과한 뒤 | deprecated로 표시합니다. 표시 방법(문서, 화면, 응답 헤더)은 그때 정합니다 | 컨셉 20개 v1 vs v2 실측(T13 `--live`)과 Unity CI 통과까지 갖춥니다. T0 재측정은 끝났고, 대시보드의 NPC 생성 화면은 이미 있습니다 |
 | 제거 | 날짜 없음. 정하기 전에는 제거하지 않습니다 | |
 
 지금 v1 NPC를 v2로 옮기는 방법은 위 빠른 시작 3단계의 **v1 가져오기**입니다. v1 번들의 조건 중 변환하지 못한 것은 `import_losses`로 남고, 사용자가 조건을 새로 넣거나 그 선택지를 지우기 전까지 `READY`가 되지 않습니다. v1이 만든 C# 코드는 v2로 옮겨지지 않습니다(v2는 C#을 만들지 않습니다). 1단계 완료 기준의 현재 판정은 [docs/design-v2.md](docs/design-v2.md#1단계-완료-기준-판정-t14)에 있고, 8개 중 확인된 것은 일부뿐입니다.
@@ -307,9 +307,13 @@ job의 `status`는 `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED` 중 하나이고 `
 - **시간 상한은 `GENERATION_JOB_DEADLINE_SECONDS`(기본 300초)입니다.** v1 job과 같은 값이며, 넘으면 job이 `FAILED`, `error_code: "timeout"`으로 끝납니다.
 - **`client_api_key`는 저장하지 않습니다.** job, 응답, job 파일, 로그 어디에도 남기지 않으며 오류 로그에서는 `[REDACTED]`로 가립니다. 앞뒤 공백만 있는 키는 `422`입니다.
 - **재시작 시 job 상태를 복구합니다.** 파일 저장 모드(`PERSIST_GENERATIONS`)이고 `PERSIST_GENERATION_JOBS=true`이면 job 상태를 `outputs/v2/.jobs/`에 기록합니다. 재시작하면 끝나지 않은 job은 `FAILED`, `error_code: "interrupted"`가 되고, `COMPLETED` job은 그 NPC 리비전이 아직 저장되어 있을 때만 남으며 없으면 `FAILED`, `error_code: "result_missing"`입니다. 메모리 모드나 `PERSIST_GENERATION_JOBS=false`에서는 파일을 쓰지 않아 재시작하면 job이 사라집니다. 보관 기간과 개수는 v1과 같은 `JOB_RETENTION_SECONDS`, `MAX_RETAINED_JOBS`를 씁니다.
-- **생성 환경 변수** (둘 다 `.env.example`에 있고, 값은 T0 실측 뒤에 정할 자리표시입니다): `V2_GENERATE_MAX_OUTPUT_TOKENS`는 호출 1회의 출력 토큰(thinking 포함) 상한입니다. 비워 두면 상한을 보내지 않고, 값은 256 이상입니다. `V2_SCHEMA_ENUM_BASELINE`(기본 100)은 `response_schema`에 enum으로 담는 World Spec 이름(상태, 변수 키, 팩션, 액션)의 총수 기준선으로, 넘으면 변수, 팩션, 액션, 상태 순으로 enum을 일반 문자열로 바꾸고 허용 값은 프롬프트에 적습니다.
+- **생성 환경 변수** (둘 다 `.env.example`에 있습니다. 기본값은 2026-12-03 T0 38회 실측으로 확정했습니다, [docs/poc/gemini-schema.md](docs/poc/gemini-schema.md)): `V2_GENERATE_MAX_OUTPUT_TOKENS`(기본 `4096`, 최소 `256`)는 호출 1회의 출력 토큰(thinking 포함) 상한입니다. 실측에서 상한 없이 호출한 30회의 출력은 최대 1,333 토큰이었고, `4096`은 정상 출력에는 여유가 있으면서 출력이 폭주할 때의 상한 역할을 합니다(`512`에서는 1건이 `MAX_TOKENS`로 잘렸습니다). `V2_SCHEMA_ENUM_BASELINE`(기본 `500`)은 `response_schema`에 enum으로 담는 World Spec 이름(상태, 변수 키, 팩션, 액션)의 총수 기준선입니다. 문서 한도까지 큰 World Spec(enum 452개)이 400 없이 6/6 통과해 정했고, 기준선을 넘거나 낮게 덮어쓰면 변수, 팩션, 액션, 상태 순으로 enum을 일반 문자열로 바꾸고 허용 값은 프롬프트에 적습니다. 생성 예산 초과는 재시도하지 않고 info로만 남기는 방식을 유지합니다(실측 초과 0건).
 
-**아직 확인하지 못한 것:** 위 생성은 Gemini를 mock한 자동 테스트로만 확인했습니다. 실제 Gemini 키로 한 T0 재측정(스키마 수용, 토큰, 비용)과 컨셉 20개 생성 실측은 하지 않았고, 지금은 `scripts/poc_gemini_schema.py`가 계획(38회)만 보여 줍니다(`--live` 없이는 호출하지 않음). Unity 2022.3 LTS와 CI 검증도 아직 실행하지 못했습니다.
+**T0 실측으로 확인한 것(2026-12-03, `scripts/poc_gemini_schema.py --live`, `main` `0a52b93`):** `gemini-3.5-flash-lite`로 38/38 호출이 HTTP 200이었고(400 0건, 자동 재시도 없음, 샘플링 파라미터 미전송), 기본 스키마 24/24가 검증 `READY`였습니다(지연 중앙 2.0초, 호출당 약 $0.0018). 최대 크기 World Spec(enum 452)은 6/6 HTTP 200이고 5/6이 `READY`(1건은 `depth_exceeded`로 실제 파이프라인에서는 재시도 대상)였습니다. `max_output_tokens` 8회는 상한 초과가 0건이었고 `512`에서만 1건이 `MAX_TOKENS`로 잘렸습니다. 총 추정 비용은 $0.079936입니다. 표본이 작고(고유 컨셉 8개) 스키마 수용 PoC이므로 생성 품질 측정이 아닙니다. 수치 전체는 [docs/poc/gemini-schema.md](docs/poc/gemini-schema.md)에 있습니다.
+
+**아직 확인하지 못한 것:** 컨셉 20개로 v1과 v2를 견주는 `--live` 실측(T13, `scripts/bench_v1_v2.py`는 PR #15로 구현·mock 테스트까지만 했고 `--live`는 실행하지 않았습니다), 그리고 v1 C#의 Unity 컴파일 성공률은 재지 못했습니다. Unity 2022.3 LTS와 Unity 6의 컴파일·PlayMode 실행과 Unity CI(T11, 라이선스 secret 필요)도 아직 실행하지 못했습니다. 실제 Gemini 키로 한 브라우저 생성도 하지 않았습니다.
+
+**P2에서 더한 것(자동 테스트로만 확인):** 대시보드는 외부 CDN 없이 로컬 CSS와 SVG 아이콘([static/dashboard.css](static/dashboard.css))만 쓰고, 응답에 Content-Security-Policy와 보안 헤더를 붙입니다(PR #16). Dockerfile은 비루트 사용자(`10001:10001`)로 실행하고 `exec uvicorn`으로 SIGTERM을 직접 받습니다(PR #13). T13 벤치마크 하네스 `scripts/bench_v1_v2.py`는 `--live` 없이는 아무것도 보내지 않습니다(PR #15). Docker 이미지를 실제로 빌드하거나 컨테이너를 실행해 보지는 않았습니다(Dockerfile 내용을 검사하는 테스트 `tests/test_dockerfile.py`만 있습니다).
 
 저장 방식은 `PERSIST_GENERATIONS`를 따릅니다. 현재 방식은 `/api/v1/health`의 `v2_storage`(`file` 또는 `memory`)로 확인합니다.
 

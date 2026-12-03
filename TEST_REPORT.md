@@ -1,5 +1,43 @@
 # NPC Simulator Test Report
 
+## `main` `0a52b93` (P2 merged) + T0 live measurement — 2026-12-03
+
+Run on Windows with Python 3.11 (`UV_CONSTRAINT=constraints.txt uv run --no-project --python 3.11 --with-requirements requirements.txt python -m unittest discover -s tests`). The tree was `main` `0a52b93` (merge of P2 PR #16, after PR #13, #14 and #15) plus documentation changes only. The unit tests are offline and mock every model call. The T0 measurement is the only part that called Gemini.
+
+- `python -m unittest discover -s tests`: **563 tests passed** (`Ran 563 tests ... OK`; 0 failures, 0 errors). That is 35 more than the 528 on `c7b643e`: PR #13 Dockerfile 7, PR #15 T13 benchmark 21, PR #16 dashboard and CSP 7. The suite also covers the T0 setting change (`DEFAULT_ENUM_BASELINE = 500`, `DEFAULT_MAX_OUTPUT_TOKENS = 4096`), which lands in a parallel PR that touches no file of this one.
+- `python scripts/poc_gemini_schema.py` and `python scripts/bench_v1_v2.py` without `--live`: both **exit 0** and sent nothing (dry run; the key file is not read).
+
+### T0 live measurement (`scripts/poc_gemini_schema.py --live --out outputs/t0`, 38 calls, `stopped: completed`)
+
+Model `gemini-3.5-flash-lite` for all 38 calls (`requested_model = model_version`). No sampling parameter was sent and nothing was retried automatically. The schema has no `maxItems` (only `minItems: 1` on the top-level `nodes`). Prices assumed: $0.30 per 1M input tokens, $2.50 per 1M output tokens (thinking included). Full tables and the decisions are in [docs/poc/gemini-schema.md](docs/poc/gemini-schema.md). The result file is under `outputs/`, which git ignores, so it is not in the repository.
+
+| Group | Calls | HTTP 200 / 400 | Parsed / valid | Validation `READY` | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `baseline` (14 enum values) | 24 | 24 / 0 | 24 / 24 | **24/24** | `enum_violations` 0, `budget_overrun_calls` 0, `auto_set_state` 0, `finish_reason` `STOP` 24; 3-5 nodes (mean 3.88); median 2.0 s (1.39-4.41); mean input 345, mean output 683 (352-1,333) tokens; $0.00181065 per call |
+| `max_world_spec` (50 states, 200 variables, 100 actions, 100 factions + 2 built-in actions = 452 enum values, `enum_baseline` 10,000) | 6 | **6 / 0** | 6 / 6 | 5/6 | `enum_violations` 0; the one `FAILED` (call 30, 6 nodes) is `depth_exceeded`, a content finding the real pipeline sends back with `previous_error`, not a schema rejection; median 2.35 s; mean input 6,668, mean output 735 (509-1,062) tokens; $0.00383722 per call |
+| `max_output_tokens` (16384, 4096, 1536, 512, two calls each) | 8 | 8 / 0 | 7 / 7 | 7/8 | `over_max_output_tokens` **0**; 16384, 4096 and 1536 are 6/6 `STOP` + `READY`; at 512 one call stopped at `MAX_TOKENS` (496 tokens, JSON cut, `parsed=False`) and the other finished with `STOP` + `READY` (370 tokens); $0.00168213 per call |
+
+- Total estimated cost: **$0.079936** (24 × $0.00181065 + 6 × $0.00383722 + 8 × $0.00168213).
+- Thinking tokens were not reported in any response (`None`), so the cost estimate counts output tokens only.
+- Settings fixed by this run: `V2_SCHEMA_ENUM_BASELINE = 500`, `V2_GENERATE_MAX_OUTPUT_TOKENS = 4096` (minimum 256), generation budget check stays a soft check (0 overruns in 37 parsed calls).
+- Small sample: 8 distinct concepts in 38 calls. This measures schema acceptance and stability, not generation quality, and not v1 against v2.
+
+### What the tests cover (added since `c7b643e`)
+
+| Area | Covered by mock or offline tests |
+| --- | --- |
+| Dockerfile hardening (PR #13, `tests/test_dockerfile.py`) | 7 tests read the `Dockerfile`: runs as the numeric non-root user `10001:10001`; the system account is created with fixed ids; only `outputs/` is writable by that user; `CMD` is `exec uvicorn` with a `PORT` default; Python runtime environment variables; the health check targets `/api/v1/health`; no risky or interactive install commands. These are static checks of the file; no image was built |
+| T13 benchmark harness (PR #15, `tests/test_v2_bench_script.py`) | 21 offline tests with Gemini, `Orchestrator` and the v2 generation mocked: 20 distinct concepts starting with the T0 ones, the limit clamped to 1-20, nothing sent, read or written without `--live`, a missing key exits 2, the key from the env file, results saved after every run, the first 429 or rejection stops the run, key masking in outputs and generated C#, v1 runs in a temporary directory, the cost counts thinking tokens at the output price, the report states what was not measured. The script never ran against Gemini |
+| Dashboard without CDN and CSP (PR #16, `tests/test_v2_dashboard.py`, 15 tests in total, 7 added) | The page loads nothing from external hosts; the local icon renderer draws every icon the page uses with safe DOM APIs; every utility class the page uses is defined in `static/dashboard.css`; the stylesheet defines the theme and the reset; the cascade order lets accent and state classes override their defaults; dashboard assets are served locally with `X-Content-Type-Options: nosniff`; the page carries a strict `Content-Security-Policy` (`frame-ancestors 'none'`, `object-src 'none'`, `connect-src 'self'`). These are static and header checks; no browser rendered the page for this entry |
+
+### Not verified
+
+- **The T13 comparison on 20 concepts (`scripts/bench_v1_v2.py --live`, v1 against v2) has not been run.** There is no live pipeline success rate, no calls-per-generation average, and no v1 Unity compile rate. T0 is a schema acceptance measurement with no retries; its 24/24 `READY` is not the acceptance criterion 3 result.
+- **No Unity Editor and no Unity CI run.** The Unity 2022.3 LTS and Unity 6 compile and PlayMode tests (T11) have not been executed (the `unity-runtime` workflow needs license secrets that are not registered), and no exported zip or runtime tarball was imported into a Unity project.
+- **No real Docker daemon was used.** The image was not built and no container was started; the Dockerfile is checked only as text.
+- **No browser generation with a real Gemini key has been run**, and the dashboard was not opened in a browser after the PR #16 change for this entry.
+- GitHub Actions on `0a52b93` were not checked for this entry.
+
 ## P0, P1 Wave 1 and Wave 2 merged: verification on `main` `c7b643e` — 2026-12-03
 
 Run on Windows with Python 3.11 (`UV_CONSTRAINT=constraints.txt uv run --no-project --python 3.11 --with-requirements requirements.txt python -m unittest discover -s tests`). The tree was `main` `c7b643e` (merge of PR #12, which follows PR #11) plus this documentation change only. No Gemini key was configured and **no external Gemini request was made**; every model call in these tests is mocked.
