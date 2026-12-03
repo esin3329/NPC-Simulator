@@ -137,4 +137,4 @@ unity test <project> --mode EditMode
 unity test <project> --mode PlayMode
 ```
 
-CI(`.github/workflows/unity-runtime.yml`)는 Unity 2022.3과 Unity 6에서 테스트를 돌립니다. 이때 모든 asmdef에 `-warnaserror+`를 걸어 경고를 오류로 처리합니다. `runtime-v*` 태그를 push하면 `.tgz`를 만들고, 태그 버전이 `package.json`의 `version`과 같아야 합니다. CI에 필요한 secret은 `UNITY_LICENSE`, `UNITY_EMAIL`, `UNITY_PASSWORD`입니다.
+CI(`.github/workflows/unity-runtime.yml`)는 Unity 2022.3과 Unity 6에서 테스트를 돌립니다. 지금은 Unity 라이선스 secret이 없어 **수동 실행만** 되도록 해 두었습니다(자동 실행으로 되돌리는 방법은 워크플로 파일 위쪽 주석). 이때 모든 asmdef에 `-warnaserror+`를 걸어 경고를 오류로 처리합니다. `runtime-v*` 태그를 push하면 `.tgz`를 만들고, 태그 버전이 `package.json`의 `version`과 같아야 합니다. CI에 필요한 secret은 `UNITY_LICENSE`, `UNITY_EMAIL`, `UNITY_PASSWORD`입니다.

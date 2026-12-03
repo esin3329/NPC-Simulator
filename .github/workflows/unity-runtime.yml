@@ -14,17 +14,13 @@
 # runs Unity in a unityci/editor image chosen by tag; neither is pinned by content.
 name: unity-runtime
 
+# Manual only for now: the Unity license secrets are not set, so automatic runs on push and
+# pull requests would only fail. To run it on every push again, set the three secrets and
+# restore these triggers:
+#   push:          branches: [main], tags: ["runtime-v*"], paths: ["unity/**", this file]
+#   pull_request:  paths: ["unity/**", this file]
+# (The Pack .tgz job runs only for a runtime-v* tag, so it also needs the push trigger.)
 on:
-  push:
-    branches: [main]
-    tags: ["runtime-v*"]
-    paths:
-      - "unity/**"
-      - ".github/workflows/unity-runtime.yml"
-  pull_request:
-    paths:
-      - "unity/**"
-      - ".github/workflows/unity-runtime.yml"
   workflow_dispatch:
 
 permissions:
