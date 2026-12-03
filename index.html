@@ -1116,6 +1116,7 @@
         let view = 0; // grows on every screen change, so that late responses are ignored
         let opened = false;
         let tracking = null; // the polling of one generation job, see trackJob
+        let trackingEpoch = 0; // grows on every cancelTracking(), even when nothing is being polled
         let serverHasApiKey = null; // true/false from /api/v1/health; null when it could not be read
 
         const STYLE = {
@@ -1170,6 +1171,7 @@
         const TRACKING_STOPPED = "화면 추적만 중단되며 서버가 이미 접수한 작업은 계속 실행될 수 있습니다. 결과는 'NPC 목록'에서 확인하세요.";
         // Stops the polling timer and any request in flight. The server keeps running the job.
         function cancelTracking() {
+          trackingEpoch += 1; // a start request still in flight sees this and does not begin polling
           const run = tracking;
           if (!run) return;
           tracking = null;
@@ -1519,7 +1521,8 @@
         // What the generation start request's errors mean here; humanMessage covers the other screens.
         function generateMessage(error) {
           const text = describeDetail(error.detail);
-          const wait = error.retryAfter ? `${error.retryAfter}초 후` : "잠시 후";
+          const seconds = Number(error.retryAfter);
+          const wait = !error.retryAfter ? "잠시 후" : seconds >= 120 ? `약 ${Math.ceil(seconds / 60)}분 후` : `${error.retryAfter}초 후`;
           if (error.status === 503 && /client_api_key|GEMINI_API_KEY|GOOGLE_API_KEY/.test(text)) {
             return "API 키가 없어 생성할 수 없습니다. 서버에 기본 키가 설정돼 있지 않으니 'API 키' 칸에 본인 키를 입력하세요.";
           }
@@ -1540,6 +1543,8 @@
         // job finishes, the screen changes, or cancelTracking() runs. `hooks`: progress(job, seconds,
         // retrying), finished(job), lost(message) and stopped().
         function trackJob(jobId, token, hooks) {
+          cancelTracking(); // never two loops
+          if (stale(token) || byId("v2App").hidden) { hooks.stopped(); return; }
           const run = { timer: null, controller: new AbortController(), started: performance.now(), failures: 0, stopped: hooks.stopped };
           tracking = run;
           const live = () => tracking === run && !stale(token);
@@ -1643,7 +1648,7 @@
           const formAlert = el("p", { role: "alert", class: "rounded-md border border-rose/50 bg-rose/10 px-3 py-2 text-sm text-rose", hidden: true });
           const showError = (message) => { formAlert.textContent = message || ""; formAlert.hidden = !message; };
           const progress = el("div", { role: "status", "aria-live": "polite", class: "grid gap-1 text-sm text-cyan" });
-          const stop = button("화면 추적 중단", () => cancelTracking(), "button", { hidden: true });
+          const stop = button("화면 추적 중단", () => { cancelTracking(); submit.focus(); }, "button", { hidden: true });
           const results = el("div", { class: "grid gap-3" });
           const submit = el("button", { type: "submit", class: STYLE.primary }, "NPC 생성 시작");
           const form = el("form", { class: "grid gap-3", novalidate: true },
@@ -1655,11 +1660,13 @@
 
           const settle = () => { stop.hidden = true; submit.disabled = false; };
           function watch(job) {
+            let lastStage = "queued";
+            let lastMessage = "";
             stop.hidden = false;
             trackJob(job.job_id, token, {
               progress(current, seconds, note) {
-                const shown = current || { job_id: job.job_id, stage: "queued" };
-                const stage = STAGES[shown.stage] || shown.message || shown.stage;
+                if (current) { lastStage = current.stage; lastMessage = current.message || ""; }
+                const stage = STAGES[lastStage] || lastMessage || lastStage;
                 progress.replaceChildren(el("p", { class: "font-semibold" }, `${stage}…`),
                   el("p", { class: STYLE.muted }, `job_id ${job.job_id} · 경과 ${seconds}초`),
                   note ? el("p", { class: "text-amber" }, note) : null);
@@ -1673,12 +1680,14 @@
                   npcId.check();
                   results.replaceChildren(completedCard(project, done));
                 } else {
+                  say("");
                   progress.replaceChildren(el("p", { class: "font-semibold" }, "생성이 실패했습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`));
                   results.replaceChildren(failedCard(done));
                 }
               },
               lost(message) {
                 settle();
+                say("");
                 progress.replaceChildren(el("p", { class: "font-semibold" }, "화면 추적을 멈췄습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`));
                 const lostCard = card("작업 상태를 알 수 없습니다", el("p", { class: "text-sm" }, message));
                 lostCard.setAttribute("role", "alert");
@@ -1686,6 +1695,7 @@
               },
               stopped() {
                 settle();
+                say("");
                 progress.replaceChildren(el("p", { class: "font-semibold" }, "화면 추적을 중단했습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`),
                   el("p", { class: "text-amber" }, TRACKING_STOPPED));
               },
@@ -1722,6 +1732,7 @@
             submit.disabled = true;
             say("생성 작업을 보내는 중입니다.");
             let job;
+            const submitEpoch = trackingEpoch;
             try {
               // This request is not queued (see mayCompute), so the body is read synchronously by fetch and the key
               // can be dropped from the payload right away.
@@ -1736,6 +1747,17 @@
               return;
             }
             if (stale(token)) return; // the screen changed; the server still runs the job
+            if (byId("v2App").hidden || trackingEpoch !== submitEpoch) {
+              // Left for the v1 tab (or left and came back) while the request was in flight: do not poll.
+              settle();
+              say("");
+              progress.replaceChildren(
+                el("p", { class: "font-semibold" }, "화면 추적을 중단했습니다."),
+                el("p", { class: STYLE.muted }, `job_id ${job.job_id}`),
+                el("p", { class: "text-amber" }, TRACKING_STOPPED),
+              );
+              return;
+            }
             say("생성 작업을 접수했습니다.");
             watch(job);
           });
@@ -1937,7 +1959,9 @@
 
         async function checkStorageMode() {
           try {
-            const health = await (await fetch(`${base}/api/v1/health`)).json();
+            const response = await fetch(`${base}/api/v1/health`);
+            if (!response.ok) throw new Error("health is unavailable");
+            const health = await response.json();
             byId("v2Banner").hidden = health.v2_storage !== "memory";
             serverHasApiKey = Boolean(health.checks?.gemini_api_key);
           } catch {

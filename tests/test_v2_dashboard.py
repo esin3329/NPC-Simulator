@@ -66,6 +66,26 @@ class V2DashboardScriptTests(unittest.TestCase):
         self.assertIn("startsJob", script)
         self.assertRegex(script, r"mayCompute = \(method, path\) =>\s*!startsJob\(method, path\)")
 
+    def test_a_start_request_in_flight_cannot_begin_polling_after_leaving_for_v1(self):
+        script = v2_script()
+        # cancelTracking() counts every call, also when no job is being polled yet.
+        cancel = script[script.index("function cancelTracking()"):]
+        cancel = cancel[: cancel.index("\n        }\n")]
+        self.assertLess(cancel.index("trackingEpoch += 1"), cancel.index("if (!run) return;"))
+        # The submit handler remembers the epoch before the request and checks it, and the tab, after the reply.
+        remembered = script.index("const submitEpoch = trackingEpoch;")
+        sent = script.index('getJson("POST", `${projectPath(project)}/npcs`')
+        checked = script.index('if (byId("v2App").hidden || trackingEpoch !== submitEpoch)')
+        started = script.index("watch(job);", checked)
+        self.assertLess(remembered, sent)
+        self.assertLess(sent, checked)
+        self.assertLess(checked, started)
+        # trackJob itself refuses a hidden dashboard and never leaves a second loop running.
+        track = script[script.index("function trackJob("):]
+        track = track[: track.index("tracking = run;")]
+        self.assertIn("cancelTracking();", track)
+        self.assertIn('stale(token) || byId("v2App").hidden', track)
+
 
 class V2DashboardPageTests(unittest.TestCase):
     def setUp(self):
@@ -112,6 +132,7 @@ class V2DashboardPageTests(unittest.TestCase):
             "storage_error",
             "interrupted",
             "result_missing",
+            "internal_error",
         ):
             with self.subTest(code=code):
                 self.assertRegex(script, rf"\b{code}: \"")
