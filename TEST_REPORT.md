@@ -1,5 +1,29 @@
 # NPC Simulator Test Report
 
+## P0 and P1 Wave 1 merged: verification on `main` `7f9fafc` — 2026-12-03
+
+Run on Windows with Python 3.11 (`UV_CONSTRAINT=constraints.txt uv run --no-project --python 3.11 --with-requirements requirements.txt python -m unittest discover -s tests`). The tree was `main` `7f9fafc` (merge of PR #10) plus this documentation change only. No Gemini key was configured and **no external Gemini request was made**; every model call in these tests is mocked.
+
+- `python -m unittest discover -s tests`: **520 tests passed** (0 failures, 0 errors).
+- Merged since the 2026-12-01 report: P0 PR #7 (root `LICENSE` and repo hygiene tests) and PR #8 (documentation sync, no code); P1 Wave 1 PR #9 (T0 script revision) and PR #10 (v2 generation pipeline and API). PR #6 (`maxItems` removal and the generation agent, T1b/T2) was merged earlier the same day.
+
+### What the tests cover
+
+| Area | Covered by mock or offline tests |
+| --- | --- |
+| Repo hygiene (PR #7, `tests/test_repo_hygiene.py`) | Root `LICENSE` is MIT and equals the Unity runtime package's license text. `.gitignore` is evaluated with `git check-ignore` (secrets, history and outputs ignored; `.env.example`, the license and the runtime package not ignored). `.dockerignore` is evaluated with a semantic matcher (last matching rule wins, negation, wildcards): secrets, history and outputs stay out of the image, while the example file, license and Unity runtime reach it; later negations that would unprotect `.env` and wildcards that would swallow the runtime package are detected |
+| T0 script (PR #9, `tests/test_v2_t0_script.py`) | The plan is 38 calls, all on the main model (baseline 24 + `max_world_spec` 6 + adaptive 8). The max World Spec has 50 states, 200 variables, 100 actions and 100 factions with every enum kept. A 400 on it leads to enum demotion; no 400 leads to the `max_output_tokens` check; a schema without enums that is still refused stops the stage. No sampling parameter is sent. Hard call limit, stop on the first 429 or a rejected key, and the key is masked in every output (also a key-shaped string that is not the key in use). Without `--live` nothing is sent and no key is read |
+| Generation agent (PR #6/#10, `tests/test_v2_generate.py`) | Schema without `maxItems`; budget stated in the prompt; over-budget documents kept with an info finding; reference errors (undeclared variable, action, faction), broken links, cycles, unreachable nodes and depth over the limit are sent back with `previous_error`, at most 2 retries, then `GenerationFailed`; quota errors are not retried here; input, output and thinking tokens are summed over attempts |
+| Pipeline and jobs (PR #10, `tests/test_v2_pipeline.py`) | Job runs to a stored revision `r1`; stage reporting; timeout (`error_code: "timeout"`) from the job deadline; Gemini and storage errors map to codes with fixed messages; v1 and v2 share `MAX_ACTIVE_JOBS` and the hourly limit; slots are given back after failures, startup failures and shutdown races; shutdown waits for running jobs and refuses new ones; restart recovery (`outputs/v2/.jobs/`: unfinished jobs become `interrupted`, completed jobs are kept only while their exact revision exists, otherwise `result_missing`); retention; two jobs generating the same NPC name at once both complete under different ids; the client key appears in no log, response or job file |
+| v2 routes (PR #10, `tests/test_v2_api.py`) | `POST /api/v2/projects/{pid}/npcs` answers 202 with `Location: /api/v2/jobs/{job_id}`, in file and memory mode; `GET /api/v2/jobs/{job_id}` is invisible to other sessions (404); 404, 409, 422, 413, 503 (no key) and 429 with `Retry-After`; a running v1 job blocks v2 and the reverse; a padded `client_api_key` is trimmed and a whitespace-only one is refused (422) without echoing it; a taken explicit `npc_id` is 409 and a case twin 422; concurrent automatic `npc_id` collisions are retried |
+
+### Not verified
+
+- **No live Gemini call was made.** `scripts/poc_gemini_schema.py --live` (the 38-call T0 re-measurement) has not been run, so the schema acceptance of `gemini-3.5-flash-lite` on the current schema, the enum baseline (`V2_SCHEMA_ENUM_BASELINE`, default 100 is a placeholder), `V2_GENERATE_MAX_OUTPUT_TOKENS`, token and cost figures, and generation quality on 20 concepts are unmeasured. "Average model calls per generation ≤ 2" holds only for the mocked scripts.
+- **No Unity Editor and no Unity CI run.** The Unity 2022.3 LTS and Unity 6 compile and PlayMode tests have not been executed (as recorded in `docs/design-v2.md`, the `unity-runtime` workflow stops at its license-secret check because the secrets are not registered), and no exported zip or runtime tarball was imported into a Unity project.
+- The dashboard v2 tab has no generation screen on `main` (T12b is separate work), so the generation API was not exercised from a browser.
+- GitHub Actions on `7f9fafc` were not checked for this entry.
+
 ## Dashboard v2 tab (design-v2 T12) — 2026-11-29
 
 Run on Windows with Python 3.11 (`-c constraints.txt`) against a local Uvicorn server in the desktop app's built-in Chromium browser. No Gemini key was set and no live model call was made. The tab uses the v2 API plus the existing `/api/v1/health`. The first version needed no server change; two follow-ups did (below). In `index.html` the only change to the v1 markup is `id="v1App"` on its `<main>`.

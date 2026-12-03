@@ -5,7 +5,7 @@ Gemini 기반 멀티 에이전트가 게임 NPC 설계서, Unity C# FSM 컨트�
 이 저장소에는 두 가지 방식이 함께 있습니다.
 
 - **v1**(`/api/v1/*`, 대시보드의 기본 화면): LLM이 NPC 설계와 C# 코드를 만듭니다. 지금도 그대로 동작합니다.
-- **v2**(`/api/v2/*`, 대시보드의 **NPC 프로젝트 (v2)** 탭): NPC를 JSON 데이터로 다루고, 서버가 결정적으로 검증한 뒤 Unity 패키지 `com.npcsim.runtime`이 읽는 파일로 내보냅니다. C# 코드는 만들지 않습니다. 설계는 [docs/design-v2.md](docs/design-v2.md)에 있습니다. **v2에서 NPC를 새로 생성하는 기능은 아직 없습니다.** 지금은 v1 번들을 가져와 검증하고 Unity로 내보냅니다.
+- **v2**(`/api/v2/*`, 대시보드의 **NPC 프로젝트 (v2)** 탭): NPC를 JSON 데이터로 다루고, 서버가 결정적으로 검증한 뒤 Unity 패키지 `com.npcsim.runtime`이 읽는 파일로 내보냅니다. C# 코드는 만들지 않습니다. 설계는 [docs/design-v2.md](docs/design-v2.md)에 있습니다. **v2 API로 NPC를 새로 생성하는 기능(`POST /api/v2/projects/{pid}/npcs`)과 job 조회(`GET /api/v2/jobs/{job_id}`)는 구현되어 있고 Gemini를 mock한 자동 테스트를 통과했습니다. 다만 대시보드 v2 탭에는 아직 생성 화면이 없고(별도 진행 중), 실제 Gemini API로 한 생성 품질 측정(T0)도 아직 하지 않았습니다.** 그래서 대시보드에서는 지금 v1 번들을 가져와 검증하고 Unity로 내보내며, 생성은 [v2 API](#v2-api-개발-중)로 직접 호출합니다.
 
 v2를 쓰는 방법은 바로 아래 빠른 시작에, v1의 앞으로의 일정은 [v1 deprecated 일정](#v1-deprecated-일정)에 있습니다.
 
@@ -65,8 +65,8 @@ v2 설계의 원칙은 "v1은 1단계 동안 유지하고 이후 deprecated로 �
 
 | 시점 | v1 (`/api/v1/*`, v1 화면, LLM이 만든 C#) | v2 (`/api/v2/*`) |
 | --- | --- | --- |
-| 1단계 (지금) | 그대로 유지합니다. 변경과 deprecated 표시 모두 없습니다 | 프로젝트, 검증, v1 가져오기, 번들, Unity export를 쓸 수 있습니다. NPC 생성은 아직 없습니다 |
-| 1단계 완료 기준을 통과한 뒤 | deprecated로 표시합니다. 표시 방법(문서, 화면, 응답 헤더)은 그때 정합니다 | NPC 생성까지 갖춥니다 |
+| 1단계 (지금) | 그대로 유지합니다. 변경과 deprecated 표시 모두 없습니다 | 프로젝트, 검증, v1 가져오기, 번들, Unity export를 쓸 수 있고, API로 NPC 생성 job을 시작하고 조회할 수 있습니다(mock 테스트까지만 통과). 대시보드의 생성 화면과 실제 Gemini 측정은 아직 없습니다 |
+| 1단계 완료 기준을 통과한 뒤 | deprecated로 표시합니다. 표시 방법(문서, 화면, 응답 헤더)은 그때 정합니다 | 대시보드의 NPC 생성 화면과 실제 Gemini 측정 결과까지 갖춥니다 |
 | 제거 | 날짜 없음. 정하기 전에는 제거하지 않습니다 | |
 
 지금 v1 NPC를 v2로 옮기는 방법은 위 빠른 시작 3단계의 **v1 가져오기**입니다. v1 번들의 조건 중 변환하지 못한 것은 `import_losses`로 남고, 사용자가 조건을 새로 넣거나 그 선택지를 지우기 전까지 `READY`가 되지 않습니다. v1이 만든 C# 코드는 v2로 옮겨지지 않습니다(v2는 C#을 만들지 않습니다). 1단계 완료 기준의 현재 판정은 [docs/design-v2.md](docs/design-v2.md#1단계-완료-기준-판정-t14)에 있고, 8개 중 확인된 것은 일부뿐입니다.
@@ -261,7 +261,7 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 
 ## v2 API (개발 중)
 
-`/api/v2`는 NPC를 데이터 문서로 다룹니다(`docs/design-v2.md`). v1 API와 v1 대시보드 화면은 그대로이고, 대시보드 위쪽의 **NPC 프로젝트 (v2)** 탭에서 프로젝트, 검증 결과, v1 가져오기, 번들, Unity export, 삭제를 다룰 수 있습니다. 지금 있는 것은 프로젝트, World Spec, NPC 조회·삭제, 검증, v1 번들 가져오기, 프로젝트 번들 다운로드·복원입니다. **생성과 job 조회는 아직 없습니다.** 모든 문서는 서명 세션 쿠키별로 분리됩니다.
+`/api/v2`는 NPC를 데이터 문서로 다룹니다(`docs/design-v2.md`). v1 API와 v1 대시보드 화면은 그대로이고, 대시보드 위쪽의 **NPC 프로젝트 (v2)** 탭에서 프로젝트, 검증 결과, v1 가져오기, 번들, Unity export, 삭제를 다룰 수 있습니다. 지금 있는 것은 프로젝트, World Spec, NPC 조회·삭제, 검증, v1 번들 가져오기, 프로젝트 번들 다운로드·복원, **NPC 생성 job과 job 조회**입니다. 생성은 API로만 호출할 수 있고, 대시보드 v2 탭에는 아직 생성 화면이 없습니다. 모든 문서는 서명 세션 쿠키별로 분리됩니다.
 
 | 라우트 | 설명 |
 | --- | --- |
@@ -269,6 +269,8 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 | `GET /api/v2/projects`, `GET`·`DELETE /api/v2/projects/{pid}` | 목록, 조회, 삭제(**되돌릴 수 없음**) |
 | `PUT /api/v2/projects/{pid}/world-spec` | `If-Match: "r1"` 필수. 저장 후 프로젝트의 모든 NPC를 다시 검증합니다. 리비전이 어긋나면 `412` |
 | `GET /api/v2/projects/{pid}/npcs`, `GET`·`DELETE .../npcs/{npc_id}` | NPC 목록, 최신 리비전과 검증 리포트, 삭제(**모든 리비전, 되돌릴 수 없음**). 목록의 `readiness`는 저장된 리포트의 값이고, 아직 계산하지 않았으면 `null`입니다(목록 조회는 검증하지 않으며, NPC를 조회하면 계산됩니다). `latest_revision_at`, `import_loss_count`도 담깁니다 |
+| `POST /api/v2/projects/{pid}/npcs` | NPC 하나를 생성하는 job을 시작합니다. `202`와 `Location: /api/v2/jobs/{job_id}`, job 본문을 반환합니다. 아래 "NPC 생성"을 보세요 |
+| `GET /api/v2/jobs/{job_id}` | 생성 job의 상태. 다른 세션의 job이거나 없으면 `404` |
 | `GET .../npcs/{npc_id}/revisions[/{rev}]` | 리비전 이력 |
 | `POST /api/v2/validate` | `{world_spec, npc_document, max_depth?}`. 저장하지 않고 검사합니다 |
 | `POST /api/v2/projects/{pid}/imports` | v1 번들을 기존 프로젝트에 가져오거나(`?npc_id=`로 이름 지정), v2 프로젝트 번들을 새 ID나 빈 프로젝트에 복원합니다. 기존 프로젝트에 복원하면 이름과 World Spec을 덮어쓰므로 `If-Match`가 필요합니다(`428`/`412`). 응답에 NPC별 readiness와 `failed_npcs`가 담깁니다 |
@@ -276,6 +278,38 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 | `GET /api/v2/projects/{pid}/bundle` | World Spec과 NPC 최신 리비전, 가져오기 손실 기록을 담은 번들 |
 
 v1 가져오기에서 버린 조건(`import_losses`)은 리비전과 번들에 함께 저장됩니다. 해당 선택지에 조건을 새로 넣거나 그 선택지를 지우기 전까지 검증 결과는 `READY`가 되지 않습니다.
+
+**NPC 생성 (`POST /api/v2/projects/{pid}/npcs`).** 프로젝트의 World Spec에 맞는 NPC 하나를 Gemini로 만들어 리비전 `r1`로 저장합니다. 요청 본문(모르는 필드는 `422`)은 다음과 같습니다.
+
+| 필드 | 설명 |
+| --- | --- |
+| `concept` | 필수. 앞뒤 공백을 제거한 뒤 1~4000자 |
+| `npc_id` | 선택. 생략하면 모델이 지은 이름을 쓰고, 프로젝트 안에서 겹치면(대소문자만 달라도) `_2`, `_3`을 붙입니다. 지정하면 그대로 씁니다. 형식 위반, Windows 예약어, 같은 프로젝트의 다른 id와 대소문자만 다른 경우는 `422`, 이미 있으면 `409`이며 둘 다 모델을 부르기 전에 거절합니다 |
+| `max_dialogue_depth` | 선택, 기본 3, 1~8. 시작 노드에서 한 경로의 최대 노드 수로 프롬프트와 검증에 쓰입니다 |
+| `client_api_key` | 선택. 앞뒤 공백을 제거한 뒤 8~256자. 서버에 `GEMINI_API_KEY`나 `GOOGLE_API_KEY`가 설정되어 있으면 생략할 수 있고, 서버 키도 이 키도 없으면 `503`입니다 |
+
+```bash
+curl -c npc-cookies.txt -b npc-cookies.txt -i -X POST http://127.0.0.1:8000/api/v2/projects/{project_id}/npcs \
+  -H "Content-Type: application/json" \
+  -d '{
+    "concept": "폐쇄된 기록 보관소를 지키는 기억 수집가",
+    "npc_id": "archive_keeper",
+    "max_dialogue_depth": 3,
+    "client_api_key": "USER_GEMINI_API_KEY_OPTIONAL"
+  }'
+
+curl -b npc-cookies.txt http://127.0.0.1:8000/api/v2/jobs/{job_id}
+```
+
+job의 `status`는 `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED` 중 하나이고 `stage`는 `queued`, `generating`, `validating`, `saving`, `completed`, `failed`입니다. `COMPLETED`이면 `result_ref`(`project_id`, `npc_id`, `revision_id`), `validation_summary`, `metrics`(모델 호출 수, 재시도, 토큰, 지연)가 담기고, 저장된 NPC는 `GET /api/v2/projects/{pid}/npcs/{npc_id}`로 읽습니다. 서버 검증이 `FAILED`인 문서는 최대 2번 오류와 함께 모델에 되돌려 보내고, 그래도 안 되면 저장하지 않고 `FAILED`로 끝납니다. `FAILED`이면 고정된 `error`와 `error_code`(`generation_failed`, `quota_exceeded`, `api_rejected`, `conflict`, `storage_error`, `timeout`, `internal_error`, `interrupted`, `result_missing`)가 담깁니다. 모델 원문과 사용자 키는 응답에 넣지 않습니다.
+
+- **한도는 v1과 공유합니다.** `MAX_ACTIVE_JOBS`(동시 생성)와 `MAX_GENERATIONS_PER_HOUR`(세션당 시간당)가 v1 `/generate`, `/generation-jobs`와 v2 생성을 합쳐서 적용됩니다. 넘으면 `429`와 `Retry-After`입니다. 끝난 job(성공, 실패, 시간 초과)은 동시 생성 슬롯을 돌려주며, 본문 검증이나 `404`·`409`·`422`·`503`로 거절된 요청은 슬롯과 시간당 횟수를 쓰지 않습니다.
+- **시간 상한은 `GENERATION_JOB_DEADLINE_SECONDS`(기본 300초)입니다.** v1 job과 같은 값이며, 넘으면 job이 `FAILED`, `error_code: "timeout"`으로 끝납니다.
+- **`client_api_key`는 저장하지 않습니다.** job, 응답, job 파일, 로그 어디에도 남기지 않으며 오류 로그에서는 `[REDACTED]`로 가립니다. 앞뒤 공백만 있는 키는 `422`입니다.
+- **재시작 시 job 상태를 복구합니다.** 파일 저장 모드(`PERSIST_GENERATIONS`)이고 `PERSIST_GENERATION_JOBS=true`이면 job 상태를 `outputs/v2/.jobs/`에 기록합니다. 재시작하면 끝나지 않은 job은 `FAILED`, `error_code: "interrupted"`가 되고, `COMPLETED` job은 그 NPC 리비전이 아직 저장되어 있을 때만 남으며 없으면 `FAILED`, `error_code: "result_missing"`입니다. 메모리 모드나 `PERSIST_GENERATION_JOBS=false`에서는 파일을 쓰지 않아 재시작하면 job이 사라집니다. 보관 기간과 개수는 v1과 같은 `JOB_RETENTION_SECONDS`, `MAX_RETAINED_JOBS`를 씁니다.
+- **생성 환경 변수** (둘 다 `.env.example`에 있고, 값은 T0 실측 뒤에 정할 자리표시입니다): `V2_GENERATE_MAX_OUTPUT_TOKENS`는 호출 1회의 출력 토큰(thinking 포함) 상한입니다. 비워 두면 상한을 보내지 않고, 값은 256 이상입니다. `V2_SCHEMA_ENUM_BASELINE`(기본 100)은 `response_schema`에 enum으로 담는 World Spec 이름(상태, 변수 키, 팩션, 액션)의 총수 기준선으로, 넘으면 변수, 팩션, 액션, 상태 순으로 enum을 일반 문자열로 바꾸고 허용 값은 프롬프트에 적습니다.
+
+**아직 확인하지 못한 것:** 위 생성은 Gemini를 mock한 자동 테스트로만 확인했습니다. 실제 Gemini 키로 한 T0 재측정(스키마 수용, 토큰, 비용)과 컨셉 20개 생성 실측은 하지 않았고, 지금은 `scripts/poc_gemini_schema.py`가 계획(38회)만 보여 줍니다(`--live` 없이는 호출하지 않음). Unity 2022.3 LTS와 CI 검증도 아직 실행하지 못했습니다.
 
 저장 방식은 `PERSIST_GENERATIONS`를 따릅니다. 현재 방식은 `/api/v1/health`의 `v2_storage`(`file` 또는 `memory`)로 확인합니다.
 
