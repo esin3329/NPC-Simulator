@@ -2,6 +2,75 @@
 
 Gemini 기반 멀티 에이전트가 게임 NPC 설계서, Unity C# FSM 컨트롤러, QA 리포트, 보너스 대사를 생성하고 저장하는 제품형 MVP입니다.
 
+이 저장소에는 두 가지 방식이 함께 있습니다.
+
+- **v1**(`/api/v1/*`, 대시보드의 기본 화면): LLM이 NPC 설계와 C# 코드를 만듭니다. 지금도 그대로 동작합니다.
+- **v2**(`/api/v2/*`, 대시보드의 **NPC 프로젝트 (v2)** 탭): NPC를 JSON 데이터로 다루고, 서버가 결정적으로 검증한 뒤 Unity 패키지 `com.npcsim.runtime`이 읽는 파일로 내보냅니다. C# 코드는 만들지 않습니다. 설계는 [docs/design-v2.md](docs/design-v2.md)에 있습니다. **v2에서 NPC를 새로 생성하는 기능은 아직 없습니다.** 지금은 v1 번들을 가져와 검증하고 Unity로 내보냅니다.
+
+v2를 쓰는 방법은 바로 아래 빠른 시작에, v1의 앞으로의 일정은 [v1 deprecated 일정](#v1-deprecated-일정)에 있습니다.
+
+## v2 빠른 시작 (Unity에서 대화를 보기까지)
+
+Python 3.11과 Unity 2022.3 이상이 필요합니다. 이 과정에는 **Gemini 키가 필요 없습니다.** 샘플 v1 번들 [docs/samples/v1-bundle-sample.json](docs/samples/v1-bundle-sample.json)을 쓰기 때문입니다. 시간은 어림값입니다.
+
+> **확인 상태:** 1~4단계(서버, 프로젝트 만들기, 가져오기, export)는 실제 서버로 확인했고, 자동 테스트(`tests/test_docs.py`)가 같은 순서를 매번 실행합니다. 5단계(Unity)는 이 문서를 쓴 환경에 Unity가 없어서 **직접 실행해 보지 못했습니다.** "10분 안에 끝낼 수 있는가"는 아직 측정하지 않았습니다([1단계 완료 기준 판정](docs/design-v2.md#1단계-완료-기준-판정-t14)).
+
+1. **서버를 실행합니다 (약 2분).**
+
+   ```bash
+   python -m venv .venv
+   source .venv/bin/activate        # Windows: .venv\Scripts\activate
+   pip install -r requirements.txt -c constraints.txt
+   uvicorn main:app --host 127.0.0.1 --port 8000
+   ```
+
+   `http://127.0.0.1:8000`을 엽니다. 키를 설정하지 않았으므로 `/api/v1/health`의 `status`가 `degraded`로 보이지만, v2는 키 없이 동작합니다.
+
+2. **프로젝트를 만듭니다 (약 1분).** 위쪽의 **NPC 프로젝트 (v2)** 탭에서 이름을 적고, World Spec은 기본값 그대로 **프로젝트 만들기**를 누릅니다. 프로젝트는 NPC들이 함께 쓰는 상태, 변수, 팩션, 액션의 목록(World Spec)을 가집니다.
+
+3. **NPC를 가져옵니다 (약 1분).** 만든 프로젝트를 열고 **v1 가져오기**에서 `docs/samples/v1-bundle-sample.json`을 고릅니다. NPC 목록에 `archive_memory_keeper`가 `READY`로 나타납니다. 직접 만든 NPC를 쓰려면 v1 화면에서 저장한 Full bundle JSON을 고릅니다. 번들이 쓰는 상태 이름이 프로젝트의 World Spec에 없으면 가져올 때 World Spec에 추가되고 응답에 `world_spec_changed: true`가 담깁니다.
+
+4. **Unity용 zip을 받습니다 (약 1분).** **번들과 Unity export**에서 **Unity zip 내려받기**를 눌러 zip을 저장합니다. 안에는 `Assets/NpcSim/{project_id}/` 아래 `WorldSpec.npcworld.json`, `Npcs/*.npc.json`, `Localization/strings.ko.csv`, `Reports/validation-report.json`, `npcsim-manifest.json`, 그리고 zip 안의 `README.md`가 들어 있습니다. 검증이 `FAILED`인 NPC는 기본으로 빠지고 manifest의 `skipped`에 사유가 적힙니다.
+
+5. **Unity에서 재생합니다 (약 5분).**
+   1. 새 Unity 프로젝트(2022.3 이상)를 만듭니다. **프로젝트 경로는 짧게(100자 이하 권장)** 하세요. Windows의 경로 길이 제한 때문입니다.
+   2. Package Manager에서 [런타임 패키지를 설치](#unity-런타임-설치)합니다.
+   3. zip을 **Unity 프로젝트 루트**(`Assets`와 `Packages`가 있는 폴더)에 풉니다. 기존 파일은 덮어쓰지 않습니다.
+   4. Package Manager의 NPC Simulator Runtime에서 **Samples > Basic Dialogue (uGUI) > Import**를 누릅니다.
+   5. 빈 씬의 빈 GameObject에 `NpcController`와 `BasicDialogueWindow`를 붙이고, `NpcController.definition`에 `Assets/NpcSim/{project_id}/Npcs/archive_memory_keeper`를 넣은 뒤 Play를 누릅니다.
+
+   직접 UI를 만들려면 [런타임 패키지 README](unity/com.npcsim.runtime/README.md)의 이벤트(`NodeEntered`, `DialogueEnded`)를 쓰세요.
+
+같은 NPC를 고쳐서 다시 export한 zip을 같은 위치에 풀면 파일이 덮어써집니다. 경로가 같으므로 Unity는 같은 에셋(GUID)으로 인식하고, 씬의 `NpcController.definition` 참조가 유지될 것으로 설계했습니다. 서버 쪽 경로 안정성은 테스트로 확인했지만, **Unity에서 참조가 유지되는지는 아직 실행해 보지 못했습니다.** 다시 export할 때 빠진 NPC 파일은 자동으로 지워지지 않으니 `npcsim-manifest.json`의 `npcs[]`와 비교해 직접 지우세요.
+
+### Unity 런타임 설치
+
+Package Manager에서 **+ > Add package from git URL...**을 누르고 아래 주소를 입력합니다.
+
+```text
+https://github.com/esin3329/NPC-Simulator.git?path=/unity/com.npcsim.runtime#runtime-v0.1.0
+```
+
+`#runtime-v0.1.0`은 버전을 고정하는 태그입니다. **이 태그는 아직 만들어지지 않았습니다.** 릴리스할 때 만들며, 그 전에 위 주소로 설치하면 실패합니다. 태그가 생기기 전에는 `#runtime-v0.1.0` 대신 `#main`을 쓰세요. 이 경우 버전이 고정되지 않아 저장소가 바뀌면 설치되는 내용도 바뀝니다.
+
+```text
+https://github.com/esin3329/NPC-Simulator.git?path=/unity/com.npcsim.runtime#main
+```
+
+서버가 내려주는 export zip의 `README.md`와 `npcsim-manifest.json`에도 태그가 붙은 주소가 적혀 있습니다. 대시보드의 **런타임 패키지(tgz) 함께 담기**를 켜고 받으면 `Packages/com.npcsim.runtime-0.1.0.tgz`가 zip에 들어 있어 git 없이 설치할 수 있습니다. `Packages/manifest.json`의 `dependencies`에 `"com.npcsim.runtime": "file:com.npcsim.runtime-0.1.0.tgz"`를 추가하세요. 서버가 이 저장소의 `unity/com.npcsim.runtime/` 폴더를 찾을 수 있어야 하고, 없으면 `501`입니다. 서버가 tgz를 zip에 담는 것까지는 확인했지만, 그 tgz를 Unity에서 설치해 보지는 못했습니다. 사용법 전체는 [unity/com.npcsim.runtime/README.md](unity/com.npcsim.runtime/README.md)에 있습니다.
+
+## v1 deprecated 일정
+
+v2 설계의 원칙은 "v1은 1단계 동안 유지하고 이후 deprecated로 표시한다"입니다. **날짜는 아직 정해지지 않았습니다.** 아래 표는 조건으로 적었고, 날짜가 정해지면 이 표에 먼저 적습니다.
+
+| 시점 | v1 (`/api/v1/*`, v1 화면, LLM이 만든 C#) | v2 (`/api/v2/*`) |
+| --- | --- | --- |
+| 1단계 (지금) | 그대로 유지합니다. 변경과 deprecated 표시 모두 없습니다 | 프로젝트, 검증, v1 가져오기, 번들, Unity export를 쓸 수 있습니다. NPC 생성은 아직 없습니다 |
+| 1단계 완료 기준을 통과한 뒤 | deprecated로 표시합니다. 표시 방법(문서, 화면, 응답 헤더)은 그때 정합니다 | NPC 생성까지 갖춥니다 |
+| 제거 | 날짜 없음. 정하기 전에는 제거하지 않습니다 | |
+
+지금 v1 NPC를 v2로 옮기는 방법은 위 빠른 시작 3단계의 **v1 가져오기**입니다. v1 번들의 조건 중 변환하지 못한 것은 `import_losses`로 남고, 사용자가 조건을 새로 넣거나 그 선택지를 지우기 전까지 `READY`가 되지 않습니다. v1이 만든 C# 코드는 v2로 옮겨지지 않습니다(v2는 C#을 만들지 않습니다). 1단계 완료 기준의 현재 판정은 [docs/design-v2.md](docs/design-v2.md#1단계-완료-기준-판정-t14)에 있고, 8개 중 확인된 것은 일부뿐입니다.
+
 ## 대상 고객
 
 인디 게임 스튜디오, 소규모 콘텐츠 제작팀, Unity 프로토타이핑 팀처럼 반복적인 NPC 설계와 구현 검증에 많은 시간을 쓰는 소규모 게임 개발 조직을 대상으로 합니다.

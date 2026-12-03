@@ -1,0 +1,60 @@
+{
+  "blueprint": {
+    "npc_profile": {
+      "system_name": "archive_memory_keeper",
+      "display_name": "기억 수집가",
+      "personality_tags": [
+        "신중함",
+        "집착"
+      ],
+      "faction": "Archive Wardens",
+      "base_states": [
+        "Idle",
+        "Trusting"
+      ]
+    },
+    "dialogue_system": {
+      "root_node": "root",
+      "nodes": {
+        "root": {
+          "speaker": "npc",
+          "state_context": "Idle",
+          "dialogue_text": "기록은 숨을 쉽니다.",
+          "options": [
+            {
+              "option_text": "기억을 묻는다",
+              "next_node_id": "trust",
+              "required_conditions": {}
+            }
+          ]
+        },
+        "trust": {
+          "speaker": "npc",
+          "state_context": "Trusting",
+          "dialogue_text": "잃어버린 이름을 찾고 있군요.",
+          "options": []
+        }
+      }
+    },
+    "runtime_simulation_sandbox": {
+      "validation_status": "EXAMPLE_ONLY",
+      "agent_conversations": [
+        {
+          "turn": 1,
+          "player_action": "인사",
+          "npc_response": "쉿."
+        },
+        {
+          "turn": 2,
+          "player_action": "질문",
+          "npc_response": "기록을 보세요."
+        },
+        {
+          "turn": 3,
+          "player_action": "설득",
+          "npc_response": "따라오세요."
+        }
+      ]
+    }
+  }
+}

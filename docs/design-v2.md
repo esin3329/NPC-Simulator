@@ -610,7 +610,34 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 - [ ] 새 Unity 프로젝트에서 zip을 풀고, 패키지를 추가하고, NPC를 씬에 배치해 대화를 끝까지 진행하기까지 README만 보고 **10분 안에** 할 수 있다(사내 테스터 3명)
 - [ ] 같은 NPC를 다시 export해서 덮어써도 씬에 있는 `NpcController.definition` 참조가 유지된다
 - [ ] 생성 1회의 LLM 호출이 평균 2회 이하다(v1 대비 비용 감소를 수치로 기록)
-- [ ] v1 회귀 테스트 중 남는 범위(키 처리, 비용 방어)가 통과한다
+- [x] v1 회귀 테스트 중 남는 범위(키 처리, 비용 방어)가 통과한다 (아래 판정 8번)
+
+#### 1단계 완료 기준 판정 (T14)
+
+2026-12-03, `main` `70bc0a4` 기준으로 `claude/v2-docs` 브랜치에서 점검했다. 8개 중 **통과 1개, 일부 확인 1개**이고 나머지는 확인하지 못했거나 아직 만들지 않았다. "미확인"은 실제로 해 보지 못했다는 뜻이며, 통과로 세지 않는다.
+
+| # | 기준 | 판정 | 근거 |
+|---|---|---|---|
+| 1 | Unity 2022.3, Unity 6 컴파일과 PlayMode 테스트(CI) | **미확인** | `unity-runtime` 워크플로가 `main` `70bc0a4`에서 두 Unity 버전 모두 "Check the Unity license secrets" 단계에서 실패했다(run 46817830218). `UNITY_LICENSE`, `UNITY_EMAIL`, `UNITY_PASSWORD`가 등록되지 않아 컴파일과 테스트가 실행되지 않았다. 사용자 조치가 필요하다(5.2) |
+| 2 | JSON 파싱·형태 오류 재시도 비율을 v1 대비 수치로 기록 | **미확인** | 수치를 내려면 T0(32회)가 필요한데 일부만 했다. 아래 "T0 부분 실측"을 본다 |
+| 3 | 컨셉 20개 → 20개 모두 `READY`이거나 읽을 수 있는 오류 | **미충족** | v2 생성(T2, T6)이 아직 없다. Gemini 키가 필요하다 |
+| 4 | v1(LLM C#) 컴파일 성공률과 v2 성공률 비교 | **미확인** | T13을 하지 못했다. T6과 T11(CI)이 먼저 필요하다 |
+| 5 | README만 보고 10분 안에 Unity에서 대화 끝까지(테스터 3명) | **미확인** | 서버 쪽 순서(프로젝트 만들기 → v1 샘플 가져오기 `READY` → export zip)는 실제 서버와 `tests/test_docs.py`로 확인했다. `include_runtime=true`는 임시 점검에서 200이었다(자동 테스트 없음). Unity 쪽 단계는 Unity가 없어 실행하지 못했고 테스터도 0명이다 |
+| 6 | 다시 export해도 `NpcController.definition` 참조 유지 | **일부 확인** | 서버 쪽만 확인: 같은 입력이면 zip의 바이트가 같고 경로가 같다(`tests/test_v2_export.py` `test_same_input_and_time_give_identical_bytes` 등). Unity 쪽 GUID 유지 테스트(`NpcJsonImporterTests`)는 작성되어 있지만 실행 결과가 없다(1번과 같은 이유) |
+| 7 | 생성 1회의 LLM 호출 평균 2회 이하 | **미충족** | 3번과 같다. 파이프라인이 없어 잴 수 없다 |
+| 8 | v1 회귀 테스트(키 처리, 비용 방어) 통과 | **통과** | `python -m unittest discover -s tests` 401개 통과(Gemini 키 없이). 키 마스킹(`test_client_api_key_never_reaches_server_logs`), 시간당 한도(`test_hourly_limit_is_shared_across_routes_and_scoped_to_session`), 동시 job 한도(`test_active_job_limit_returns_429`), 본문 413 포함. GitHub Actions `Tests`도 `main` `70bc0a4`에서 성공 |
+
+**T0 부분 실측 (2026-12-02, 호출 10회).** 결과 파일은 저장소에 없고(`outputs/`는 git 제외), `docs/poc/gemini-schema.md`도 쓰지 않았다. 이 수치로 2번을 채울 수 없다.
+- 3회는 키 권한 문제(403)로 거절되어 모델에 닿지 않았다. 그 뒤 같은 키로 요청이 통했다.
+- `gemini-3.5-flash-lite`는 `generateContent` + `response_schema`를 받는다(200).
+- 그러나 **현재 `npcdoc/gemini_schema.py`의 스키마는 400을 냈다**("constraint가 너무 많아 서빙할 수 없다"). `maxItems`를 모두 빼면 200이고 서버 검증 `READY`였다. `maxItems`를 최상위 `nodes` 배열 하나에만 남겨도 400이었고, `enum`이나 `minItems`만 빼서는 해결되지 않았다. 각 변형은 1회씩만 했다.
+- 따라서 1.3과 T1b가 전제한 "`maxItems`로 노드·옵션 수 제한"은 이 모델에서 그대로 쓸 수 없다. 상한은 프롬프트와 서버 검증(`NpcDocument`)으로 지켜야 할 가능성이 크다. 스키마를 어떻게 바꿀지는 결정하지 않았다.
+- `gemini-2.5-flash-lite`는 이 키로 404("신규 사용자에게 더 이상 제공되지 않음")였다. 비교 모델 호출은 쓸 수 없다.
+- 안정성, 상한 준수, 토큰과 비용은 측정하지 못했다.
+
+**4절 밖이지만 공개(D1)에 필요한 항목 (5.1):** 저장소는 이미 공개 상태다(`gh repo view`: `PUBLIC`). 저장소 루트에 `LICENSE`가 **없다**(패키지 안 `LICENSE.md`만 있다). 공개 전 비밀값 재스캔(gitleaks), 실명 자료 공개 확인, secret scanning 설정은 이번 점검에서 확인하지 않았다. `runtime-v0.1.0` 태그도 아직 없어서 README와 export zip이 적은 태그 포함 주소로는 설치할 수 없다(`#main`으로 대신한다고 README에 적었다).
+
+**T14 산출물:** `README.md`(v2 빠른 시작, Unity 런타임 설치, v1 deprecated 일정), `unity/com.npcsim.runtime/README.md`(설치 주소, 태그 없음 안내, zip 사용 순서), 샘플 `docs/samples/v1-bundle-sample.json`과 이를 실행하는 `tests/test_docs.py`. **v1 deprecated 날짜는 정해진 것이 없어서 쓰지 않았다**(조건으로만 적었다). 날짜는 사용자 결정이 필요하다.
 
 ### 2단계: "고치면서 쓰는 도구" (약 3~4주)
 
