@@ -51,7 +51,7 @@ The entry point exposes a secure REST API that accepts user parameters asynchron
 2. **Developer Agent (Gemini 2.5 Flash — 초기 v1 구상):** Transforms the validated JSON specification into standard PascalCase Object-Oriented C# scripts containing explicit states, events, and dynamic dialogue routers.
 
 > **현행화 노트 (현재 구현):**
-> * **v1:** 모든 모델 호출은 `gemini_client.py`를 거치며 기본 모델은 `gemini-3.5-flash-lite`입니다(환경변수 `GEMINI_MODEL`로 변경 가능). `schemas.py`의 `NPC_BLUEPRINT_RESPONSE_SCHEMA`는 더 이상 존재하지 않습니다. `dialogue_system.nodes`가 동적 키 dict라 Gemini API의 `additionalProperties` 제한과 맞지 않기 때문입니다. 대신 `design_agent.py`(`run_design_agent`)의 프롬프트 JSON 계약과 `schemas.NpcBlueprint` Pydantic 검증으로 출력 구조를 보장합니다.
+> * **v1:** 모든 모델 호출은 `gemini_client.py`를 거치며 기본 모델은 `gemini-3.5-flash-lite`입니다(환경변수 `GEMINI_MODEL`로 변경 가능). `schemas.py`의 `NPC_BLUEPRINT_RESPONSE_SCHEMA`는 현재 존재하지 않습니다. 초기 테스트에서 동적 키 `dialogue_system.nodes` 스키마가 Gemini `response_schema`와 충돌해(`additionalProperties` 거부, `TEST_REPORT.md` 참고) 이 스키마를 제거했습니다. 다만 최신 모델·지원 스펙에서의 `additionalProperties` 동작은 확정되지 않았으며(공식 문서와 과거 거부 보고가 상충, `docs/design-v2.md` 기준 실측 대상), 이 문서는 이를 현재 API의 확정 사실로 단정하지 않습니다. 현재는 `design_agent.py`(`run_design_agent`)의 프롬프트 JSON 계약과 `schemas.NpcBlueprint` Pydantic 검증으로 출력 구조를 보장합니다.
 > * **v2:** `npcdoc/gemini_schema.py`의 배열 기반 `response_schema`(`build_npc_schema` / `npc_response_schema`)로 Gemini 출력을 강제하고, C#은 LLM이 생성하지 않고 고정 Unity 런타임 패키지 `unity/com.npcsim.runtime/`가 NPC 데이터를 실행합니다.
 
 ### Layer 3: The Validation & Self-Healing Loop
