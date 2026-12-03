@@ -649,7 +649,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 - `gemini-2.5-flash-lite`는 이 키로 404("신규 사용자에게 더 이상 제공되지 않음")였다. 비교 모델 호출은 쓸 수 없다.
 - 안정성, 상한 준수, 토큰과 비용은 측정하지 못했다.
 
-**4절 밖이지만 공개(D1)에 필요한 항목 (5.1):** 저장소는 이미 공개 상태다(`gh repo view`: `PUBLIC`). 저장소 루트에 `LICENSE`가 **없다**(패키지 안 `LICENSE.md`만 있다). 공개 전 비밀값 재스캔(gitleaks), 실명 자료 공개 확인, secret scanning 설정은 이번 점검에서 확인하지 않았다. `runtime-v0.1.0` 태그도 아직 없어서 README와 export zip이 적은 태그 포함 주소로는 설치할 수 없다(`#main`으로 대신한다고 README에 적었다).
+**4절 밖이지만 공개(D1)에 필요한 항목 (5.1):** 저장소는 이미 공개 상태다(`gh repo view`: `PUBLIC`). 저장소 루트에 `LICENSE`(MIT, 패키지 안 `LICENSE.md`와 같은 전문)를 추가했고(`tests/test_repo_hygiene.py`가 두 파일이 같은지 확인한다), GitHub 저장소 설정에서 `secret_scanning`과 `secret_scanning_push_protection`이 `enabled`임을 확인했다(`gh api repos/:owner/:repo`). 아직 **끝나지 않은 것:** gitleaks 전체 재스캔, 실명 자료와 대회 자료 공개 여부의 사용자 확인, `runtime-v0.1.0` 태그 생성. 태그가 없어서 README와 export zip이 적은 태그 포함 주소로는 설치할 수 없다(`#main`으로 대신한다고 README에 적었다).
 
 **T14 산출물:** `README.md`(v2 빠른 시작, Unity 런타임 설치, v1 deprecated 일정), `unity/com.npcsim.runtime/README.md`(설치 주소, 태그 없음 안내, zip 사용 순서), 샘플 `docs/samples/v1-bundle-sample.json`과 이를 실행하는 `tests/test_docs.py`. **v1 deprecated 날짜는 정해진 것이 없어서 쓰지 않았다**(조건으로만 적었다). 날짜는 사용자 결정이 필요하다.
 
@@ -703,9 +703,9 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 
 **D1의 영향: 저장소 전체 공개.** 런타임이 이 저장소 안(`unity/com.npcsim.runtime/`, 사용자 선택)에 있고 UPM git URL은 공개 저장소를 전제로 한다. 그래서 **서버 코드와 git 이력 전체가 함께 공개된다.** 공개 전에 할 일:
 - [ ] **비밀값 점검:** 2026-11-29에 전체 이력을 빠르게 스캔했다. Google 키 패턴(`AIza…`)은 0건이었다. 할당 패턴 2건은 Secret Manager 참조 이름과 테스트 fixture 값이었다. `.env`, `*.pem`, `credentials`는 이력에 없었다. 공개 직전에 gitleaks 같은 도구로 한 번 더 전체 스캔한다. 노출이 있으면 키를 폐기한다(이력 재작성만으로는 부족).
-- [ ] **라이선스:** 현재 LICENSE 파일이 없다. 저장소 루트에 **MIT**를 둔다(권장). 런타임 `package.json`의 `"license": "MIT"`와 패키지 안 `LICENSE.md`도 함께 둔다.
+- [x] **라이선스:** 저장소 루트에 **MIT** `LICENSE`를 추가했다(2026-12-03). 런타임 `package.json`의 `"license": "MIT"`와 패키지 안 `LICENSE.md`도 함께 둔다.
 - [ ] **공개해도 되는지 확인:** `Build with Gemini XPRIZE.md`, `TEST_REPORT.md`, `blueprint.md`의 작성자 실명과 대회 자료를 공개해도 되는지 사용자가 확인한다.
-- [ ] 공개 후 GitHub secret scanning과 push protection을 켠다.
+- [x] GitHub secret scanning과 push protection을 켰다(2026-12-03, `secret_scanning`, `secret_scanning_push_protection` 모두 `enabled` 확인).
 
 설계 결정:
 - 원본은 v2 JSON이고, Yarn은 단방향 1순위 export다.
