@@ -168,7 +168,7 @@ MAX_RETAINED_JOBS=100
 CORS_ORIGINS=*
 ```
 
-기본 모델은 `gemini-3.5-flash-lite`입니다. Google의 [지원 중단 안내](https://ai.google.dev/gemini-api/docs/deprecations)에 따르면 2026-12-01부터 `gemini-2.5-flash` 요청은 이 모델로 연결됩니다. 기존 `.env`에 `GEMINI_MODEL=gemini-2.5-flash`가 남아 있다면 바꾸세요. 새 모델에서는 `temperature`가 무시되므로 에이전트는 이 값을 보내지 않습니다. 이 모델의 실제 API 호출과 생성 품질은 아직 검증하지 않았습니다.
+기본 모델은 `gemini-3.5-flash-lite`입니다. Google의 [지원 중단 안내](https://ai.google.dev/gemini-api/docs/deprecations)에 따르면 2026-12-01부터 `gemini-2.5-flash` 요청은 이 모델로 연결됩니다. 기존 `.env`에 `GEMINI_MODEL=gemini-2.5-flash`가 남아 있다면 바꾸세요. 새 모델에서는 `temperature`가 무시되므로 에이전트는 이 값을 보내지 않습니다. 실제 API 호출·스키마 수용·토큰·비용은 T0(38회, [docs/poc/gemini-schema.md](docs/poc/gemini-schema.md))와 T13(20컨셉, [docs/poc/bench-v1-v2.md](docs/poc/bench-v1-v2.md))으로 확인했으나, 사람이 체감하는 대사 품질과 Unity 실행은 아직 별도 평가가 필요합니다.
 
 `MAX_ACTIVE_JOBS`는 동기 API와 비동기 job을 합친 프로세스별 동시 생성 상한입니다. `MAX_GENERATIONS_PER_HOUR`는 서명된 브라우저 세션당 시간당 생성 상한이며, `MAX_REQUEST_BODY_BYTES`는 API 본문 크기 상한입니다. Cloud Run 인스턴스별 메모리 제한이므로 전체 서비스의 절대 비용 한도는 아닙니다. 쿠키를 지우면 새 세션이 발급되므로 인증 계정 기반 과금 제한으로 간주하면 안 됩니다.
 
