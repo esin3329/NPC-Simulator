@@ -576,6 +576,31 @@ class JobTests(unittest.TestCase):
         self.assertIsNone(self.manager.get(third["job_id"], OWNER))
         self.assertEqual(self.job_files(), [])
 
+    def test_shutdown_waits_for_running_jobs_and_refuses_new_ones(self):
+        started, release = threading.Event(), threading.Event()
+
+        def blocked(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(5))
+            raise GenerationDeadlineExceeded("done")
+
+        with self.assertLogs("npc_simulator", "ERROR"), patch.object(pipeline_v2, "generate_npc", blocked):
+            job = self.manager.submit(OWNER, self.pid, "concept")
+            self.assertTrue(started.wait(5))
+            closer = threading.Thread(target=self.manager.shutdown, kwargs={"wait": True})
+            closer.start()
+            closer.join(0.2)
+            self.assertTrue(closer.is_alive())  # the job still runs
+            release.set()
+            closer.join(5)
+
+        self.assertFalse(closer.is_alive())
+        self.assertEqual(self.manager.get(job["job_id"], OWNER)["status"], "FAILED")
+        self.assertEqual(self.orchestrator._active_generations, 0)
+        with self.assertRaises(RuntimeError):
+            self.manager.submit(OWNER, self.pid, "concept")
+        self.assertEqual(self.orchestrator._active_generations, 0)
+
     def test_a_job_that_is_still_running_is_never_purged(self):
         self.orchestrator.job_retention_seconds = 100
         self.orchestrator.max_retained_jobs = 1
