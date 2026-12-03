@@ -339,7 +339,7 @@
         이 서버는 작업을 보관하지 않습니다. 번들을 내려받으세요.
       </p>
       <h1 id="v2Title" class="text-2xl font-bold text-white">NPC 프로젝트 (v2)</h1>
-      <p class="text-sm text-slate-400">NPC를 데이터 문서로 관리합니다. 작업은 이 브라우저 세션에만 보입니다. 새 NPC 생성은 아직 여기에서 할 수 없습니다.</p>
+      <p class="text-sm text-slate-400">NPC를 데이터 문서로 관리합니다. 작업은 이 브라우저 세션에만 보입니다. 프로젝트를 연 뒤 'NPC 생성'에서 컨셉으로 NPC를 만들거나, 'v1 가져오기'로 v1 번들을 가져올 수 있습니다.</p>
       <p id="v2Alert" role="alert" class="rounded-md border border-rose/50 bg-rose/10 px-4 py-3 text-sm text-rose" hidden></p>
       <p id="v2Status" role="status" aria-live="polite" class="min-h-5 text-sm text-cyan"></p>
       <div id="v2Content" class="grid gap-4"></div>
@@ -1115,6 +1115,8 @@
         const dialog = byId("v2Dialog");
         let view = 0; // grows on every screen change, so that late responses are ignored
         let opened = false;
+        let tracking = null; // the polling of one generation job, see trackJob
+        let serverHasApiKey = null; // true/false from /api/v1/health; null when it could not be read
 
         const STYLE = {
           card: "glass grid gap-3 rounded-lg border border-line p-4",
@@ -1165,6 +1167,17 @@
           alert.hidden = !message;
         }
 
+        const TRACKING_STOPPED = "화면 추적만 중단되며 서버가 이미 접수한 작업은 계속 실행될 수 있습니다. 결과는 'NPC 목록'에서 확인하세요.";
+        // Stops the polling timer and any request in flight. The server keeps running the job.
+        function cancelTracking() {
+          const run = tracking;
+          if (!run) return;
+          tracking = null;
+          clearTimeout(run.timer);
+          run.controller.abort();
+          run.stopped();
+        }
+
         class ApiError extends Error {
           constructor(status, message, detail, retryAfter) {
             super(message);
@@ -1202,8 +1215,11 @@
         // compute (writes, exports and NPC reads) are sent one after another. Without this
         // the dashboard's own export preview would make its other requests answer 503.
         let computing = Promise.resolve();
+        // POST /projects/{id}/npcs only starts a job and GET /jobs/{id} only reads it; neither takes a CPU slot
+        // on the server, so neither waits behind an export or an NPC read.
+        const startsJob = (method, path) => method === "POST" && /^\/projects\/[^/?]+\/npcs$/.test(path);
         const mayCompute = (method, path) =>
-          method !== "GET" || /\/exports\/|\/npcs\/[^/?]+(\/revisions\/[^/?]+)?$/.test(path);
+          !startsJob(method, path) && (method !== "GET" || /\/exports\/|\/npcs\/[^/?]+(\/revisions\/[^/?]+)?$/.test(path));
 
         function request(method, path, options) {
           if (!mayCompute(method, path)) return send(method, path, options);
@@ -1212,7 +1228,7 @@
           return turn;
         }
 
-        async function send(method, path, { body, headers = {} } = {}) {
+        async function send(method, path, { body, headers = {}, signal } = {}) {
           let response;
           try {
             response = await fetch(`${base}/api/v2${path}`, {
@@ -1220,8 +1236,11 @@
               credentials: "same-origin",
               headers: body === undefined ? headers : { "Content-Type": "application/json", ...headers },
               body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body),
+              signal,
             });
-          } catch {
+          } catch (error) {
+            // A request the screen cancelled is not a connection problem.
+            if (error?.name === "AbortError") throw error;
             throw new ApiError(0, "서버에 연결할 수 없습니다.");
           }
           if (response.ok) return response;
@@ -1295,19 +1314,20 @@
           return spec;
         }
 
-        function projectIdProblem(id) {
+        // Same rule as the server's ID_PATTERN; project ids hold 48 characters, NPC ids 64.
+        function projectIdProblem(id, max = 48) {
           if (!id) return "";
           if (!/^[A-Za-z0-9_]+$/.test(id)) return "영문, 숫자, 밑줄(_)만 쓸 수 있습니다.";
-          if (id.length > 48) return `48자까지 쓸 수 있습니다. 지금 ${id.length}자입니다.`;
+          if (id.length > max) return `${max}자까지 쓸 수 있습니다. 지금 ${id.length}자입니다.`;
           if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id)) return "Windows 예약어는 쓸 수 없습니다.";
           return "";
         }
 
-        function projectIdInput(attributes) {
+        function projectIdInput(attributes, max = 48) {
           const hint = el("span", { id: `${attributes.id}Hint`, class: "text-xs text-amber", role: "status" });
           const input = el("input", { class: STYLE.input, autocomplete: "off", spellcheck: "false", "aria-describedby": hint.id, ...attributes });
           const check = () => {
-            const problem = projectIdProblem(input.value.trim());
+            const problem = projectIdProblem(input.value.trim(), max);
             hint.textContent = problem;
             input.setAttribute("aria-invalid", String(Boolean(problem)));
             return problem;
@@ -1319,6 +1339,7 @@
         // --- screens ---------------------------------------------------------------------
 
         function startScreen(heading, ...nodes) {
+          cancelTracking();
           view += 1;
           fail("");
           const title = el("h2", { class: "text-xl font-semibold text-white", tabindex: "-1" }, heading);
@@ -1416,7 +1437,7 @@
             field("project_id (최대 48자)", id.input, id.hint), restore, result);
         }
 
-        const SECTIONS = [["npcs", "NPC 목록"], ["spec", "World Spec"], ["import", "v1 가져오기"], ["export", "번들과 Unity export"]];
+        const SECTIONS = [["npcs", "NPC 목록"], ["generate", "NPC 생성"], ["spec", "World Spec"], ["import", "v1 가져오기"], ["export", "번들과 Unity export"]];
 
         async function showProject(projectId, message, section = "npcs") {
           const body = el("div", { class: "grid gap-4" }, el("p", { class: STYLE.muted }, "불러오는 중입니다."));
@@ -1430,7 +1451,7 @@
             const project = await getJson("GET", `/projects/${encodeURIComponent(projectId)}`);
             if (stale(token)) return;
             title.textContent = `${project.name} (${project.project_id})`;
-            const renderers = { npcs: npcListScreen, spec: specScreen, import: importScreen, export: exportScreen };
+            const renderers = { npcs: npcListScreen, generate: generateScreen, spec: specScreen, import: importScreen, export: exportScreen };
             await renderers[section](project, body, token);
           });
         }
@@ -1466,12 +1487,262 @@
               el("span", { class: STYLE.muted }, npc.npc_id), badge(npc.readiness),
               el("span", { class: STYLE.muted }, `가져오기 손실 ${npc.import_loss_count}건`),
               el("span", { class: STYLE.muted }, `${npc.revision_id} · ${new Date(npc.latest_revision_at).toLocaleString()}`));
-          }, "아직 NPC가 없습니다. 'v1 가져오기'로 추가할 수 있습니다.");
+          }, "아직 NPC가 없습니다. 'NPC 생성'에서 컨셉으로 만들거나 'v1 가져오기'로 v1 번들을 추가할 수 있습니다.");
           const remove = button("프로젝트 삭제", () => confirmDelete(project, null), "danger");
           const unknown = npcs.some((npc) => !npc.readiness)
             ? el("p", { class: STYLE.muted }, "'확인 전'은 아직 검증 결과를 계산하지 않은 NPC입니다. 이름을 눌러 상세를 열면 계산합니다.")
             : "";
           body.replaceChildren(card("NPC 목록", rows, unknown), el("div", {}, remove));
+        }
+
+        // --- NPC generation: POST /projects/{id}/npcs answers 202 with a job, GET /jobs/{id} is polled ----
+
+        const CONCEPT_MAX = 4000;
+        const NPC_ID_MAX = 64;
+        const POLL_MS = 1300;
+        const POLL_FAILURES_MAX = 5;
+        const STAGES = { queued: "대기 중", generating: "NPC 데이터 생성 중", validating: "규칙·그래프 검증 중", saving: "저장 중" };
+        const SEVERITIES = { critical: "심각 (critical)", major: "중요 (major)", minor: "경미 (minor)", info: "안내 (info)" };
+        const OVERRUN_ITEMS = { nodes: "노드 수", options: "노드당 선택지 수", conditions: "선택지당 조건 수", effects: "선택지당 효과 수", tags: "성격 태그 수" };
+        const FAILURES = {
+          timeout: "생성 시간이 서버 제한을 넘겨 중단되었습니다. 컨셉을 줄이거나 대화 깊이를 낮춰 다시 시도하세요.",
+          quota_exceeded: "Gemini API 사용 한도에 도달했습니다. 잠시 뒤 다시 시도하거나 다른 API 키를 쓰세요.",
+          api_rejected: "Gemini API가 요청이나 API 키를 거부했습니다. 키가 올바르고 사용 권한이 있는지 확인하세요.",
+          generation_failed: "모델이 규칙에 맞는 NPC를 만들지 못했습니다. 컨셉을 더 구체적으로 고쳐 다시 시도하세요.",
+          conflict: "같은 npc_id의 NPC가 이미 있습니다. 다른 npc_id를 쓰거나 비워 두세요.",
+          storage_error: "생성한 NPC를 저장하지 못했습니다. 프로젝트가 남아 있는지, NPC 개수와 저장 용량 한도에 걸리지 않았는지 확인하세요.",
+          interrupted: "서버 작업이 끝나기 전에 끊겼습니다 (서버가 다시 시작됐을 수 있습니다). 새로 생성하세요.",
+          result_missing: "생성했던 NPC가 더 이상 저장돼 있지 않습니다. 새로 생성하세요.",
+          internal_error: "서버 내부 오류로 생성하지 못했습니다. 잠시 뒤 다시 시도하세요.",
+        };
+
+        // What the generation start request's errors mean here; humanMessage covers the other screens.
+        function generateMessage(error) {
+          const text = describeDetail(error.detail);
+          const wait = error.retryAfter ? `${error.retryAfter}초 후` : "잠시 후";
+          if (error.status === 503 && /client_api_key|GEMINI_API_KEY|GOOGLE_API_KEY/.test(text)) {
+            return "API 키가 없어 생성할 수 없습니다. 서버에 기본 키가 설정돼 있지 않으니 'API 키' 칸에 본인 키를 입력하세요.";
+          }
+          if (error.status === 409) {
+            if (/already exists/.test(text)) return "이미 있는 npc_id입니다. 다른 npc_id를 쓰거나 비워 두세요. 아무것도 바꾸지 않았습니다.";
+            if (/at most/.test(text)) return `이 프로젝트의 NPC 개수 한도에 도달했습니다. 쓰지 않는 NPC를 삭제하거나 다른 프로젝트를 쓰세요. ${text}`;
+            return `이미 있거나 개수 한도에 걸렸습니다. ${text}`;
+          }
+          if (error.status === 422) {
+            return `입력 규칙에 맞지 않습니다. npc_id는 영문·숫자·밑줄만 64자까지 쓸 수 있고, Windows 예약어와 기존 NPC와 대소문자만 다른 이름은 쓸 수 없습니다. 서버 안내: ${text}`;
+          }
+          if (error.status === 429) return `생성 요청이 너무 많거나 진행 중인 생성이 많습니다. ${wait} 다시 시도하세요. ${text}`;
+          if (error.status === 413) return `요청이 너무 크거나 이 세션의 저장 용량 한도를 넘었습니다. 컨셉은 ${CONCEPT_MAX}자까지입니다. ${text}`;
+          return error.message;
+        }
+
+        // Polls the job one request at a time, so a slow answer never overlaps the next. Ends when the
+        // job finishes, the screen changes, or cancelTracking() runs. `hooks`: progress(job, seconds,
+        // retrying), finished(job), lost(message) and stopped().
+        function trackJob(jobId, token, hooks) {
+          const run = { timer: null, controller: new AbortController(), started: performance.now(), failures: 0, stopped: hooks.stopped };
+          tracking = run;
+          const live = () => tracking === run && !stale(token);
+          const seconds = () => Math.floor((performance.now() - run.started) / 1000);
+          const schedule = () => { if (live()) run.timer = setTimeout(tick, POLL_MS); };
+          async function tick() {
+            run.timer = null;
+            let job;
+            try {
+              job = await getJson("GET", `/jobs/${encodeURIComponent(jobId)}`, { signal: run.controller.signal });
+            } catch (error) {
+              if (!live() || error?.name === "AbortError") return;
+              run.failures += 1;
+              if (error.status === 404) {
+                tracking = null;
+                hooks.lost("작업 정보를 찾을 수 없습니다. 서버가 다시 시작됐거나 작업 기록이 만료됐을 수 있습니다. 'NPC 목록'에서 결과를 확인하세요.");
+              } else if (run.failures >= POLL_FAILURES_MAX) {
+                tracking = null;
+                hooks.lost(`작업 상태를 ${POLL_FAILURES_MAX}번 연속 확인하지 못해 화면 추적을 중단했습니다 (${error.message}). 서버가 접수한 작업은 계속 실행될 수 있으니 'NPC 목록'에서 결과를 확인하세요.`);
+              } else {
+                hooks.progress(null, seconds(), `상태 확인에 실패해 다시 시도합니다 (${run.failures}/${POLL_FAILURES_MAX}). ${error.message}`);
+                schedule();
+              }
+              return;
+            }
+            if (!live()) return;
+            run.failures = 0;
+            if (job.status === "COMPLETED" || job.status === "FAILED") {
+              tracking = null;
+              hooks.finished(job);
+              return;
+            }
+            hooks.progress(job, seconds(), "");
+            schedule();
+          }
+          hooks.progress({ job_id: jobId, stage: "queued" }, 0, "");
+          schedule();
+        }
+
+        function labelled(label, value) {
+          return el("li", { class: "text-sm" }, el("span", { class: STYLE.muted }, `${label} `), value);
+        }
+
+        function completedCard(project, job) {
+          const summary = job.validation_summary || {};
+          const metrics = job.metrics || {};
+          const reference = job.result_ref || {};
+          const severities = Object.entries(summary.issues_by_severity || {}).map(([severity, count]) => `${SEVERITIES[severity] || severity} ${count}건`);
+          const overruns = Object.entries(metrics.budget_overrun || {});
+          const latency = typeof metrics.latency_ms === "number" ? `${(metrics.latency_ms / 1000).toFixed(1)}초 (${metrics.latency_ms}ms)` : "알 수 없음";
+          const tokens = (value) => (typeof value === "number" ? value : "알 수 없음");
+          return card("생성 완료",
+            el("p", { class: "text-sm" }, `'${reference.npc_id}' NPC를 ${reference.revision_id || "r1"}으로 저장했습니다.`),
+            el("div", { class: "flex flex-wrap items-center gap-2" }, badge(summary.production_readiness),
+              el("span", { class: STYLE.muted }, `점수 ${summary.overall_score ?? "알 수 없음"} · 이슈 ${summary.issue_count ?? "알 수 없음"}건`)),
+            severities.length ? el("p", { class: "text-sm" }, `심각도별: ${severities.join(", ")}`) : null,
+            el("h3", { class: "font-semibold" }, "생성 지표"),
+            el("ul", { class: "grid gap-1" },
+              labelled("모델 호출", `${tokens(metrics.model_calls)}회`), labelled("재시도", `${tokens(metrics.retries)}회`),
+              labelled("걸린 시간", latency),
+              labelled("토큰", `입력 ${tokens(metrics.input_tokens)} · 출력 ${tokens(metrics.output_tokens)} · 생각 ${tokens(metrics.thought_tokens)}`)),
+            overruns.length ? el("div", { class: "grid gap-1 rounded-md border border-amber/40 p-2 text-sm text-amber" },
+              el("p", { class: "font-semibold" }, "생성 예산을 넘은 항목이 있습니다. NPC를 열어 내용을 확인하세요."),
+              list(overruns, ([name, item]) => el("span", {}, `${OVERRUN_ITEMS[name] || name}: 예산 ${item.budget}, 실제 ${item.found}`), "")) : null,
+            el("div", { class: "flex flex-wrap gap-2" },
+              reference.npc_id ? button("생성된 NPC 열기", () => showNpc(project.project_id, job.result_ref.npc_id), "primary") : null,
+              button("NPC 목록 보기", () => showProject(project.project_id, "", "npcs"))));
+        }
+
+        function failedCard(job) {
+          const code = job.error_code || "unknown";
+          const failed = card("생성 실패",
+            el("p", { class: "text-sm" }, FAILURES[code] || `생성하지 못했습니다 (${code}).`),
+            job.error ? el("p", { class: "text-sm text-slate-300" }, `서버 메시지: ${job.error}`) : null,
+            el("p", { class: STYLE.muted }, `error_code ${code} · job_id ${job.job_id}`));
+          failed.setAttribute("role", "alert");
+          return failed;
+        }
+
+        async function generateScreen(project, body, token) {
+          await checkStorageMode(); // reads serverHasApiKey again
+          if (stale(token)) return;
+          const concept = el("textarea", { class: `${STYLE.input} min-h-40`, id: "v2GenConcept", required: true, "aria-describedby": "v2GenConceptCount" });
+          const count = el("span", { id: "v2GenConceptCount" });
+          const updateCount = () => {
+            const length = [...concept.value.trim()].length;
+            count.textContent = `앞뒤 공백을 뺀 ${length} / ${CONCEPT_MAX}자`;
+            count.className = length > CONCEPT_MAX ? "text-xs text-rose" : STYLE.muted;
+            concept.setAttribute("aria-invalid", String(length > CONCEPT_MAX));
+          };
+          concept.addEventListener("input", updateCount);
+          updateCount();
+          const npcId = projectIdInput({ id: "v2GenNpcId", placeholder: "비워 두면 모델이 정한 이름을 씁니다" }, NPC_ID_MAX);
+          const depth = el("input", { class: STYLE.input, id: "v2GenDepth", type: "number", min: "1", max: "8", step: "1", value: "3", inputmode: "numeric" });
+          const keyHelp = el("span", { id: "v2GenKeyHelp", class: STYLE.muted },
+            serverHasApiKey === true ? "서버에 기본 API 키가 설정돼 있습니다. 비워 두면 서버 키로 생성합니다."
+              : serverHasApiKey === false ? "서버에 기본 API 키가 없습니다. 생성하려면 본인의 Gemini API 키를 입력해야 합니다."
+                : "서버의 기본 API 키 설정을 확인하지 못했습니다. 키가 필요하면 서버가 거부합니다.",
+            " 입력한 키는 제출 시 이 입력 칸에서 즉시 지워지며 서버·번들에 저장하지 않고 1회 생성에만 사용됩니다.");
+          const keyInput = el("input", { class: STYLE.input, id: "v2GenKey", type: "password", autocomplete: "off", spellcheck: "false", "aria-describedby": "v2GenKeyHelp" });
+          const formAlert = el("p", { role: "alert", class: "rounded-md border border-rose/50 bg-rose/10 px-3 py-2 text-sm text-rose", hidden: true });
+          const showError = (message) => { formAlert.textContent = message || ""; formAlert.hidden = !message; };
+          const progress = el("div", { role: "status", "aria-live": "polite", class: "grid gap-1 text-sm text-cyan" });
+          const stop = button("화면 추적 중단", () => cancelTracking(), "button", { hidden: true });
+          const results = el("div", { class: "grid gap-3" });
+          const submit = el("button", { type: "submit", class: STYLE.primary }, "NPC 생성 시작");
+          const form = el("form", { class: "grid gap-3", novalidate: true },
+            field("concept (필수)", concept, count),
+            field("npc_id (선택, 최대 64자)", npcId.input, npcId.hint),
+            field("max_dialogue_depth (1~8)", depth),
+            field("API 키 (선택)", keyInput, keyHelp),
+            submit);
+
+          const settle = () => { stop.hidden = true; submit.disabled = false; };
+          function watch(job) {
+            stop.hidden = false;
+            trackJob(job.job_id, token, {
+              progress(current, seconds, note) {
+                const shown = current || { job_id: job.job_id, stage: "queued" };
+                const stage = STAGES[shown.stage] || shown.message || shown.stage;
+                progress.replaceChildren(el("p", { class: "font-semibold" }, `${stage}…`),
+                  el("p", { class: STYLE.muted }, `job_id ${job.job_id} · 경과 ${seconds}초`),
+                  note ? el("p", { class: "text-amber" }, note) : null);
+              },
+              finished(done) {
+                settle();
+                if (done.status === "COMPLETED") {
+                  progress.replaceChildren(el("p", { class: "font-semibold" }, "생성이 끝났습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`));
+                  say(`'${done.result_ref?.npc_id}' NPC를 생성했습니다.`);
+                  npcId.input.value = ""; // that id is taken now
+                  npcId.check();
+                  results.replaceChildren(completedCard(project, done));
+                } else {
+                  progress.replaceChildren(el("p", { class: "font-semibold" }, "생성이 실패했습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`));
+                  results.replaceChildren(failedCard(done));
+                }
+              },
+              lost(message) {
+                settle();
+                progress.replaceChildren(el("p", { class: "font-semibold" }, "화면 추적을 멈췄습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`));
+                const lostCard = card("작업 상태를 알 수 없습니다", el("p", { class: "text-sm" }, message));
+                lostCard.setAttribute("role", "alert");
+                results.replaceChildren(lostCard);
+              },
+              stopped() {
+                settle();
+                progress.replaceChildren(el("p", { class: "font-semibold" }, "화면 추적을 중단했습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`),
+                  el("p", { class: "text-amber" }, TRACKING_STOPPED));
+              },
+            });
+          }
+
+          form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            if (submit.disabled) return;
+            fail("");
+            showError("");
+            results.replaceChildren();
+            progress.replaceChildren();
+            const text = concept.value.trim();
+            const length = [...text].length;
+            if (!length) { showError("concept를 입력하세요. 공백만으로는 생성할 수 없습니다."); concept.focus(); return; }
+            if (length > CONCEPT_MAX) { showError(`concept는 ${CONCEPT_MAX}자까지입니다. 지금 ${length}자입니다.`); concept.focus(); return; }
+            const idProblem = npcId.check();
+            if (idProblem) { showError(`npc_id: ${idProblem}`); npcId.input.focus(); return; }
+            const depthText = depth.value.trim();
+            const depthNumber = Number(depthText);
+            if (!depthText || !Number.isInteger(depthNumber) || depthNumber < 1 || depthNumber > 8) {
+              showError("max_dialogue_depth는 1에서 8 사이의 정수여야 합니다."); depth.focus(); return;
+            }
+            // The key leaves the page's inputs before anything is sent, and is only ever part of the request body.
+            const apiKey = keyInput.value.trim(); keyInput.value = "";
+            if (apiKey && (apiKey.length < 8 || apiKey.length > 256)) {
+              showError("API 키는 8자 이상 256자 이하여야 합니다. 입력 칸은 비워졌으니 다시 입력하세요."); keyInput.focus(); return;
+            }
+            const payload = { concept: text, max_dialogue_depth: depthNumber };
+            const chosen = npcId.input.value.trim();
+            if (chosen) payload.npc_id = chosen;
+            if (apiKey) payload.client_api_key = apiKey;
+            submit.disabled = true;
+            say("생성 작업을 보내는 중입니다.");
+            let job;
+            try {
+              // This request is not queued (see mayCompute), so the body is read synchronously by fetch and the key
+              // can be dropped from the payload right away.
+              const pending = getJson("POST", `${projectPath(project)}/npcs`, { body: payload });
+              delete payload.client_api_key;
+              job = await pending;
+            } catch (error) {
+              if (stale(token)) return;
+              say("");
+              submit.disabled = false;
+              showError(generateMessage(error));
+              return;
+            }
+            if (stale(token)) return; // the screen changed; the server still runs the job
+            say("생성 작업을 접수했습니다.");
+            watch(job);
+          });
+
+          body.replaceChildren(card("NPC 생성",
+            el("p", { class: STYLE.muted }, "컨셉을 적으면 이 프로젝트의 World Spec에 맞춰 NPC를 만들고 검증한 뒤 저장합니다. 보통 수십 초가 걸립니다. 다른 화면으로 가면 화면 추적만 멈추고, 서버가 접수한 작업은 계속 실행될 수 있습니다."),
+            form, formAlert, progress, stop, results));
         }
 
         async function specScreen(project, body, token) {
@@ -1668,13 +1939,16 @@
           try {
             const health = await (await fetch(`${base}/api/v1/health`)).json();
             byId("v2Banner").hidden = health.v2_storage !== "memory";
+            serverHasApiKey = Boolean(health.checks?.gemini_api_key);
           } catch {
             byId("v2Banner").hidden = true;
+            serverHasApiKey = null;
           }
         }
 
         function showDashboard(name) {
           const v2 = name === "v2";
+          if (!v2) cancelTracking();
           byId("v1App").hidden = v2;
           byId("v2App").hidden = !v2;
           for (const control of document.querySelectorAll("[data-dashboard]")) {
