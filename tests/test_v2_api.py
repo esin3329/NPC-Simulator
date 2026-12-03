@@ -996,6 +996,7 @@ class V2GenerationApiTestCase(V2ApiTestCase):
     def setUp(self):
         super().setUp()
         self.calls = []
+        self.releases = []
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         env = patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""}, clear=False)
@@ -1005,14 +1006,24 @@ class V2GenerationApiTestCase(V2ApiTestCase):
         self.orch.persist_job_state = False
         self.orch.max_active_generations = 2
         self.orch.max_generations_per_hour = 50
-        for target in (
-            patch("main.orchestrator", self.orch),
-            patch.object(app.state, "v2_jobs", create_v2_jobs(self.orch, lambda: app.state.v2_store)),
-        ):
+        self.jobs = create_v2_jobs(self.orch, lambda: app.state.v2_store)
+        for target in (patch("main.orchestrator", self.orch), patch.object(app.state, "v2_jobs", self.jobs)):
             target.start()
             self.addCleanup(target.stop)
 
+    def tearDown(self):
+        # Runs before every cleanup, so the patches and directories the jobs use are still
+        # there while they finish: release what is blocked, then wait for v2 and v1 jobs.
+        for release in self.releases:
+            release.set()
+        self.jobs.shutdown(wait=True)
+        self.orch._job_executor.shutdown(wait=True)
+        super().tearDown()
+
     def model(self, wait=None, error=None, started=None):
+        if wait is not None:
+            self.releases.append(wait)
+
         def fake(world_spec, concept, **kwargs):
             self.calls.append((concept, kwargs))
             if started is not None:
@@ -1172,14 +1183,13 @@ class V2GenerationLimitTests(V2GenerationApiTestCase):
         patcher = patch.object(self.orch, "execute_pipeline", side_effect=blocked)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.addCleanup(release.set)
+        self.releases.append(release)
         return started, release
 
     def test_a_running_v2_job_blocks_v1_and_v2_requests(self):
         self.orch.max_active_generations = 1
         started, release = threading.Event(), threading.Event()
         self.model(wait=release, started=started)
-        self.addCleanup(release.set)
         pid = self.create_project()
         first = self.post(pid)
         self.assertEqual(first.status_code, 202, first.text)

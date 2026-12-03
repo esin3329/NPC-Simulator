@@ -263,8 +263,12 @@ class JobTests(unittest.TestCase):
         self.clock = Clock()
         self.manager = self.make_manager()
 
-    def make_manager(self, store=None):
-        return V2JobManager(self.orchestrator, lambda: store or self.store, clock=self.clock)
+    def make_manager(self, store=None, getter=None):
+        manager = V2JobManager(self.orchestrator, getter or (lambda: store or self.store), clock=self.clock)
+        # Registered after the directory's cleanup, so it runs first: no job may still be
+        # writing under the directory when it is removed.
+        self.addCleanup(manager.shutdown, wait=True)
+        return manager
 
     def submit(self, script_or_error, manager=None, **options):
         manager = manager or self.manager
@@ -471,7 +475,7 @@ class JobTests(unittest.TestCase):
         other_store = new_store()
         other_pid = new_project(other_store)
         current = [self.store]
-        manager = V2JobManager(self.orchestrator, lambda: current[0], clock=self.clock)
+        manager = self.make_manager(getter=lambda: current[0])
 
         current[0] = other_store
         with patch.object(generate, "generate_text", Script(answer())):

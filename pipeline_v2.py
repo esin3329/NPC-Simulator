@@ -216,6 +216,8 @@ class V2JobManager:
         self._clock = clock
         self._jobs: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self._threads: dict[str, threading.Thread] = {}
+        self._closed = False
         self._recover()
 
     # --- public ------------------------------------------------------------------------
@@ -236,6 +238,8 @@ class V2JobManager:
     ) -> dict:
         """Start a job and return its public form, or {"status": "REJECTED", "reason",
         "retry_after", "error"} when the shared generation limits are used up."""
+        if self._closed:
+            raise RuntimeError("The v2 job manager was shut down.")
         rejection = self.orchestrator.try_acquire_generation(owner_id)
         if rejection is not None:
             message = (
@@ -265,26 +269,42 @@ class V2JobManager:
             "_owner_id": owner_id,
             "_path": self._state_path(store, job_id),
         }
+        thread = threading.Thread(
+            target=self._run,
+            args=(job_id, store, owner_id, project_id, concept, npc_id, max_dialogue_depth, api_key),
+            name=f"npc-v2-generation-{job_id[:8]}",
+            daemon=True,
+        )
         try:
             with self._lock:
                 self._purge_locked()
                 self._jobs[job_id] = job
+                self._threads = {key: item for key, item in self._threads.items() if item.is_alive()}
+                self._threads[job_id] = thread
                 self._write_state(job)
                 self._purge_locked()
                 response = self._public(job)
-            threading.Thread(
-                target=self._run,
-                args=(job_id, store, owner_id, project_id, concept, npc_id, max_dialogue_depth, api_key),
-                name=f"npc-v2-generation-{job_id[:8]}",
-                daemon=True,
-            ).start()
+            thread.start()
         except BaseException:
             with self._lock:
                 self._jobs.pop(job_id, None)
+                self._threads.pop(job_id, None)
                 self._delete_state(job)
             self.orchestrator.release_generation_slot()
             raise
         return response
+
+    def shutdown(self, wait: bool = True) -> None:
+        """Refuse new jobs and, with `wait`, block until every running job has ended (its
+        generation slot is given back and its last state is written). Jobs end on their own,
+        by the job deadline at the latest; this never interrupts one."""
+        with self._lock:
+            self._closed = True
+            threads = list(self._threads.values())
+        if wait:
+            for thread in threads:
+                if thread is not threading.current_thread() and thread.ident is not None:
+                    thread.join()
 
     def get(self, job_id: str, owner_id: str) -> dict | None:
         """The public job, or None when it does not exist or belongs to another session."""
