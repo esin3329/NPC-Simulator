@@ -82,6 +82,43 @@ def remaining_seconds() -> float | None:
     return None if deadline_at is None else deadline_at - time.monotonic()
 
 
+# One list per active collect_usage() block (innermost last), so nested blocks all see the calls.
+_usage_sinks: ContextVar[tuple[list[dict], ...]] = ContextVar("gemini_usage_sinks", default=())
+
+
+@contextmanager
+def collect_usage():
+    """Collect one record per successful generate_text() call made inside this block:
+    {"prompt_token_count", "candidates_token_count", "thoughts_token_count", "model_version"}.
+    A value the response does not carry is None. generate_text keeps returning a plain str."""
+    records: list[dict] = []
+    token = _usage_sinks.set(_usage_sinks.get() + (records,))
+    try:
+        yield records
+    finally:
+        _usage_sinks.reset(token)
+
+
+def _count(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _record_usage(response: object) -> None:
+    sinks = _usage_sinks.get()
+    if not sinks:
+        return
+    metadata = getattr(response, "usage_metadata", None)
+    model_version = getattr(response, "model_version", None)
+    record = {
+        "prompt_token_count": _count(getattr(metadata, "prompt_token_count", None)),
+        "candidates_token_count": _count(getattr(metadata, "candidates_token_count", None)),
+        "thoughts_token_count": _count(getattr(metadata, "thoughts_token_count", None)),
+        "model_version": model_version if isinstance(model_version, str) else None,
+    }
+    for sink in sinks:
+        sink.append(dict(record))
+
+
 def get_model_name() -> str:
     return os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_MODEL
 
@@ -199,7 +236,9 @@ def generate_text(
             # Keep the client referenced until the call returns: it closes its connection when collected.
             client = genai.Client(**client_options)
             response = client.models.generate_content(model=model, contents=contents, config=config)
-            return response.text or ""
+            text = response.text or ""
+            _record_usage(response)
+            return text
         except Exception as exc:
             if not is_transient_error(exc):
                 raise

@@ -3,8 +3,10 @@
 import json
 import os
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
+import gemini_client
 from google.genai import errors
 
 from agents import generate
@@ -17,6 +19,7 @@ from npcdoc.gemini_schema import (
     DEFAULT_MAX_TAGS,
     GenerationBudget,
 )
+from npcdoc.ids import is_windows_reserved
 from npcdoc.models import NpcDocument, WorldSpec
 from orchestrator import QUOTA_EXCEEDED_MESSAGE, public_error_message
 from tests.v2_fixtures import node, option, world_spec_data
@@ -44,6 +47,23 @@ def chain(count: int, **profile) -> dict:
         "root_node": "n0",
         "nodes": nodes,
     }
+
+
+def tree(count: int) -> dict:
+    """`count` nodes, depth 3: the root, four children, and the rest as leaves spread over them."""
+    children = min(4, count - 1)
+    nodes = [node("n0", [option(f"o{index}", f"n{index}") for index in range(1, children + 1)])]
+    leaves = {index: [] for index in range(1, children + 1)}
+    for index in range(children + 1, count):
+        leaves[1 + (index - children - 1) % children].append(index)
+    for index in range(1, children + 1):
+        targets = leaves[index]
+        nodes.append(
+            node(f"n{index}", [option(f"o{target}", f"n{target}") for target in targets], is_end=not targets)
+        )
+    nodes.extend(node(f"n{index}", is_end=True) for index in range(children + 1, count))
+    data = chain(2)
+    return {**data, "nodes": nodes}
 
 
 class Script:
@@ -135,7 +155,7 @@ class GenerateTests(unittest.TestCase):
         self.assertNotIn("Use only these", script.prompts[0])
 
     def test_a_document_over_budget_but_inside_the_limits_is_kept_without_a_retry(self):
-        script = Script(chain(DEFAULT_MAX_NODES + 3))
+        script = Script(tree(DEFAULT_MAX_NODES + 3))
 
         result = run(script)
 
@@ -149,6 +169,7 @@ class GenerateTests(unittest.TestCase):
         report = validate_npc(result.document, world(), notes=result.notes)
         self.assertIn("generation_budget_exceeded", [item["code"] for item in report["info_details"]])
         self.assertNotEqual(report["production_readiness"], "FAILED")
+        self.assertIn(result.validation["production_readiness"], ("NEEDS_REVIEW", "READY"))
 
     def test_the_budget_check_counts_the_largest_node_and_option(self):
         data = chain(2)
@@ -249,6 +270,230 @@ class GenerateTests(unittest.TestCase):
         with patch.dict(os.environ, {"V2_SCHEMA_ENUM_BASELINE": "0"}):
             script = Script(chain(3))
             self.assertEqual(run(script).metrics["schema_demoted"], ["variables", "factions", "actions", "states"])
+
+
+class RetryOnCriticalTests(unittest.TestCase):
+    def assert_retried(self, bad, *expected, good=None, **options):
+        good = chain(3) if good is None else good
+        script = Script(bad, good)
+        result = run(script, **options)
+
+        self.assertEqual(len(script.prompts), 2)
+        for text in expected:
+            self.assertIn(text, script.prompts[1])
+        self.assertEqual(result.metrics["retries"], 1)
+        self.assertEqual(result.metrics["model_calls"], 2)
+        report = validate_npc(result.document, world(), max_depth=options.get("max_dialogue_depth", 3))
+        self.assertEqual(report["production_readiness"], "READY")
+        return result
+
+    def test_an_undeclared_variable_in_a_condition_is_retried(self):
+        bad = chain(3)
+        bad["nodes"][0]["options"][0]["conditions"] = [{"var": "player.nope", "op": "==", "value": "1"}]
+        self.assert_retried(bad, "player.nope")
+
+    def test_an_effect_without_a_required_field_is_retried(self):
+        bad = chain(3)
+        bad["nodes"][0]["options"][0]["effects"] = [{"action": "set_variable", "key": "player.reputation"}]
+        self.assert_retried(bad, "value")
+
+    def test_an_undeclared_action_is_retried(self):
+        bad = chain(3)
+        bad["nodes"][0]["options"][0]["effects"] = [{"action": "teleport"}]
+        self.assert_retried(bad, "teleport")
+
+    def test_an_unknown_faction_is_retried(self):
+        bad = chain(3, faction="pirates")
+        self.assert_retried(bad, "pirates")
+
+    def test_a_broken_link_is_retried(self):
+        bad = chain(3)
+        bad["nodes"][1]["options"][0]["next_node_id"] = "missing"
+        self.assert_retried(bad, "broken_link")
+
+    def test_a_cycle_is_retried(self):
+        bad = chain(3)
+        bad["nodes"][1]["options"].append(option("back", "n0"))
+        self.assert_retried(bad, "cycle")
+
+    def test_a_path_deeper_than_the_limit_is_retried_unless_the_limit_is_raised(self):
+        self.assert_retried(chain(4), "depth_exceeded")
+
+        script = Script(chain(4))
+        result = run(script, max_dialogue_depth=4)
+        self.assertEqual(len(script.prompts), 1)
+        self.assertEqual(result.metrics["retries"], 0)
+
+    def test_an_unreachable_node_is_retried(self):
+        bad = chain(3)
+        bad["nodes"].append(node("island", is_end=True))
+        self.assert_retried(bad, "unreachable")
+
+    def test_retries_exhausted_by_critical_issues_fail_the_generation(self):
+        bad = chain(3)
+        bad["nodes"][1]["options"][0]["next_node_id"] = "missing"
+        script = Script(bad, bad, bad)
+
+        with self.assertRaises(GenerationFailed) as caught:
+            run(script)
+
+        self.assertEqual(len(script.prompts), 3)
+        self.assertEqual(caught.exception.model_calls, 3)
+        self.assertIn("broken_link", caught.exception.last_error)
+
+
+class ReviewOnlyTests(unittest.TestCase):
+    def check_accepted(self, bad):
+        script = Script(bad)
+        result = run(script)
+
+        self.assertEqual(len(script.prompts), 1)
+        self.assertEqual(result.metrics["retries"], 0)
+        self.assertEqual(result.validation["production_readiness"], "NEEDS_REVIEW")
+        self.assertIn("issue_details", result.validation)
+        return result
+
+    def test_a_dead_end_that_is_not_marked_as_an_end_is_accepted_for_review(self):
+        bad = chain(3)
+        bad["nodes"][2]["is_end"] = False
+        result = self.check_accepted(bad)
+        self.assertIn("dead_end", [item["code"] for item in result.validation["issue_details"]])
+
+    def test_a_very_long_line_is_accepted_for_review(self):
+        bad = chain(3)
+        bad["nodes"][0]["text"] = "가" * 400
+        self.check_accepted(bad)
+
+    def test_auto_set_state_is_reported_as_an_info_note(self):
+        data = chain(3)
+        data["nodes"][1]["state_context"] = "Guarded"
+        result = run(Script(data))
+
+        self.assertGreaterEqual(result.metrics["auto_set_state"], 1)
+        self.assertIn("auto_set_state", [item["code"] for item in result.validation["info_details"]])
+
+
+def fake_gemini(*responses):
+    """A genai.Client replacement that answers each generate_content call with the next response."""
+    queue = list(responses)
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            return queue.pop(0)
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            self.models = FakeModels()
+
+    return FakeClient
+
+
+def response(text, prompt=100, output=40, thoughts=7, version="m-1"):
+    usage = SimpleNamespace(prompt_token_count=prompt, candidates_token_count=output, thoughts_token_count=thoughts)
+    return SimpleNamespace(text=text, usage_metadata=usage, model_version=version)
+
+
+def call_text():
+    return gemini_client.generate_text("hi", None)
+
+
+class UsageTests(unittest.TestCase):
+    def test_each_successful_call_is_recorded_and_the_text_is_still_returned(self):
+        with patch.object(gemini_client.genai, "Client", fake_gemini(response("a"), response("b"))):
+            with gemini_client.collect_usage() as records:
+                self.assertEqual(call_text(), "a")
+                self.assertEqual(call_text(), "b")
+
+        expected = {
+            "prompt_token_count": 100,
+            "candidates_token_count": 40,
+            "thoughts_token_count": 7,
+            "model_version": "m-1",
+        }
+        self.assertEqual(records, [expected, expected])
+
+    def test_a_response_without_usage_gives_none_values(self):
+        bare = SimpleNamespace(text="x", usage_metadata=None, model_version=None)
+        odd = SimpleNamespace(
+            text="y",
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=MagicMock(), candidates_token_count="5", thoughts_token_count=True
+            ),
+            model_version=MagicMock(),
+        )
+        with patch.object(gemini_client.genai, "Client", fake_gemini(bare, odd)):
+            with gemini_client.collect_usage() as records:
+                self.assertEqual(call_text(), "x")
+                self.assertEqual(call_text(), "y")
+
+        none = {
+            "prompt_token_count": None,
+            "candidates_token_count": None,
+            "thoughts_token_count": None,
+            "model_version": None,
+        }
+        self.assertEqual(records, [none, none])
+
+    def test_nothing_is_recorded_outside_the_block_and_nested_blocks_both_see_calls(self):
+        responses = (response("1"), response("2"), response("3"), response("4"))
+        with patch.object(gemini_client.genai, "Client", fake_gemini(*responses)):
+            with gemini_client.collect_usage() as outer:
+                call_text()
+                with gemini_client.collect_usage() as inner:
+                    call_text()
+                call_text()
+            call_text()
+
+        self.assertEqual(len(outer), 3)
+        self.assertEqual(len(inner), 1)
+
+    def test_generate_npc_sums_the_tokens_over_the_attempts(self):
+        good = json.dumps(chain(3))
+        client = fake_gemini(response("{not json", 100, 40, 7), response(good, 30, 20, 3))
+        with patch.object(gemini_client.genai, "Client", client):
+            result = generate_npc(world(), "기록 보관소 관리인")
+
+        self.assertEqual(result.metrics["model_calls"], 2)
+        self.assertEqual(result.metrics["input_tokens"], 130)
+        self.assertEqual(result.metrics["output_tokens"], 60)
+        self.assertEqual(result.metrics["thought_tokens"], 10)
+        self.assertIsInstance(result.metrics["latency_ms"], int)
+        self.assertGreaterEqual(result.metrics["latency_ms"], 0)
+
+    def test_without_usage_the_token_totals_are_zero_and_latency_is_an_int(self):
+        metrics = run(Script(chain(3))).metrics
+
+        self.assertEqual((metrics["input_tokens"], metrics["output_tokens"], metrics["thought_tokens"]), (0, 0, 0))
+        self.assertIsInstance(metrics["latency_ms"], int)
+
+
+class AutoIdTests(unittest.TestCase):
+    def parse(self, system_name, npc_id=None, **kwargs):
+        data = chain(3, system_name=system_name)
+        return generate.parse_document(json.dumps(data), npc_id, **kwargs)
+
+    def test_a_windows_reserved_system_name_gets_a_suffix(self):
+        self.assertEqual(self.parse("con").npc_id, "con_npc")
+        self.assertEqual(self.parse("NUL").npc_id, "NUL_npc")
+        self.assertEqual(self.parse("com1").npc_id, "com1_npc")
+        self.assertEqual(self.parse("Conan").npc_id, "Conan")
+
+    def test_an_explicit_npc_id_is_not_rewritten(self):
+        self.assertEqual(self.parse("con", npc_id="con").npc_id, "con")
+
+    def test_a_long_system_name_is_shortened_and_not_reserved(self):
+        npc_id = self.parse("a" * 100).npc_id
+        self.assertLessEqual(len(npc_id), 64)
+        self.assertFalse(is_windows_reserved(npc_id))
+
+    def test_the_world_spec_decides_whether_undeclared_names_are_refused(self):
+        data = chain(3)
+        data["nodes"][0]["options"][0]["conditions"] = [{"var": "player.nope", "op": "==", "value": "1"}]
+        text = json.dumps(data)
+
+        with self.assertRaises(ValueError):
+            generate.parse_document(text, world_spec=world())
+        self.assertIsInstance(generate.parse_document(text), NpcDocument)
 
 
 if __name__ == "__main__":

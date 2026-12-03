@@ -10,6 +10,7 @@ from api_security import RequestBodyLimitMiddleware, SessionCookieMiddleware
 from api_v2 import BODY_LIMITS, create_store, router as v2_router
 from gemini_client import GenerationDeadlineExceeded, deadline, get_sync_deadline_seconds
 from orchestrator import GENERATION_FAILED_MESSAGE, QUOTA_EXCEEDED_MESSAGE, Orchestrator, log_generation_failure, public_error_message
+from pipeline_v2 import create_v2_jobs
 from schemas import GenerateNpcRequest
 
 SYNC_DEADLINE_MESSAGE = (
@@ -20,6 +21,7 @@ orchestrator = Orchestrator()
 # Loaded after Orchestrator, which reads .env.
 app.state.v2_store = create_store(orchestrator.persist_generations)
 app.state.v2_limits = V2Limits.from_env()
+app.state.v2_jobs = create_v2_jobs(orchestrator, lambda: app.state.v2_store)
 BASE_DIR = Path(__file__).resolve().parent
 MAX_REQUEST_BODY_BYTES = max(1, int(os.getenv("MAX_REQUEST_BODY_BYTES", "65536")))
 SESSION_SECRET_CONFIGURED = bool(os.getenv("SESSION_SECRET"))

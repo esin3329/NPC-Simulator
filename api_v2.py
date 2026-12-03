@@ -1,7 +1,7 @@
 """/api/v2: projects, NPC documents, validation, import and project bundles (design-v2.md 2.5).
 
-Every route is scoped to the signed browser session. Generation and jobs are not here yet
-(design tasks T2 and T6).
+Every route is scoped to the signed browser session. Generation is a job: POST .../npcs starts it
+and GET /api/v2/jobs/{job_id} reports it (pipeline_v2).
 """
 
 import asyncio
@@ -13,14 +13,14 @@ import traceback
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
@@ -28,7 +28,7 @@ from api_limits import CPU_RETRY_AFTER_SECONDS, env_int
 from export.runtime_package import RuntimePackageError
 from export.unity_zip import ExportNameError, build_unity_export
 from npcdoc.convert_v1 import ConversionError, convert_v1
-from npcdoc.ids import shorten_id
+from npcdoc.ids import is_windows_reserved, shorten_id
 from npcdoc.losses import ImportLoss
 from npcdoc.models import (
     ID_PATTERN,
@@ -84,6 +84,8 @@ _UPLOAD_BUCKETS = {"imports"}
 DEFAULT_RUNTIME_DIRECTORY = Path(__file__).resolve().parent / "unity" / "com.npcsim.runtime"
 # A full memory store frees room as idle sessions expire; the sweep runs about once a minute.
 _STORAGE_FULL_RETRY_AFTER_SECONDS = 60
+# The concept is a short brief; the general request body limit stays at 64 KB.
+MAX_CONCEPT_CHARS = 4000
 # Google API keys, wherever they come from.
 _API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
 
@@ -411,6 +413,16 @@ class ProjectBundle(_Request):
     npcs: list[BundleNpc] = Field(max_length=1000)
 
 
+class GenerateNpcV2Request(_Request):
+    concept: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_CONCEPT_CHARS)]
+    # Used as given: no stripping, so that surrounding spaces or line breaks are refused with
+    # the rest of ID_PATTERN by the route.
+    npc_id: str | None = Field(default=None, max_length=NPC_ID_MAX)
+    max_dialogue_depth: int = Field(default=3, ge=1, le=8)
+    # Never part of a dump, a job or a log line.
+    client_api_key: str | None = Field(default=None, exclude=True, min_length=8, max_length=256)
+
+
 def _json_object(body: Any) -> dict:
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="The request body must be a JSON object.")
@@ -633,6 +645,74 @@ def get_revision(project_id: str, npc_id: str, revision_id: str, request: Reques
         store, owner = _store(request), _owner(request)
         revision = store.get_npc(owner, project_id, npc_id, revision_id)
         return _npc_detail(request, project_id, revision, store.get_world_spec(owner, project_id))
+
+
+# --- Generation jobs -------------------------------------------------------------------
+
+
+def _check_new_npc_id(npc_id: str, existing: list[str]) -> None:
+    """The rules DocumentStore.create_npc applies, checked before a job takes a slot or the
+    model is called: 422 for a bad id (or a case twin), 409 for a taken one."""
+    if not re.fullmatch(ID_PATTERN, npc_id):
+        raise InvalidRequestError(
+            "npc_id may only contain letters, digits and underscores, without spaces or line breaks"
+        )
+    if is_windows_reserved(npc_id):
+        raise InvalidRequestError(f"npc_id '{npc_id}' is a reserved file name on Windows; use another id")
+    if npc_id in existing:
+        raise AlreadyExistsError(f"NPC '{npc_id}' already exists")
+    for other in existing:
+        if other.lower() == npc_id.lower():
+            raise InvalidRequestError(
+                f"npc_id '{npc_id}' differs from '{other}' only in letter case, which Windows "
+                "and macOS treat as the same file; use another id"
+            )
+
+
+@router.post("/projects/{project_id}/npcs", status_code=202, summary="Start generating one NPC (async job)")
+def generate_npc_job(project_id: str, request: Request, response: Response, body: Any = Body(...)):
+    """Answers 202 with a job; poll GET /api/v2/jobs/{job_id}. Shares the generation limits of
+    /api/v1 (429 with Retry-After). Everything that can be refused cheaply is refused first."""
+    jobs = request.app.state.v2_jobs
+    with _storage_errors():
+        data = GenerateNpcV2Request.model_validate(_json_object(body))
+        if not data.client_api_key and not jobs.has_model_api_key():
+            raise HTTPException(
+                status_code=503,
+                detail="Provide client_api_key or configure GEMINI_API_KEY/GOOGLE_API_KEY before generating NPCs.",
+            )
+        store, owner = _store(request), _owner(request)
+        store.get_project(owner, project_id)  # 404, also for another session's project
+        existing = [revision.document.npc_id for revision in store.list_npcs(owner, project_id)]
+        if len(existing) >= store.policy.max_npcs_per_project:
+            raise QuotaExceededError(
+                f"A project holds at most {store.policy.max_npcs_per_project} NPCs. "
+                "Delete an NPC from this project or use another project."
+            )
+        if data.npc_id is not None:
+            _check_new_npc_id(data.npc_id, existing)
+    job = jobs.submit(
+        owner,
+        project_id,
+        data.concept,
+        npc_id=data.npc_id,
+        max_dialogue_depth=data.max_dialogue_depth,
+        api_key=data.client_api_key,
+    )
+    if job.get("status") == "REJECTED":
+        raise HTTPException(
+            status_code=429, detail=job["error"], headers={"Retry-After": str(job.get("retry_after", 2))}
+        )
+    response.headers["Location"] = f"/api/v2/jobs/{job['job_id']}"
+    return job
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str, request: Request):
+    job = request.app.state.v2_jobs.get(job_id, _owner(request))
+    if job is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    return job
 
 
 # --- Validation, import and bundles ----------------------------------------------------
