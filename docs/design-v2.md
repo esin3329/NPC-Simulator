@@ -104,13 +104,27 @@ v1 `NpcBlueprint`에서 바뀌는 점:
    - 결정: **LLM 출력 스키마와 저장 문서 모두 배열 형식**으로 통일한다. 서버는 `id` 중복을 오류로 처리하고, 내부 계산에서만 dict 인덱스를 만든다.
    - 2차 리서치 결과, 공식 문서는 `additionalProperties`를 지원 목록에 올려 두었다. 1차 때 들은 "동적 키 맵은 거부된다"는 보고와 어긋난다. 그래도 배열을 유지하는 이유:
      ① 기본 모델 `gemini-3.5-flash-lite`에서 `generateContent` + `response_schema`가 실제로 동작하는지는 실측(T0) 전까지 모른다.
-     ② `maxItems`/`minItems`는 강제되므로 노드·옵션 수 상한을 스키마로 걸 수 있다.
+     ② ~~`maxItems`/`minItems`는 강제되므로 노드·옵션 수 상한을 스키마로 걸 수 있다.~~ **(철회, 2026-12-03)** T0 부분 실측에서 `gemini-3.5-flash-lite`는 스키마에 `maxItems`가 하나라도 있으면 400("constraint가 너무 많음")을 냈다(6절 T0 부분 실측). 배열을 유지하는 이유는 ①③④로 충분하다.
      ③ 순서가 보존되어 편집 연산과 diff가 `id` 기준으로 단순해진다.
      ④ 옵션과 노드가 같은 표현 방식(배열 + `id`)을 쓴다.
-   - 스키마 작성 규칙(공식 지원 범위 기준):
-     - 쓴다: `enum`(상태, 변수 키, 연산자, 액션 ID는 World Spec 값으로 enum을 만든다), `minItems`/`maxItems`, `minimum`/`maximum`
+   - 스키마 작성 규칙(공식 지원 범위 + T0 부분 실측 기준, **2026-12-03 개정**):
+     - 쓴다: `enum`(상태, 변수 키, 연산자, 액션 ID는 World Spec 값으로 enum을 만든다), 최상위 `nodes`의 `minItems: 1`, `minimum`/`maximum`
+     - **쓰지 않는다: `maxItems`**(모든 배열). 기본 모델이 거부한다. 개수 상한은 아래 "개수 상한 처리"로 지킨다.
      - **무시되므로 서버에서 검증한다:** `minLength`/`maxLength`, `uniqueItems`(id 고유성), `min/maxProperties`, `contains`. 기준 코드 `schemas.py`의 Pydantic 길이 제한(`max_length`)을 그대로 이어받는다.
      - **피한다:** `anyOf`(분기 수만큼 복잡도가 곱해짐), 깊은 중첩(400 INVALID_ARGUMENT, 상한 미공개)
+   - **개수 상한 처리 (결정, 2026-12-03).** 상한이 두 종류라는 점이 중요하다.
+     - **생성 예산:** 한 번 생성할 때 원하는 크기다. `gemini_schema.py`의 `DEFAULT_MAX_NODES=12`, 선택지 4, 조건 3, 효과 4, 태그 8. 지금까지 `maxItems`로만 지켰다.
+     - **문서 상한:** 저장할 수 있는 최대 크기다. `NpcDocument`의 노드 500, 선택지 100, 조건 20, 효과 20, 태그 50. 서버 모델이 이미 강제한다.
+     - 기존 서버 규칙은 문서 상한만 지킨다. 그래서 `maxItems`를 빼면 생성 예산을 지키는 장치가 없어진다. 다음 세 겹으로 지킨다.
+       1. **프롬프트:** 생성 예산 수치를 지시문에 명시한다("노드는 최대 12개, 노드당 선택지 최대 4개 …"). 수치는 `gemini_schema.py`의 상수 하나에서 가져와 스키마 생성기와 프롬프트가 같은 값을 쓰게 한다.
+       2. **생성 예산 검사(서버, 새 규칙, 소프트):** 생성 직후 개수를 센다. 예산을 넘어도 문서 상한 안이면 **받아들이고**, info `generation_budget_exceeded`와 metrics `budget_overrun`(어느 항목이 몇 개 넘었는지)을 남긴다. 재시도하지 않는 이유: 예산 초과는 비용·분량 문제일 뿐 문서가 틀린 것은 아니다. 재시도하면 호출이 늘어 1단계 기준 7(평균 호출 2회 이하)을 해친다. 대화 깊이는 이와 별개로 검증기의 `max_dialogue_depth` 검사(critical)가 계속 지킨다.
+       3. **문서 상한(서버, 기존, 하드):** `NpcDocument` 검증 실패는 지금처럼 `previous_error`를 넣어 재시도한다.
+     - **출력 크기 상한:** 생성 호출에 `max_output_tokens`를 설정해, 예산을 크게 넘는 출력이 비용을 키우지 못하게 한다. 출력 요금에 thinking 토큰이 포함되므로 이 값이 실제 비용 상한이 된다. 값은 T0 재측정의 출력 토큰 분포로 정한다(평균의 약 3배에서 시작). 이 모델이 이 설정을 따르는지도 T0에서 확인한다.
+     - 예산 초과가 잦으면(T0 재측정이나 운영 metrics에서 20% 이상) 그때 소프트 검사를 재시도 1회로 바꾸는 것을 검토한다.
+   - **enum 크기 위험 (확인 필요).** 400의 원인이 제약 **개수**라면 enum 값도 같이 셀 가능성이 있다. 부분 실측은 작은 World Spec 하나로만 했다. World Spec이 문서 상한까지 크면(상태 50, 변수 200, 액션 100, 팩션 100) `maxItems` 없이도 400이 날 수 있다.
+     - T0 재측정에 "최대 크기 World Spec" 변형을 넣어 확인한다.
+     - 400이 나면 enum을 **큰 것부터** 일반 문자열로 바꾼다: 변수 키 → 팩션 → 액션 → 상태 순서다. 허용 값은 프롬프트에 나열하고, 참조 검사는 서버(`find_reference_problems`)가 이미 한다.
+     - 이 강등은 스키마 생성기가 자동으로 한다. enum 값 총수 기준선(T0에서 측정한 통과 상한보다 낮게 잡는다)을 넘으면 강등하고, 강등한 항목은 metrics에 남긴다.
      - 중첩 깊이 목표: 루트에서 리프까지 **4단계 이하**(`root → nodes[] → options[] → conditions[]/effects[]`의 원소 객체). 실측(6절 T0)으로 확정한다.
    - 서버 검증기가 계속 맡는 것: 링크 무결성, 상태 일치, 도달성, 순환, 깊이. 스키마로는 표현할 수 없다.
 6. **로컬라이즈 키를 둔다.** `text`와 함께 `loc_key`(예: `npc.guard_kim.n_root`)를 결정적으로 부여해 Unity Localization이나 CSV export에 연결한다.
@@ -631,7 +645,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 - 3회는 키 권한 문제(403)로 거절되어 모델에 닿지 않았다. 그 뒤 같은 키로 요청이 통했다.
 - `gemini-3.5-flash-lite`는 `generateContent` + `response_schema`를 받는다(200).
 - 그러나 **현재 `npcdoc/gemini_schema.py`의 스키마는 400을 냈다**("constraint가 너무 많아 서빙할 수 없다"). `maxItems`를 모두 빼면 200이고 서버 검증 `READY`였다. `maxItems`를 최상위 `nodes` 배열 하나에만 남겨도 400이었고, `enum`이나 `minItems`만 빼서는 해결되지 않았다. 각 변형은 1회씩만 했다.
-- 따라서 1.3과 T1b가 전제한 "`maxItems`로 노드·옵션 수 제한"은 이 모델에서 그대로 쓸 수 없다. 상한은 프롬프트와 서버 검증(`NpcDocument`)으로 지켜야 할 가능성이 크다. 스키마를 어떻게 바꿀지는 결정하지 않았다.
+- 따라서 1.3과 T1b가 전제한 "`maxItems`로 노드·옵션 수 제한"은 이 모델에서 그대로 쓸 수 없다. **결정(2026-12-03):** 스키마에서 `maxItems`를 모두 빼고, 개수 상한은 프롬프트, 생성 예산 소프트 검사, 문서 상한(`NpcDocument`) 세 겹으로 지킨다(1.3 5-1 "개수 상한 처리"). 이 결정은 변형별 1회 호출에 기댄 것이라, T0 재측정에서 안정성을 확인해야 확정된다.
 - `gemini-2.5-flash-lite`는 이 키로 404("신규 사용자에게 더 이상 제공되지 않음")였다. 비교 모델 호출은 쓸 수 없다.
 - 안정성, 상한 준수, 토큰과 비용은 측정하지 못했다.
 
@@ -706,7 +720,9 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 
 | 항목 | 막는 작업 | 방법 |
 |---|---|---|
-| 기본 모델 `gemini-3.5-flash-lite`가 `generateContent` + `response_schema`(배열, 중첩 4단계, enum, minItems/maxItems)를 받는지. temperature 없이 출력이 안정적인지 | 1단계 T2 | 6절 T0 실측 |
+| 기본 모델 `gemini-3.5-flash-lite`가 `maxItems` 없는 배열 스키마(중첩 4단계, enum, `nodes` minItems)를 **반복 호출에서도** 받는지. temperature 없이 출력이 안정적인지. 생성 예산을 얼마나 넘는지 | 1단계 T2 | 6절 T0 재측정(부분 실측에서 `maxItems` 있는 스키마는 400으로 확인됨) |
+| 최대 크기 World Spec의 enum이 400을 내는지, 낸다면 enum 값 총수 기준선 | 1단계 T2 | T0 재측정의 "최대 World Spec" 변형 |
+| `max_output_tokens`를 이 모델이 따르는지, 적정 값 | 1단계 T2 | T0 재측정의 출력·thinking 토큰 분포 |
 | scope별 모델 배정(상위 모델 사용 여부) | 2단계 `/regenerations` | T0, T13 결과로 결정 |
 | Yarn 커스텀 커맨드 선언 방식 | 2단계 Yarn 어댑터 | Unity 문서 "Creating Commands and Functions" 확인 |
 | ysc 최신 동작, 라이선스, 이미지 크기, 직접 넣은 `#line` 허용 여부 | 2단계 Yarn CI | ysc로 샘플 컴파일 |
@@ -723,10 +739,10 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 
 | ID | 작업 | 파일 (신규 ★) | 선행 | 완료 기준 |
 |---|---|---|---|---|
-| **T0** | Gemini 배열 스키마 실측 PoC | ★`scripts/poc_gemini_schema.py`, ★`docs/poc/gemini-schema.md` | 없음(사용자 Gemini 키) | v2 스키마(중첩 4단계, World Spec enum)로 호출한다. **본 모델 `gemini-3.5-flash-lite` 32회 + 비교 모델 `gemini-2.5-flash-lite` 6회 = 38회, 상한 40회**(스크립트 구성, `80a79b1`). temperature는 보내지 않는다.<br>기록 항목: `response_schema` 수용 여부(400 INVALID_ARGUMENT 비율), 파싱 실패율, 서버 검증 통과율, 평균 입력·출력·**thinking** 토큰, 지연 시간, 호출당 비용 추정.<br>비교 모델이 접근 제한(사용 이력 없음)으로 실패하면 T0 실패로 치지 않고 사유만 기록한다. 본 모델이 스키마를 거부하면 단순화한 스키마 대안과 결과를 기록한다. 결과에는 scope별 모델 배정 제안을 포함한다 |
+| **T0** | Gemini 배열 스키마 실측 PoC | ★`scripts/poc_gemini_schema.py`, ★`docs/poc/gemini-schema.md` | 없음(사용자 Gemini 키) | v2 스키마(중첩 4단계, World Spec enum)로 호출한다. **본 모델 `gemini-3.5-flash-lite` 32회 + 비교 모델 `gemini-2.5-flash-lite` 6회 = 38회, 상한 40회**(스크립트 구성, `80a79b1`). temperature는 보내지 않는다.<br>기록 항목: `response_schema` 수용 여부(400 INVALID_ARGUMENT 비율), 파싱 실패율, 서버 검증 통과율, 평균 입력·출력·**thinking** 토큰, 지연 시간, 호출당 비용 추정.<br>비교 모델이 접근 제한(사용 이력 없음)으로 실패하면 T0 실패로 치지 않고 사유만 기록한다. 본 모델이 스키마를 거부하면 단순화한 스키마 대안과 결과를 기록한다. 결과에는 scope별 모델 배정 제안을 포함한다.<br>**재측정 구성(2026-12-03 개정, T1b 개정 이후 실행):**<br>· 비교 모델은 이 키로 404였으므로 6회를 본 모델에 돌린다.<br>· 본 모델 38회(상한 40)를 이렇게 나눈다: ① `maxItems` 없는 기본 스키마 × 기본 World Spec 24회(안정성, 예산 초과율, 출력·thinking 토큰 분포) ② 같은 스키마 × **최대 크기 World Spec**(상태 50, 변수 200, 액션 100, 팩션 100) 6회(enum 크기로 400이 나는지) ③ ②가 400이면 enum 강등 단계별로 1회씩, 400이 아니면 `max_output_tokens` 설정 확인 8회.<br>· 추가 기록 항목: 생성 예산 초과 비율과 항목별 초과량, `max_output_tokens` 준수 여부.<br>· 결과로 정할 것: enum 값 총수 기준선, `max_output_tokens` 값, 예산 소프트 검사를 재시도로 바꿀지 |
 | **T1** | v2 문서 모델 | ★`npcdoc/models.py` (WorldSpec, NpcDocument, Node, Option, Condition, Effect, `schema_version`) | 없음 | Pydantic 모델의 길이 제한은 기존 `schemas.py`의 `max_length` 값을 이어받는다. `id` 중복, 선언되지 않은 상태·변수·액션, 액션별 필수 필드 누락을 거부한다. 단위 테스트에 정상 3건, 오류 10건 이상 |
-| **T1b** | Gemini `response_schema` 생성기 | ★`npcdoc/gemini_schema.py` | T1 | World Spec을 받아 enum이 채워진 스키마 dict를 만든다. 무시되는 키워드(`minLength` 등)와 `anyOf`가 없다는 것을 테스트로 확인한다. 중첩 깊이 4 이하 |
-| **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다. 생성 직후 `normalize_state_transitions`(1.3.2)를 적용하고 보정 건수를 metrics에 기록한다 |
+| **T1b** | Gemini `response_schema` 생성기 | ★`npcdoc/gemini_schema.py` | T1 | World Spec을 받아 enum이 채워진 스키마 dict를 만든다. 무시되는 키워드(`minLength` 등)와 `anyOf`가 없다는 것을 테스트로 확인한다. 중첩 깊이 4 이하.<br>**개정(2026-12-03, T0 부분 실측 반영):** 모든 배열에서 `maxItems`를 뺀다(최상위 `nodes`의 `minItems: 1`만 남김). 생성 예산 상수는 프롬프트와 생성 예산 검사가 함께 쓰도록 공개 상수로 둔다. enum 값 총수가 기준선을 넘으면 큰 enum부터 문자열로 바꾸는 강등을 넣는다(기준선은 T0 재측정 후 확정, 그 전에는 설정값). 테스트: 스키마 어디에도 `maxItems`가 없음, 강등 순서와 metrics 기록 |
+| **T2** | 생성 에이전트 v2 | ★`agents/generate.py` (기존 `design_agent.py`는 유지) | T0, T1b | `response_schema` + `previous_error` 재시도(최대 2회). 모델 이름은 설정값으로 둔다. 오류는 `orchestrator.public_error_message`를 재사용한다. Gemini를 mock한 테스트로 성공, 재시도, 429 경로를 확인한다. 생성 직후 `normalize_state_transitions`(1.3.2)를 적용하고 보정 건수를 metrics에 기록한다.<br>**추가(2026-12-03):** 프롬프트에 생성 예산 수치를 T1b와 같은 상수에서 넣는다. 생성 직후 **생성 예산 소프트 검사**를 한다(넘어도 문서 상한 안이면 받아들이고, info `generation_budget_exceeded`와 metrics `budget_overrun`을 남긴다. 재시도하지 않는다). `max_output_tokens`를 설정값으로 보낸다(값은 T0 재측정 후). 테스트: 예산 초과 문서가 재시도 없이 저장되고 info가 남음, 문서 상한 초과는 `previous_error` 재시도 |
 | **T3** | 결정적 검증기 | ★`validation/graph.py`, ★`validation/rules.py`, ★`validation/simulate.py`, ★`validation/report.py` | T1 | 기준 `schemas.NpcBlueprint.validate_semantics`의 도달성·순환·깊이 규칙을 이식한다. 조건 변수와 타입, 효과, 막다른 노드(`is_end`), BFS 시뮬레이션(경로 수, 최장 깊이, 상태 전이 표)을 추가한다. 리포트는 v1 형식(`production_readiness`, `issues_by_severity`, `overall_score`)과 호환된다. v1 의미 검증 테스트를 v2 형식으로 모두 이식해 통과 |
 | **T4** | ID·loc_key·C# 식별자 정규화 | ★`npcdoc/ids.py` | T1 | 노드·옵션 ID를 결정적으로 부여한다. `loc_key = npc.{npc_id}.{node_id}`. C# 식별자 변환(키워드, 숫자 시작, 한글, 중복)과 Yarn 노드·`#line` 문자 규칙을 지킨다. 같은 입력이면 같은 출력임을 테스트 |
 | **T5** | v1 → v2 변환기 | ★`npcdoc/convert_v1.py` | T1, T3, T4 | v1 full bundle의 `required_conditions`를 v2 `conditions`로 최대한 변환하고, 못 바꾼 항목은 경고로 남긴다. v1의 암묵적 상태 전이는 `normalize_state_transitions`로 `set_state`를 붙여 보존한다(변환 후 `state_mismatch` 0건. 단, 효과가 20개로 꽉 찬 선택지는 예외로 major가 남는다). 테스트 fixture의 v1 번들이 모두 변환되고 v2 검증을 통과(또는 명시적 경고) |
@@ -805,7 +821,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | R-1 | ysc CLI가 `.yarnc`와 Lines/Metadata CSV를 만듦(공식 README). 최신 동작, 라이선스, 이미지 크기, 커스텀 커맨드 선언 문서 | 일부 확인, 나머지 미확인 |
 | R-3 | Docker + UnityEngine 스텁 + Roslyn 헤드리스 컴파일 | 1·2차 모두 근거를 찾지 못함(netstandard 참조 세트를 명시해야 할 가능성). **보류** |
 | R-4 | (1차) 동적 키 맵(`additionalProperties`)은 거부된다는 보고 → (2차) 공식 문서는 `additionalProperties`를 지원 목록에 올림. 기본 모델(`gemini-3.5-flash-lite`)에서 실제로 어떻게 동작하는지는 실측 필요(T0) | 상충, 실측 필요 |
-| R-4 | 공식 지원: enum, minItems/maxItems(강제), additionalProperties, anyOf, $ref/$defs, prefixItems, minimum/maximum. 무시: minLength/maxLength, min/maxProperties, uniqueItems, contains. 깊은 중첩은 400 INVALID_ARGUMENT(상한 미공개). anyOf는 복잡도가 곱해짐. propertyOrdering 키워드는 미확인(정의 순서는 유지된다고 함) | 공식 페이지 요약본으로 확인(원문 전체는 미확인) |
+| R-4 | 공식 지원: enum, minItems/maxItems(강제), additionalProperties, anyOf, $ref/$defs, prefixItems, minimum/maximum. 무시: minLength/maxLength, min/maxProperties, uniqueItems, contains. 깊은 중첩은 400 INVALID_ARGUMENT(상한 미공개). anyOf는 복잡도가 곱해짐. propertyOrdering 키워드는 미확인(정의 순서는 유지된다고 함). **실측(T0 부분, 2026-12-03): `gemini-3.5-flash-lite`는 `maxItems`가 든 스키마를 400 "too many constraints"로 거부했다. 설계는 `maxItems`를 쓰지 않는다(1.3 5-1)** | 공식 페이지 요약본으로 확인(원문 전체는 미확인), maxItems는 실측과 상충 |
 | R-4 | (옛 정보) 가격(1M 토큰당 입력/출력): 2.5 Flash $0.30 / $2.50, Flash-Lite 약 $0.10 / $0.40 | 제3자 집계. 아래 행으로 대체 |
 | R-4 | 2026-12-01부터 `gemini-2.5-flash`는 `gemini-3.5-flash-lite`로 라우팅되고 그 요금($0.30 / $2.50 per 1M, 출력에 thinking 토큰 포함)이 적용된다. temperature, top_p, top_k는 무시된다. 2.5 계열은 사용 이력이 없는 계정에서 접근이 제한될 수 있다. 3.5에서 `generateContent` + `response_schema` 지원 여부는 미확인 | 공식 지원 중단 페이지(메인 세션 확인). 실제 호출로는 미검증(T0) |
 | R-5 | 기존 도구(Dialog Generate AI, LoreCraft, NPCPilot, Inworld, Convai 등)는 텍스트 생성이나 런타임 대화 중 한쪽에 치우쳐 있다. 컨셉부터 검증, Yarn·데이터 export까지 한 흐름으로 묶은 도구는 검색에서 보이지 않았다 | 단정은 아님 |
