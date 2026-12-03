@@ -114,7 +114,7 @@ class GenerateTests(unittest.TestCase):
         self.assertEqual(config.response_mime_type, "application/json")
         self.assertNotIn("maxItems", json.dumps(config.response_schema))
         self.assertEqual(config.response_schema["properties"]["nodes"]["minItems"], 1)
-        self.assertIsNone(config.max_output_tokens)
+        self.assertEqual(config.max_output_tokens, generate.DEFAULT_MAX_OUTPUT_TOKENS)
         self.assertIsNone(config.temperature)
 
     def test_the_prompt_states_the_budget_from_the_schema_module_constants(self):
@@ -256,13 +256,15 @@ class GenerateTests(unittest.TestCase):
             self.assertEqual(get_max_output_tokens(), 6000)
         run(script)
 
-        self.assertEqual([config.max_output_tokens for config in script.configs], [4000, 6000, None])
+        self.assertEqual(
+            [config.max_output_tokens for config in script.configs], [4000, 6000, generate.DEFAULT_MAX_OUTPUT_TOKENS]
+        )
         self.assertEqual(result.metrics["max_output_tokens"], 6000)
 
     def test_settings_ignore_invalid_values_and_have_floors(self):
         with patch.dict(os.environ, {"V2_GENERATE_MAX_OUTPUT_TOKENS": "lots", "V2_SCHEMA_ENUM_BASELINE": "many"}):
             with self.assertLogs("npc_simulator", "WARNING"):
-                self.assertIsNone(get_max_output_tokens())
+                self.assertEqual(get_max_output_tokens(), generate.DEFAULT_MAX_OUTPUT_TOKENS)
                 self.assertEqual(get_enum_baseline(), generate.DEFAULT_ENUM_BASELINE)
         with patch.dict(os.environ, {"V2_GENERATE_MAX_OUTPUT_TOKENS": "10", "V2_SCHEMA_ENUM_BASELINE": "-4"}):
             self.assertEqual(get_max_output_tokens(), generate.MIN_OUTPUT_TOKENS)
