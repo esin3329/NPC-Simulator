@@ -419,8 +419,10 @@ class GenerateNpcV2Request(_Request):
     # the rest of ID_PATTERN by the route.
     npc_id: str | None = Field(default=None, max_length=NPC_ID_MAX)
     max_dialogue_depth: int = Field(default=3, ge=1, le=8)
-    # Never part of a dump, a job or a log line.
-    client_api_key: str | None = Field(default=None, exclude=True, min_length=8, max_length=256)
+    # Never part of a dump, a job or a log line. Trimmed like the v1 key, so spaces alone are refused.
+    client_api_key: Annotated[str, StringConstraints(strip_whitespace=True, min_length=8, max_length=256)] | None = Field(
+        default=None, exclude=True
+    )
 
 
 def _json_object(body: Any) -> dict:

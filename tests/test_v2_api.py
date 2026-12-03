@@ -1353,6 +1353,8 @@ class V2GenerationRefusalTests(V2GenerationApiTestCase):
             "depth 0": {"concept": "a", "max_dialogue_depth": 0},
             "depth 9": {"concept": "a", "max_dialogue_depth": 9},
             "short key": {"concept": "a", "client_api_key": "1234567"},
+            "blank key": {"concept": "a", "client_api_key": " " * 8},
+            "padded short key": {"concept": "a", "client_api_key": "  1234567  "},
             "long key": {"concept": "a", "client_api_key": "k" * 257},
             "extra field": {"concept": "a", "unknown": 1},
             "list body": ["concept"],
@@ -1373,6 +1375,15 @@ class V2GenerationRefusalTests(V2GenerationApiTestCase):
         self.assertEqual(response.status_code, 422, response.text)
         self.assertNotIn("short12", response.text)
         self.assert_nothing_started()
+
+    def test_a_padded_client_key_is_trimmed_before_it_is_used(self):
+        self.model()
+        pid = self.create_project()
+
+        job = self.run_job(pid, client_api_key=f"  {CLIENT_KEY}\n")
+
+        self.assertEqual(job["status"], "COMPLETED")
+        self.assertEqual(self.calls[0][1]["api_key"], CLIENT_KEY)
 
     def test_concept_limits_and_stripping(self):
         self.model()

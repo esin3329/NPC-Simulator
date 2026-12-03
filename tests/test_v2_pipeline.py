@@ -576,6 +576,182 @@ class JobTests(unittest.TestCase):
         self.assertIsNone(self.manager.get(third["job_id"], OWNER))
         self.assertEqual(self.job_files(), [])
 
+    def job_state(self, job_id):
+        return json.loads((self.root / ".jobs" / f"{job_id}.json").read_text(encoding="utf-8"))
+
+    def test_a_restart_keeps_what_an_already_failed_job_recorded(self):
+        self.orchestrator.max_generations_per_hour = 100
+        with self.assertLogs("npc_simulator", "ERROR"):
+            timed_out = self.submit(GenerationDeadlineExceeded("late"))
+            limited = self.submit(api_error(429))
+        self.write_job_file("a" * 32, status="RUNNING")
+        before = {job["job_id"]: self.job_state(job["job_id"]) for job in (timed_out, limited)}
+
+        first = self.make_manager()
+        interrupted = self.job_state("a" * 32)
+        second = self.make_manager()
+
+        self.assertEqual(interrupted["error_code"], "interrupted")
+        self.assertEqual(self.job_state("a" * 32), interrupted)  # a second restart changes nothing
+        for manager in (first, second):
+            for job_id, saved in before.items():
+                kept = manager.get(job_id, OWNER)
+                self.assertEqual(
+                    (kept["status"], kept["stage"], kept["error_code"], kept["error"], kept["message"]),
+                    ("FAILED", "failed", saved["error_code"], saved["error"], saved["message"]),
+                )
+                self.assertEqual(self.job_state(job_id)["finished_at"], saved["finished_at"])
+            self.assertEqual(manager.get("a" * 32, OWNER)["error_code"], "interrupted")
+        self.assertEqual({before[job["job_id"]]["error_code"] for job in (timed_out, limited)}, {"timeout", "quota_exceeded"})
+
+    def test_a_damaged_result_reference_never_counts_as_a_stored_result(self):
+        done = self.submit(Script(answer()))
+        good = done["result_ref"]
+        damaged = {
+            "no revision": {**good, "revision_id": None},
+            "empty revision": {**good, "revision_id": ""},
+            "number revision": {**good, "revision_id": 1},
+            "no npc": {**good, "npc_id": None},
+            "missing key": {key: good[key] for key in ("project_id", "npc_id")},
+            "list": [good],
+            "string": "r1",
+        }
+        for position, (name, reference) in enumerate(damaged.items()):
+            self.write_job_file(f"{position:032x}", status="COMPLETED", stage="completed", result_ref=reference)
+
+        restarted = self.make_manager()
+
+        for position, name in enumerate(damaged):
+            with self.subTest(name):
+                job = restarted.get(f"{position:032x}", OWNER)
+                self.assertEqual((job["status"], job["error_code"], job["result_ref"]), ("FAILED", "result_missing", None))
+        self.assertEqual(restarted.get(done["job_id"], OWNER)["status"], "COMPLETED")
+
+    def test_a_failure_before_the_worker_starts_gives_the_slot_back(self):
+        broken = [False]
+
+        def getter():
+            if broken[0]:
+                raise OSError("disk gone")
+            return self.store
+
+        manager = self.make_manager(getter=getter)
+        broken[0] = True
+        with self.assertRaises(OSError):
+            manager.submit(OWNER, self.pid, "concept")
+
+        self.assertEqual(self.orchestrator._active_generations, 0)
+        self.assertEqual((manager._jobs, manager._threads), ({}, {}))
+        self.assertEqual(self.job_files(), [])
+        broken[0] = False
+        with patch.object(generate, "generate_text", Script(answer())):
+            job = manager.submit(OWNER, self.pid, "concept")
+            self.assertEqual(wait_done(manager, job["job_id"])["status"], "COMPLETED")
+
+    def test_a_failure_while_the_worker_starts_up_still_gives_the_slot_back(self):
+        with self.assertLogs("npc_simulator", "ERROR"), patch.object(
+            pipeline_v2, "get_job_deadline_seconds", side_effect=RuntimeError("bad setting")
+        ):
+            job = self.manager.submit(OWNER, self.pid, "concept")
+            done = wait_done(self.manager, job["job_id"])
+
+        self.assertEqual((done["status"], done["error_code"]), ("FAILED", "internal_error"))
+        self.assertEqual(self.orchestrator._active_generations, 0)
+
+    def test_a_shutdown_between_the_slot_and_the_registration_is_noticed_and_frees_the_slot(self):
+        real = self.orchestrator.try_acquire_generation
+
+        def acquire_then_shut_down(owner_id):
+            rejection = real(owner_id)
+            self.manager.shutdown(wait=False)
+            return rejection
+
+        with patch.object(self.orchestrator, "try_acquire_generation", acquire_then_shut_down):
+            with self.assertRaises(RuntimeError):
+                self.manager.submit(OWNER, self.pid, "concept")
+
+        self.assertEqual(self.orchestrator._active_generations, 0)
+        self.assertEqual((self.manager._jobs, self.manager._threads), ({}, {}))
+        self.assertEqual(self.job_files(), [])
+
+    def test_every_job_accepted_while_shutting_down_has_ended_when_shutdown_returns(self):
+        self.orchestrator.max_active_generations = 50
+        self.orchestrator.max_generations_per_hour = 500
+        outcome = {
+            "project_id": self.pid,
+            "npc_id": "n",
+            "revision_id": "r1",
+            "validation": {
+                "production_readiness": "READY", "overall_score": 100, "issue_count": 0,
+                "issues_by_severity": {"critical": [], "major": [], "minor": []},
+            },
+            "metrics": {},
+        }
+        submitters, gate = 8, threading.Barrier(9)
+        accepted, refused = [], []
+
+        def submit():
+            gate.wait(5)
+            try:
+                accepted.append(self.manager.submit(OWNER, self.pid, "concept")["job_id"])
+            except RuntimeError:
+                refused.append(1)
+
+        with patch.object(pipeline_v2, "run_generate_npc_pipeline", return_value=outcome):
+            threads = [threading.Thread(target=submit) for _ in range(submitters)]
+            for thread in threads:
+                thread.start()
+            gate.wait(5)
+            self.manager.shutdown(wait=True)
+            # Nothing may still be running, and nothing may start later.
+            ended = [self.manager.get(job_id, OWNER)["status"] for job_id in accepted]
+            active = self.orchestrator._active_generations
+            for thread in threads:
+                thread.join(5)
+
+        self.assertEqual(len(accepted) + len(refused), submitters)
+        self.assertEqual(active, 0)
+        self.assertEqual(ended, ["COMPLETED"] * len(ended))
+        self.assertEqual([self.manager.get(job_id, OWNER)["status"] for job_id in accepted], ["COMPLETED"] * len(accepted))
+        self.assertEqual(self.orchestrator._active_generations, 0)
+
+    def test_two_jobs_that_generate_the_same_name_at_once_both_complete_under_different_ids(self):
+        for names in (("archive_keeper", "archive_keeper"), ("Archive_Keeper", "archive_keeper")):
+            with self.subTest(names=names):
+                store = new_store()
+                pid = new_project(store)
+                manager = self.make_manager(store)
+                original, lock = store.list_npcs, threading.Lock()
+                looked_up, barrier = [0], threading.Barrier(2)
+
+                def list_npcs(*args, **kwargs):
+                    # Both jobs see the project before either has saved, as in a real race.
+                    result = original(*args, **kwargs)
+                    with lock:
+                        looked_up[0] += 1
+                        first_round = looked_up[0] <= 2
+                    if first_round:
+                        barrier.wait(5)
+                    return result
+
+                with patch.object(generate, "generate_text", Script(*(answer(name) for name in names))), patch.object(
+                    store, "list_npcs", list_npcs
+                ):
+                    jobs = [manager.submit(OWNER, pid, "concept") for _ in names]
+                    done = [wait_done(manager, job["job_id"]) for job in jobs]
+
+                self.assertEqual([job["status"] for job in done], ["COMPLETED", "COMPLETED"], done)
+                ids = [job["result_ref"]["npc_id"] for job in done]
+                self.assertEqual({item.lower() for item in ids}, {"archive_keeper", "archive_keeper_2"})
+                for npc_id in ids:
+                    document = store.get_npc(OWNER, pid, npc_id).document
+                    keys = [node.loc_key for node in document.nodes]
+                    keys += [option.loc_key for node in document.nodes for option in node.options]
+                    keys += [line.loc_key for line in document.ambient_lines]
+                    self.assertTrue(all(key.startswith((f"npc.{npc_id}.", f"bark.{npc_id}.")) for key in keys), keys)
+                    self.assertEqual(len(keys), len(set(keys)))
+                self.assertEqual(len(store.list_npcs(OWNER, pid)), 2)
+
     def test_shutdown_waits_for_running_jobs_and_refuses_new_ones(self):
         started, release = threading.Event(), threading.Event()
 
@@ -604,14 +780,16 @@ class JobTests(unittest.TestCase):
     def test_a_job_that_is_still_running_is_never_purged(self):
         self.orchestrator.job_retention_seconds = 100
         self.orchestrator.max_retained_jobs = 1
-        release = threading.Event()
+        started, release = threading.Event(), threading.Event()
 
         def blocked(*args, **kwargs):
+            started.set()
             self.assertTrue(release.wait(5))
             raise GenerationDeadlineExceeded("done")
 
         with self.assertLogs("npc_simulator", "ERROR"), patch.object(pipeline_v2, "generate_npc", blocked):
             job = self.manager.submit(OWNER, self.pid, "concept")
+            self.assertTrue(started.wait(5))
             self.clock.now += 10_000
             self.assertEqual(self.manager.get(job["job_id"], OWNER)["status"], "RUNNING")
             release.set()

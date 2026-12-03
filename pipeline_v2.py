@@ -56,6 +56,8 @@ _FINISHED = ("COMPLETED", "FAILED")
 # Under the store's root. DocumentStore only reads 32-character hex folders there, so this
 # folder (and anything else starting with a dot) is invisible to it.
 JOB_DIRECTORY = ".jobs"
+# How often a generated id is looked up and saved again when another job took it first.
+_ID_ROUNDS = 10
 
 ALREADY_EXISTS_MESSAGE = "An NPC with this id already exists in the project. Use another npc_id."
 NOT_FOUND_MESSAGE = "The project no longer exists."
@@ -140,16 +142,28 @@ def run_generate_npc_pipeline(
     )
 
     progress("validating")
-    document = generation.document
-    if npc_id is None:
-        taken = {revision.document.npc_id.lower() for revision in store.list_npcs(owner_id, project_id)}
-        unique = _free_npc_id(document.npc_id, taken)
-        if unique != document.npc_id:
-            document = _with_npc_id(document, unique)
-    report = validate_npc(document, world_spec, max_depth=max_dialogue_depth, notes=generation.notes)
-
-    progress("saving")
-    revision = store.create_npc(owner_id, project_id, document, reason="generated", validation=report)
+    # Another job of the same project may take the same name between the look-up and the save.
+    # That only happens to a name chosen here, so the look-up is repeated for a few rounds.
+    rounds = _ID_ROUNDS if npc_id is None else 1
+    refused: set[str] = set()
+    for attempt in range(rounds):
+        document = generation.document
+        if npc_id is None:
+            taken = {revision.document.npc_id.lower() for revision in store.list_npcs(owner_id, project_id)}
+            unique = _free_npc_id(document.npc_id, taken | refused)
+            if unique != document.npc_id:
+                document = _with_npc_id(document, unique)
+        report = validate_npc(document, world_spec, max_depth=max_dialogue_depth, notes=generation.notes)
+        if attempt == 0:
+            progress("saving")
+        try:
+            revision = store.create_npc(owner_id, project_id, document, reason="generated", validation=report)
+            break
+        except (AlreadyExistsError, InvalidRequestError):
+            # Taken (or a case twin of one taken) since the look-up. Anything else goes up at once.
+            if attempt == rounds - 1:
+                raise
+            refused.add(document.npc_id.lower())
 
     progress("completed")
     return {
@@ -249,47 +263,57 @@ class V2JobManager:
             )
             return {"status": "REJECTED", "error": message, **rejection}
 
+        # From here on the slot is ours: whatever fails before the worker owns it gives it back.
         job_id = uuid4().hex
-        store = self._store_getter()
-        now = _now()
-        job = {
-            "job_id": job_id,
-            "status": "QUEUED",
-            "stage": "queued",
-            "project_id": project_id,
-            "result_ref": None,
-            "validation_summary": None,
-            "metrics": None,
-            "error": None,
-            "error_code": None,
-            "message": _STAGE_MESSAGES["queued"],
-            "created_at": now,
-            "updated_at": now,
-            "finished_at": None,
-            "_owner_id": owner_id,
-            "_path": self._state_path(store, job_id),
-        }
-        thread = threading.Thread(
-            target=self._run,
-            args=(job_id, store, owner_id, project_id, concept, npc_id, max_dialogue_depth, api_key),
-            name=f"npc-v2-generation-{job_id[:8]}",
-            daemon=True,
-        )
+        job = None
         try:
+            store = self._store_getter()
+            now = _now()
+            job = {
+                "job_id": job_id,
+                "status": "QUEUED",
+                "stage": "queued",
+                "project_id": project_id,
+                "result_ref": None,
+                "validation_summary": None,
+                "metrics": None,
+                "error": None,
+                "error_code": None,
+                "message": _STAGE_MESSAGES["queued"],
+                "created_at": now,
+                "updated_at": now,
+                "finished_at": None,
+                "_owner_id": owner_id,
+                "_path": self._state_path(store, job_id),
+            }
+            thread = threading.Thread(
+                target=self._run,
+                args=(job_id, store, owner_id, project_id, concept, npc_id, max_dialogue_depth, api_key),
+                name=f"npc-v2-generation-{job_id[:8]}",
+                daemon=True,
+            )
             with self._lock:
+                # Checked under the lock shutdown() takes, so that no job is accepted after it
+                # has collected the threads to wait for.
+                if self._closed:
+                    raise RuntimeError("The v2 job manager was shut down.")
                 self._purge_locked()
                 self._jobs[job_id] = job
-                self._threads = {key: item for key, item in self._threads.items() if item.is_alive()}
                 self._threads[job_id] = thread
                 self._write_state(job)
                 self._purge_locked()
                 response = self._public(job)
-            thread.start()
+                # Last, still under the lock: every registered thread has been started, so
+                # neither shutdown() nor the clean-up of finished threads can meet one that
+                # has not.
+                thread.start()
+                self._threads = {key: item for key, item in self._threads.items() if item.is_alive() or item is thread}
         except BaseException:
             with self._lock:
                 self._jobs.pop(job_id, None)
                 self._threads.pop(job_id, None)
-                self._delete_state(job)
+                if job is not None:
+                    self._delete_state(job)
             self.orchestrator.release_generation_slot()
             raise
         return response
@@ -333,8 +357,9 @@ class V2JobManager:
             if stage in _STAGE_MESSAGES:
                 self._set(job_id, status="RUNNING", stage=stage, message=_STAGE_MESSAGES[stage])
 
-        deadline_seconds = get_job_deadline_seconds()
+        deadline_seconds = 0.0
         try:
+            deadline_seconds = get_job_deadline_seconds()
             with deadline(deadline_seconds):
                 result = run_generate_npc_pipeline(
                     store,
@@ -519,7 +544,7 @@ class V2JobManager:
         }
         if job["status"] in ("QUEUED", "RUNNING"):
             self._mark_failed(job, "interrupted", INTERRUPTED_MESSAGE)
-        elif not self._result_is_stored(store, job):
+        elif job["status"] == "COMPLETED" and not self._result_is_stored(store, job):
             self._mark_failed(job, "result_missing", RESULT_MISSING_MESSAGE)
         if job["status"] in _FINISHED:
             job["_finished_at_clock"] = self._clock() - self._age_seconds(job["finished_at"])
@@ -544,12 +569,15 @@ class V2JobManager:
 
     @staticmethod
     def _result_is_stored(store: DocumentStore, job: dict) -> bool:
-        reference = job["result_ref"]
+        reference = job.get("result_ref")
+        if not isinstance(reference, dict):
+            return False
+        names = [reference.get(key) for key in ("project_id", "npc_id", "revision_id")]
+        if not all(isinstance(name, str) and name for name in names):
+            return False  # a damaged file must not fall back to "the latest revision"
         try:
-            store.get_npc(
-                job["_owner_id"], reference["project_id"], reference["npc_id"], reference["revision_id"]
-            )
-        except (StorageError, KeyError, TypeError):
+            store.get_npc(job["_owner_id"], *names)
+        except StorageError:
             return False
         return True
 
