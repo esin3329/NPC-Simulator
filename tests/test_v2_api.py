@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -10,11 +11,17 @@ from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
+from google.genai import errors as genai_errors
 
 from api_limits import V2Limits
 from api_v2 import create_store
+from agents.generate import Generation, GenerationFailed
 from main import app
+from npcdoc.models import NpcDocument
+from orchestrator import GENERATION_FAILED_MESSAGE, Orchestrator, public_error_message
+from pipeline_v2 import ALREADY_EXISTS_MESSAGE, create_v2_jobs
 from storage.documents import (
+    AlreadyExistsError,
     FILE_POLICY,
     MEMORY_POLICY,
     DocumentStore,
@@ -23,6 +30,7 @@ from storage.documents import (
     StoragePolicy,
 )
 from validation import report as validation_report
+from validation import validate_npc
 from tests.test_product_regression import SAMPLE_BLUEPRINT
 from tests.v2_fixtures import npc_data, world_spec_data
 
@@ -955,6 +963,473 @@ class V2ReportReadLimitTests(V2ApiTestCase):
     def test_the_default_report_limit_covers_opening_every_npc_of_a_project(self):
         # The export preview reads each NPC without a cached report, one after another.
         self.assertGreaterEqual(V2Limits().rates["reports"].limit, FILE_POLICY.max_npcs_per_project)
+
+
+SECRET_KEY = "SECRET-client-key-9876"
+CLIENT_KEY = "client-key-123456"
+JOB_KEYS = {
+    "job_id", "status", "stage", "project_id", "result_ref", "validation_summary", "metrics",
+    "error", "error_code", "message", "created_at", "updated_at",
+}
+STUB_METRICS = {
+    "model_calls": 1, "retries": 0, "input_tokens": 10, "output_tokens": 5, "thought_tokens": 0,
+    "latency_ms": 3, "auto_set_state": 0, "budget_overrun": {}, "schema_demoted": [], "max_output_tokens": None,
+}
+
+
+def stub_generation(npc_id=None) -> Generation:
+    data = npc_data()
+    if npc_id:
+        data["npc_id"] = npc_id
+        data["profile"]["system_name"] = npc_id
+    return Generation(
+        document=NpcDocument.model_validate(data),
+        notes=[],
+        metrics=dict(STUB_METRICS),
+        validation=validate_npc(data, world_spec_data()),
+    )
+
+
+class V2GenerationApiTestCase(V2ApiTestCase):
+    """Generation jobs with a stubbed model, on an orchestrator that v1 and v2 share."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = []
+        self.releases = []
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        env = patch.dict(os.environ, {"GEMINI_API_KEY": "test-key", "GOOGLE_API_KEY": ""}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        self.orch = Orchestrator(output_dir=Path(tmpdir.name))
+        self.orch.persist_job_state = False
+        self.orch.max_active_generations = 2
+        self.orch.max_generations_per_hour = 50
+        self.jobs = create_v2_jobs(self.orch, lambda: app.state.v2_store)
+        for target in (patch("main.orchestrator", self.orch), patch.object(app.state, "v2_jobs", self.jobs)):
+            target.start()
+            self.addCleanup(target.stop)
+
+    def tearDown(self):
+        # Runs before every cleanup, so the patches and directories the jobs use are still
+        # there while they finish: release what is blocked, then wait for v2 and v1 jobs.
+        for release in self.releases:
+            release.set()
+        self.jobs.shutdown(wait=True)
+        self.orch._job_executor.shutdown(wait=True)
+        super().tearDown()
+
+    def model(self, wait=None, error=None, started=None):
+        if wait is not None:
+            self.releases.append(wait)
+
+        def fake(world_spec, concept, **kwargs):
+            self.calls.append((concept, kwargs))
+            if started is not None:
+                started.set()
+            if wait is not None and not wait.wait(5):
+                raise TimeoutError("the test did not release the model")
+            if error is not None:
+                raise error
+            return stub_generation(kwargs.get("npc_id"))
+
+        patcher = patch("pipeline_v2.generate_npc", side_effect=fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def post(self, project_id, client=None, **body):
+        return (client or self.client).post(f"/api/v2/projects/{project_id}/npcs", json={"concept": "a guard", **body})
+
+    def wait_job(self, job_id, client=None):
+        for _ in range(500):
+            job = (client or self.client).get(f"/api/v2/jobs/{job_id}").json()
+            if job["status"] in ("COMPLETED", "FAILED"):
+                self.wait_slots_free()
+                return job
+            time.sleep(0.01)
+        self.fail("the job did not finish")
+
+    def wait_slots_free(self):
+        for _ in range(500):
+            if self.orch._active_generations == 0:
+                return
+            time.sleep(0.01)
+        self.fail("the generation slot was not released")
+
+    def run_job(self, project_id, **body):
+        response = self.post(project_id, **body)
+        self.assertEqual(response.status_code, 202, response.text)
+        return self.wait_job(response.json()["job_id"])
+
+    def assert_nothing_started(self):
+        self.assertEqual(self.orch._active_generations, 0)
+        self.assertEqual(self.orch._generation_attempts, {})
+        self.assertEqual(app.state.v2_jobs._jobs, {})
+        self.assertEqual(self.calls, [])
+
+
+class V2GenerationJobTests(V2GenerationApiTestCase):
+    def test_a_generation_job_completes_and_stores_the_npc_in_both_store_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for mode, store in (
+                ("memory", DocumentStore(backend=MemoryBackend())),
+                ("file", DocumentStore(Path(directory))),
+            ):
+                with self.subTest(mode=mode):
+                    self.use(store)
+                    self.orch.persist_job_state = mode == "file"
+                    self.model()
+                    pid = self.create_project()
+
+                    response = self.post(pid, client_api_key=CLIENT_KEY)
+
+                    self.assertEqual(response.status_code, 202, response.text)
+                    job = response.json()
+                    self.assertEqual(set(job), JOB_KEYS)
+                    self.assertEqual(response.headers["location"], f"/api/v2/jobs/{job['job_id']}")
+                    self.assertNotIn(CLIENT_KEY, response.text)
+                    done = self.wait_job(job["job_id"])
+                    self.assertEqual(set(done), JOB_KEYS)
+                    self.assertEqual((done["status"], done["stage"]), ("COMPLETED", "completed"))
+                    self.assertEqual(done["result_ref"], {"project_id": pid, "npc_id": "guard_kim", "revision_id": "r1"})
+                    self.assertEqual(
+                        set(done["validation_summary"]),
+                        {"production_readiness", "overall_score", "issue_count", "issues_by_severity"},
+                    )
+                    self.assertIsInstance(done["validation_summary"]["issues_by_severity"], dict)
+                    self.assertEqual(done["metrics"], STUB_METRICS)
+                    self.assertIsNone(done["error"])
+                    self.assertIsNone(done["error_code"])
+
+                    npc = self.client.get(f"/api/v2/projects/{pid}/npcs/guard_kim")
+                    self.assertEqual(npc.status_code, 200, npc.text)
+                    self.assertIn("production_readiness", npc.json()["validation"])
+                    revisions = self.client.get(f"/api/v2/projects/{pid}/npcs/guard_kim/revisions").json()["revisions"]
+                    self.assertEqual([(item["revision_id"], item["reason"]) for item in revisions], [("r1", "generated")])
+                    self.assertEqual([item["project_id"] for item in self.client.get("/api/v2/projects").json()["projects"]], [pid])
+
+                    if mode == "file":
+                        job_files = list((Path(directory) / ".jobs").glob("*.json"))
+                        self.assertEqual([path.stem for path in job_files], [job["job_id"]])
+                        text = job_files[0].read_text(encoding="utf-8")
+                        for secret in (CLIENT_KEY, "test-key", "client_api_key"):
+                            self.assertNotIn(secret, text)
+                        self.assertEqual(json.loads(text)["status"], "COMPLETED")
+            # Memory mode wrote nothing: the only job file belongs to the file-mode run.
+            self.assertEqual(len(list((Path(directory) / ".jobs").glob("*.json"))), 1)
+
+    def test_a_model_id_that_is_taken_gets_a_free_one(self):
+        self.model()
+        pid = self.create_project()
+        first = self.run_job(pid)
+        second = self.run_job(pid)
+
+        self.assertEqual(first["result_ref"]["npc_id"], "guard_kim")
+        self.assertEqual(second["result_ref"]["npc_id"], "guard_kim_2")
+
+    def test_the_request_is_passed_to_the_model_with_a_stripped_concept(self):
+        self.model()
+        pid = self.create_project()
+
+        job = self.run_job(pid, concept="  \n a guard \t ", npc_id="chosen_one", max_dialogue_depth=5, client_api_key=CLIENT_KEY)
+
+        self.assertEqual(job["result_ref"]["npc_id"], "chosen_one")
+        (concept, kwargs), = self.calls
+        self.assertEqual(concept, "a guard")
+        self.assertEqual(kwargs["npc_id"], "chosen_one")
+        self.assertEqual(kwargs["max_dialogue_depth"], 5)
+        self.assertEqual(kwargs["api_key"], CLIENT_KEY)
+
+    def test_failed_jobs_map_to_public_error_codes(self):
+        quota = genai_errors.APIError(429, {"error": {"message": "quota", "status": "RESOURCE_EXHAUSTED"}})
+        rejected = genai_errors.APIError(403, {"error": {"message": "denied", "status": "PERMISSION_DENIED"}})
+        cases = (
+            (GenerationFailed("x", 3), "generation_failed", GENERATION_FAILED_MESSAGE),
+            (quota, "quota_exceeded", public_error_message(quota)),
+            (rejected, "api_rejected", public_error_message(rejected)),
+            (RuntimeError("anything"), "internal_error", GENERATION_FAILED_MESSAGE),
+        )
+        pid = self.create_project()
+        for error, code, message in cases:
+            with self.subTest(code=code), patch("pipeline_v2.generate_npc", side_effect=error):
+                job = self.run_job(pid)
+                self.assertEqual((job["status"], job["stage"], job["error_code"]), ("FAILED", "failed", code))
+                self.assertEqual(job["message"], message)
+                self.assertEqual(job["error"], message)
+                self.assertIsNone(job["result_ref"])
+        self.assertEqual(self.client.get(f"/api/v2/projects/{pid}/npcs").json()["npcs"], [])
+
+    def test_a_duplicate_explicit_id_race_is_a_conflict(self):
+        self.model()
+        pid = self.create_project()
+        with patch.object(DocumentStore, "create_npc", side_effect=AlreadyExistsError("NPC 'raced' already exists")):
+            job = self.run_job(pid, npc_id="raced")
+
+        self.assertEqual((job["status"], job["error_code"]), ("FAILED", "conflict"))
+        self.assertEqual(job["message"], ALREADY_EXISTS_MESSAGE)
+
+
+class V2GenerationLimitTests(V2GenerationApiTestCase):
+    def v1_blocking(self):
+        started, release = threading.Event(), threading.Event()
+
+        def blocked(*args, **kwargs):
+            started.set()
+            if not release.wait(timeout=5):
+                raise TimeoutError("test generation was not released")
+            return {"generation_id": "blocked", "status": "SUCCESS"}
+
+        patcher = patch.object(self.orch, "execute_pipeline", side_effect=blocked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.releases.append(release)
+        return started, release
+
+    def test_a_running_v2_job_blocks_v1_and_v2_requests(self):
+        self.orch.max_active_generations = 1
+        started, release = threading.Event(), threading.Event()
+        self.model(wait=release, started=started)
+        pid = self.create_project()
+        first = self.post(pid)
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertTrue(started.wait(5))
+
+        v1 = self.client.post("/api/v1/generation-jobs", json={"user_prompt": "x"})
+        v1_sync = self.client.post("/api/v1/generate", json={"user_prompt": "x"})
+        v2 = self.post(pid)
+
+        for response in (v1, v1_sync, v2):
+            self.assertEqual(response.status_code, 429, response.text)
+            self.assertEqual(response.headers["retry-after"], "2")
+        self.assertEqual(self.orch._active_generations, 1)
+        release.set()
+        self.assertEqual(self.wait_job(first.json()["job_id"])["status"], "COMPLETED")
+        self.assertEqual(self.post(pid).status_code, 202)
+
+    def test_a_running_v1_job_blocks_v2_requests(self):
+        self.orch.max_active_generations = 1
+        started, release = self.v1_blocking()
+        self.model()
+        pid = self.create_project()
+        v1 = self.client.post("/api/v1/generation-jobs", json={"user_prompt": "x"})
+        self.assertEqual(v1.status_code, 202, v1.text)
+        self.assertTrue(started.wait(5))
+
+        blocked = self.post(pid)
+
+        self.assertEqual(blocked.status_code, 429, blocked.text)
+        self.assertEqual(blocked.headers["retry-after"], "2")
+        self.assertEqual(self.calls, [])
+        release.set()
+        self.wait_slots_free()
+        self.assertEqual(self.run_job(pid)["status"], "COMPLETED")
+
+    def test_slots_return_to_zero_after_completed_and_failed_jobs(self):
+        self.orch.max_active_generations = 1
+        pid = self.create_project()
+        with patch("pipeline_v2.generate_npc", side_effect=GenerationFailed("x", 3)):
+            self.assertEqual(self.run_job(pid)["status"], "FAILED")
+        self.assertEqual(self.orch._active_generations, 0)
+        self.model()
+        self.assertEqual(self.run_job(pid)["status"], "COMPLETED")
+        self.assertEqual(self.orch._active_generations, 0)
+
+    def test_the_hourly_limit_is_shared_with_v1_and_scoped_to_the_session(self):
+        self.orch.max_generations_per_hour = 1
+        self.model()
+        pid = self.create_project()
+        other_pid = self.other.post(
+            "/api/v2/projects", json={"name": "theirs", "world_spec": unnamed_spec()}
+        ).json()["project_id"]
+        with patch.object(self.orch, "execute_pipeline", return_value={"generation_id": "g", "status": "SUCCESS"}):
+            self.assertEqual(self.client.post("/api/v1/generate", json={"user_prompt": "x"}).status_code, 200)
+            limited = self.post(pid)
+            separate = self.post(other_pid, client=self.other)
+
+        self.assertEqual(limited.status_code, 429, limited.text)
+        self.assertGreaterEqual(int(limited.headers["retry-after"]), 1)
+        self.assertEqual(separate.status_code, 202, separate.text)
+        self.assertEqual(self.wait_job(separate.json()["job_id"], self.other)["status"], "COMPLETED")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_v2_job_counts_against_the_hourly_limit_of_v1(self):
+        self.orch.max_generations_per_hour = 1
+        self.model()
+        pid = self.create_project()
+        self.assertEqual(self.run_job(pid)["status"], "COMPLETED")
+
+        v2 = self.post(pid)
+        v1 = self.client.post("/api/v1/generation-jobs", json={"user_prompt": "x"})
+        v1_sync = self.client.post("/api/v1/generate", json={"user_prompt": "x"})
+
+        for response in (v2, v1, v1_sync):
+            self.assertEqual(response.status_code, 429, response.text)
+            self.assertGreaterEqual(int(response.headers["retry-after"]), 1)
+        self.assertEqual(len(self.calls), 1)
+
+
+class V2GenerationRefusalTests(V2GenerationApiTestCase):
+    def test_another_session_cannot_see_a_job_or_start_one_in_a_foreign_project(self):
+        self.orch.max_generations_per_hour = 1
+        self.model()
+        pid = self.create_project()
+
+        foreign = self.post(pid, client=self.other)
+
+        self.assertEqual(foreign.status_code, 404, foreign.text)
+        self.assert_nothing_started()
+        job = self.run_job(pid)  # the 404 used none of the owner's hourly budget
+        self.assertEqual(job["status"], "COMPLETED")
+        self.assertEqual(self.other.get(f"/api/v2/jobs/{job['job_id']}").status_code, 404)
+        self.assertEqual(self.client.get(f"/api/v2/jobs/{job['job_id']}").status_code, 200)
+        self.assertEqual(self.client.get("/api/v2/jobs/" + "0" * 32).status_code, 404)
+        self.assertEqual(self.client.get("/api/v2/jobs/unknown").status_code, 404)
+
+    def test_the_model_key_is_required_but_a_client_key_alone_is_enough(self):
+        self.model()
+        pid = self.create_project()
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}):
+            missing = self.post(pid)
+            self.assert_nothing_started()
+            accepted = self.post(pid, client_api_key=CLIENT_KEY)
+
+        self.assertEqual(missing.status_code, 503, missing.text)
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        self.assertEqual(self.wait_job(accepted.json()["job_id"])["status"], "COMPLETED")
+        self.assertEqual(self.calls[0][1]["api_key"], CLIENT_KEY)
+
+    def test_an_unknown_project_is_404(self):
+        self.model()
+        self.assertEqual(self.post("prj_unknown").status_code, 404)
+        self.assert_nothing_started()
+
+    def test_a_full_project_is_409(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.use(DocumentStore(Path(directory), policy=replace(FILE_POLICY, max_npcs_per_project=1)))
+            self.model()
+            pid, _ = self.imported()
+
+            response = self.post(pid)
+
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assert_nothing_started()
+
+    def test_a_bad_explicit_npc_id_is_422_and_a_taken_one_409(self):
+        self.model()
+        pid, imported = self.imported()
+        taken = imported["npc_id"]
+        for bad in ("bad-id", "con", "COM1", " guard", "guard\n", "", "x" * 65):
+            with self.subTest(npc_id=bad):
+                response = self.post(pid, npc_id=bad)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assert_nothing_started()
+        with self.subTest(npc_id=taken):
+            response = self.post(pid, npc_id=taken)
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assert_nothing_started()
+
+    def test_an_id_that_differs_only_in_case_is_422_and_names_the_existing_one(self):
+        self.model()
+        pid, imported = self.imported()
+        existing = imported["npc_id"]
+        twin = existing.swapcase()
+        self.assertNotEqual(twin, existing)
+
+        response = self.post(pid, npc_id=twin)
+
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn(f"differs from '{existing}' only in letter case", response.text)
+        self.assert_nothing_started()
+
+    def test_invalid_bodies_are_422_and_start_nothing(self):
+        self.model()
+        pid = self.create_project()
+        bodies = {
+            "empty concept": {"concept": ""},
+            "blank concept": {"concept": "   "},
+            "long concept": {"concept": "x" * 4001},
+            "no concept": {},
+            "depth 0": {"concept": "a", "max_dialogue_depth": 0},
+            "depth 9": {"concept": "a", "max_dialogue_depth": 9},
+            "short key": {"concept": "a", "client_api_key": "1234567"},
+            "blank key": {"concept": "a", "client_api_key": " " * 8},
+            "padded short key": {"concept": "a", "client_api_key": "  1234567  "},
+            "long key": {"concept": "a", "client_api_key": "k" * 257},
+            "extra field": {"concept": "a", "unknown": 1},
+            "list body": ["concept"],
+            "string body": "concept",
+        }
+        for name, body in bodies.items():
+            with self.subTest(name):
+                response = self.client.post(f"/api/v2/projects/{pid}/npcs", json=body)
+                self.assertEqual(response.status_code, 422, response.text)
+                self.assert_nothing_started()
+
+    def test_a_rejected_short_key_is_not_echoed(self):
+        self.model()
+        pid = self.create_project()
+
+        response = self.post(pid, client_api_key="short12")
+
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertNotIn("short12", response.text)
+        self.assert_nothing_started()
+
+    def test_a_padded_client_key_is_trimmed_before_it_is_used(self):
+        self.model()
+        pid = self.create_project()
+
+        job = self.run_job(pid, client_api_key=f"  {CLIENT_KEY}\n")
+
+        self.assertEqual(job["status"], "COMPLETED")
+        self.assertEqual(self.calls[0][1]["api_key"], CLIENT_KEY)
+
+    def test_concept_limits_and_stripping(self):
+        self.model()
+        pid = self.create_project()
+
+        job = self.run_job(pid, concept=" " + "x" * 4000 + " \n")
+
+        self.assertEqual(job["status"], "COMPLETED")
+        self.assertEqual(self.calls[0][0], "x" * 4000)
+
+    def test_a_body_over_the_limit_is_413_declared_or_chunked(self):
+        self.model()
+        pid = self.create_project()
+        headers = {"content-type": "application/json"}
+        for body in (b" " * 70_000, iter([b" " * 40_000, b" " * 40_000])):
+            response = self.client.post(f"/api/v2/projects/{pid}/npcs", content=body, headers=headers)
+            self.assertEqual(response.status_code, 413, response.text)
+            self.assert_nothing_started()
+
+
+class V2GenerationSecretTests(V2GenerationApiTestCase):
+    def test_a_client_key_never_reaches_a_response_a_log_or_a_job_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.use(DocumentStore(Path(directory)))
+            self.orch.persist_job_state = True
+            self.model(error=RuntimeError(f"boom {SECRET_KEY}"))
+            pid = self.create_project()
+
+            with self.assertLogs("npc_simulator", "ERROR") as logs:
+                response = self.post(pid, client_api_key=SECRET_KEY)
+                self.assertEqual(response.status_code, 202, response.text)
+                job_id = response.json()["job_id"]
+                done = self.wait_job(job_id)
+                polled = self.client.get(f"/api/v2/jobs/{job_id}")
+
+            self.assertEqual(done["status"], "FAILED")
+            self.assertEqual(done["error_code"], "internal_error")
+            self.assertEqual(self.calls[0][1]["api_key"], SECRET_KEY)
+            self.assertNotIn(SECRET_KEY, "\n".join(logs.output))
+            self.assertIn("boom", "\n".join(logs.output))
+            self.assertNotIn(SECRET_KEY, response.text)
+            self.assertNotIn(SECRET_KEY, polled.text)
+            job_file = Path(directory) / ".jobs" / f"{job_id}.json"
+            self.assertTrue(job_file.exists())
+            self.assertNotIn(SECRET_KEY, job_file.read_text(encoding="utf-8"))
+            self.assertNotIn("client_api_key", job_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

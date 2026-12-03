@@ -9,8 +9,11 @@ Three kinds of limit meet here, from soft to hard:
   fact. A document over budget but inside the document limits is kept: the cost is only size,
   and a retry would raise the number of model calls. It is reported as the info finding
   generation_budget_exceeded and in metrics["budget_overrun"].
-* The document limits and shape (npcdoc.models) are hard. A document that breaks them is sent
-  back to the model with the error (previous_error), at most MAX_RETRIES times.
+* The document limits and shape (npcdoc.models), the names the WorldSpec declares, and the
+  critical findings of validation.validate_npc (missing root, broken link, unreachable node,
+  cycle, depth over max_dialogue_depth) are hard. A document that breaks them is sent back
+  to the model with the error (previous_error), at most MAX_RETRIES times. READY and
+  NEEDS_REVIEW documents are accepted as they are.
 * max_output_tokens caps what one call can cost, thinking tokens included.
 
 Gemini errors (429, 403, a deadline) are not retried here. gemini_client.generate_text has
@@ -20,20 +23,22 @@ already retried the transient ones, and orchestrator.public_error_message maps w
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 
 from google.genai import types
 from pydantic import ValidationError
 
-from gemini_client import generate_text
+from gemini_client import collect_usage, generate_text
 from npcdoc.gemini_schema import (
     DEFAULT_BUDGET,
     DEFAULT_ENUM_BASELINE,
     GenerationBudget,
     build_npc_schema,
 )
-from npcdoc.ids import assign_ids, assign_loc_keys, normalize_id, shorten_id
+from npcdoc.ids import assign_ids, assign_loc_keys, is_windows_reserved, normalize_id, shorten_id
 from npcdoc.models import NPC_ID_MAX, NpcDocument, WorldSpec
+from validation import validate_npc
 from validation.graph import Finding
 from validation.normalize import normalize_state_transitions
 
@@ -82,6 +87,8 @@ class Generation:
     # validation.validate_npc(notes=...) so that the report lists them.
     notes: list[Finding] = field(default_factory=list)
     metrics: dict = field(default_factory=dict)
+    # The report of the accepted document (never FAILED), computed with `notes`.
+    validation: dict | None = None
 
 
 def _env_int(name: str, minimum: int) -> int | None:
@@ -147,9 +154,10 @@ def _error_text(error: ValidationError) -> str:
     )
 
 
-def parse_document(text: str, npc_id: str | None = None) -> NpcDocument:
-    """The model's JSON as a document, with the server-owned fields added. Raises ValueError
-    with a message that is fit to send back to the model."""
+def parse_document(text: str, npc_id: str | None = None, world_spec: WorldSpec | None = None) -> NpcDocument:
+    """The model's JSON as a document, with the server-owned fields added. With `world_spec`,
+    names it does not declare are refused too. Raises ValueError with a message that is fit
+    to send back to the model."""
     try:
         raw = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -159,8 +167,14 @@ def parse_document(text: str, npc_id: str | None = None) -> NpcDocument:
     if npc_id is None:
         profile = raw.get("profile") if isinstance(raw.get("profile"), dict) else {}
         npc_id = shorten_id(normalize_id(str(profile.get("system_name") or "npc"), "npc"), NPC_ID_MAX)
+        if is_windows_reserved(npc_id):
+            # "con" is a valid id but cannot be a folder name in a Unity project on Windows.
+            npc_id = shorten_id(f"{npc_id}_npc", NPC_ID_MAX)
     try:
-        return NpcDocument.model_validate(assign_ids({**raw, "schema_version": "2.0", "npc_id": npc_id}))
+        return NpcDocument.model_validate(
+            assign_ids({**raw, "schema_version": "2.0", "npc_id": npc_id}),
+            context={"world_spec": world_spec} if world_spec is not None else None,
+        )
     except ValidationError as exc:
         raise ValueError(_error_text(exc)) from exc
 
@@ -187,6 +201,24 @@ def _overrun_finding(overrun: dict[str, dict[str, int]]) -> Finding:
     return Finding("info", "generation_budget_exceeded", "document", f"over the generation budget: {parts}")
 
 
+def _critical_text(report: dict) -> str:
+    """The critical findings of a report, as the reason to send back to the model."""
+    items = [
+        f"{item['location']}: {item['message']} ({item['code']})"
+        for item in report["issue_details"]
+        if item["severity"] == "critical"
+    ]
+    return "The document has critical problems: " + "; ".join(items[:10])
+
+
+def _usage_totals(records: list[dict]) -> dict[str, int]:
+    return {
+        "input_tokens": sum(record.get("prompt_token_count") or 0 for record in records),
+        "output_tokens": sum(record.get("candidates_token_count") or 0 for record in records),
+        "thought_tokens": sum(record.get("thoughts_token_count") or 0 for record in records),
+    }
+
+
 def generate_npc(
     world_spec: WorldSpec,
     concept: str,
@@ -200,8 +232,8 @@ def generate_npc(
     max_retries: int = MAX_RETRIES,
 ) -> Generation:
     """Generate one NPC for `world_spec`. `max_output_tokens` and `enum_baseline` default to
-    their settings. Raises GenerationFailed when no valid document came back, and lets Gemini
-    errors through unchanged."""
+    their settings. Raises GenerationFailed when no acceptable document came back (the last
+    attempt was unparsable, or its report was FAILED), and lets Gemini errors through unchanged."""
     if max_output_tokens is None:
         max_output_tokens = get_max_output_tokens()
     build = build_npc_schema(world_spec, enum_baseline=get_enum_baseline() if enum_baseline is None else enum_baseline)
@@ -216,35 +248,48 @@ def generate_npc(
 
     previous_error = None
     model_calls = 0
-    for _ in range(max_retries + 1):
-        prompt = build_prompt(
-            world_spec,
-            concept,
-            budget=budget,
-            allowed=build.allowed,
-            max_dialogue_depth=max_dialogue_depth,
-            previous_error=previous_error,
-        )
-        text = generate_text(prompt, config, api_key=api_key)
-        model_calls += 1
-        try:
-            document = parse_document(text, npc_id)
-        except ValueError as exc:
-            previous_error = str(exc)
-            continue
+    latency = 0.0
+    with collect_usage() as usage:
+        for _ in range(max_retries + 1):
+            prompt = build_prompt(
+                world_spec,
+                concept,
+                budget=budget,
+                allowed=build.allowed,
+                max_dialogue_depth=max_dialogue_depth,
+                previous_error=previous_error,
+            )
+            started = time.monotonic()
+            try:
+                text = generate_text(prompt, config, api_key=api_key)
+            finally:
+                latency += time.monotonic() - started
+            model_calls += 1
+            try:
+                document = parse_document(text, npc_id, world_spec=world_spec)
+            except ValueError as exc:
+                previous_error = str(exc)
+                continue
 
-        overrun = budget_overrun(document, budget)
-        normalized = normalize_state_transitions(assign_loc_keys(document))
-        notes = list(normalized.notes)
-        if overrun:
-            notes.append(_overrun_finding(overrun))
-        metrics = {
-            "model_calls": model_calls,
-            "retries": model_calls - 1,
-            "auto_set_state": len(normalized.notes),
-            "budget_overrun": overrun,
-            "schema_demoted": list(build.demoted),
-            "max_output_tokens": max_output_tokens,
-        }
-        return Generation(normalized.document, notes, metrics)
+            overrun = budget_overrun(document, budget)
+            normalized = normalize_state_transitions(assign_loc_keys(document))
+            notes = list(normalized.notes)
+            if overrun:
+                notes.append(_overrun_finding(overrun))
+            report = validate_npc(normalized.document, world_spec, max_depth=max_dialogue_depth, notes=notes)
+            if report["production_readiness"] == "FAILED":
+                # Links, reachability, cycles, depth and references the model can fix.
+                previous_error = _critical_text(report)
+                continue
+            metrics = {
+                "model_calls": model_calls,
+                "retries": model_calls - 1,
+                "auto_set_state": len(normalized.notes),
+                "budget_overrun": overrun,
+                "schema_demoted": list(build.demoted),
+                "max_output_tokens": max_output_tokens,
+                **_usage_totals(usage),
+                "latency_ms": round(latency * 1000),
+            }
+            return Generation(normalized.document, notes, metrics, report)
     raise GenerationFailed(previous_error or "", model_calls)
