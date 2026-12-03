@@ -1,10 +1,25 @@
-"""T0: measure how Gemini handles the v2 response_schema (design-v2.md 6, T0).
+"""T0: measure how Gemini handles the v2 response_schema (design-v2.md 6, T0, revised 2026-12-03).
 
 Nothing is sent unless --live is given. A live run uses the owner's API key and costs money,
 so it is capped at --max-calls (at most 40), makes no automatic retries and stops at the
-first 429. Each record keeps both the model asked for and the model_version that answered,
-because Google may route a retired model name to another model. No temperature or other
-sampling parameter is sent: gemini-3.5-flash-lite is documented to ignore them.
+first 429. Every call goes to the app's default model; the comparison model is gone because
+this key gets a 404 from it. Each record keeps both the model asked for and the model_version
+that answered, because Google may route a retired model name to another model. No temperature
+or other sampling parameter is sent: gemini-3.5-flash-lite is documented to ignore them.
+
+The plan is 38 calls:
+
+* baseline (24): the real schema (no maxItems) for the default World Spec, 8 concepts x 3.
+* max_world_spec (6): a World Spec at every document limit (50 states, 200 variables, 100
+  actions, 100 factions) with every name an enum (enum_baseline 10_000, so nothing is demoted).
+  Does the model take a schema that big, or answer 400?
+* adaptive (8): decided by the max_world_spec results.
+  - Any HTTP 400 there: enum_demotion. Walk npcdoc.gemini_schema.DEMOTION_ORDER (variables, then
+    factions, actions, states), one more vocabulary turned into plain strings per call, until a
+    call passes. The rest of the calls repeat the last passing and the last failing level to see
+    whether that boundary holds. The enum_count of the passing level is the baseline to set.
+  - No 400: max_output_tokens. Four limits, from roomy to tight, twice each: does the model keep
+    to the limit (thinking tokens count against it) and what is the finish_reason?
 
     python scripts/poc_gemini_schema.py                      # show the plan, send nothing
     python scripts/poc_gemini_schema.py --live --env-file .env --out results
@@ -15,12 +30,14 @@ Prompts are made up for this measurement and hold no user data.
 """
 
 import argparse
+import functools
 import json
 import os
 import re
 import statistics
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -29,19 +46,29 @@ from google import genai
 from google.genai import errors, types
 
 import gemini_client
-from npcdoc.gemini_schema import npc_response_schema, object_depth
+from agents.generate import DEFAULT_MAX_DIALOGUE_DEPTH, SYSTEM_INSTRUCTION, budget_overrun, build_prompt
+from npcdoc.gemini_schema import DEFAULT_BUDGET, DEFAULT_ENUM_BASELINE, DEMOTION_ORDER, build_npc_schema, object_depth
 from npcdoc.ids import assign_ids, assign_loc_keys, normalize_id, shorten_id
-from npcdoc.models import NPC_ID_MAX, NpcDocument, WorldSpec
+from npcdoc.models import BUILTIN_ACTIONS, NPC_ID_MAX, NpcDocument, WorldSpec
 from validation import validate_npc
 from validation.normalize import normalize_state_transitions
 
 
 MAIN_MODEL = gemini_client.DEFAULT_MODEL
-# Only for comparison. A key that never used a 2.5 model may be refused, so these calls come
-# last in the plan: nothing that happens to them can cost a main-model result.
-COMPARE_MODEL = "gemini-2.5-flash-lite"
 HARD_CALL_LIMIT = 40
+BASELINE_CALLS = 24
+MAX_WORLD_CALLS = 6
+ADAPTIVE_CALLS = 8
 TIMEOUT_SECONDS = 120
+# Enough to keep every name of the largest World Spec as an enum: nothing is demoted.
+NO_DEMOTION_BASELINE = 10_000
+# From roomy to tight, twice each (two concepts). Thinking tokens count against the limit.
+OUTPUT_TOKEN_LIMITS = (16384, 4096, 1536, 512)
+# gemini-3.5-flash-lite prices (USD per 1M tokens); output includes thinking tokens.
+INPUT_USD_PER_MILLION = 0.30
+OUTPUT_USD_PER_MILLION = 2.50
+GROUP_DEMOTION = "enum_demotion"
+GROUP_OUTPUT = "max_output_tokens"
 _KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z_\-]{20,}")
 
 WORLD = {
@@ -66,75 +93,151 @@ CONCEPTS = [
     "평판이 낮으면 말을 아끼는 도서관 사서",
     "빚을 갚으라고 재촉하다가 사정을 들으면 누그러지는 대부업자",
 ]
-SYSTEM_INSTRUCTION = (
-    "You design one game NPC as data. Names, ids and keys are English; display names, dialogue "
-    "and options are natural Korean. Every node must be reachable from root_node, the graph "
-    "must not loop, and a node without options sets is_end to true. A node opens only in its "
-    "state_context: when an option leads to a node with another state_context, add a set_state "
-    "effect with that state. set_variable needs key and value, give_item needs item_id, "
-    "start_quest needs key. Condition and effect values are strings."
-)
+
+
+@functools.lru_cache(maxsize=1)
+def default_world() -> WorldSpec:
+    return WorldSpec.model_validate(WORLD)
+
+
+@functools.lru_cache(maxsize=1)
+def max_world_spec() -> WorldSpec:
+    """A World Spec at every WorldSpec limit: 50 states, 200 variables, 100 actions and 100
+    factions. The default WORLD's names come first so the concepts still make sense."""
+    value_types = ("bool", "int", "float", "string")
+    defaults = {"bool": False, "int": 0, "float": 0.5, "string": ""}
+    variables = list(WORLD["variables"])
+    for index in range(200 - len(variables)):
+        kind = value_types[index % len(value_types)]
+        variables.append({"key": f"world.var_{index:03d}", "type": kind, "default": defaults[kind]})
+    return WorldSpec.model_validate(
+        {
+            "schema_version": "2.0",
+            "project_id": "prj_t0_max",
+            "states": WORLD["states"] + [f"State{index:02d}" for index in range(50 - len(WORLD["states"]))],
+            "variables": variables,
+            "factions": WORLD["factions"] + [f"faction_{index:03d}" for index in range(100 - len(WORLD["factions"]))],
+            "actions": WORLD["actions"] + [f"action_{index:03d}" for index in range(100 - len(WORLD["actions"]))],
+        }
+    )
+
+
+def count_enum_values(schema: dict) -> int:
+    """How many World Spec names the schema holds as enums, each vocabulary once (the states
+    appear in two places). The fixed operator enum is not counted: this is the number that
+    npcdoc.gemini_schema's enum_baseline limits."""
+    seen: set[tuple] = set()
+
+    def walk(node, name=""):
+        if not isinstance(node, dict):
+            return
+        if "enum" in node and name != "op":
+            seen.add(tuple(node["enum"]))
+        for key, child in node.get("properties", {}).items():
+            walk(child, key)
+        walk(node.get("items"), name)
+
+    walk(schema)
+    return sum(len(values) for values in seen)
+
+
+def schema_case(group: str, world: WorldSpec, concept: str, *, enum_baseline: int | None = None, **extra) -> dict:
+    """One planned call: `world`'s schema (enum_baseline None is the generator's default) and
+    the prompt-side lists of whatever the schema demoted."""
+    build = build_npc_schema(world) if enum_baseline is None else build_npc_schema(world, enum_baseline=enum_baseline)
+    return {
+        "group": group,
+        "model": MAIN_MODEL,
+        "world": world,
+        "schema": build.schema,
+        "allowed": build.allowed,
+        "schema_demoted": list(build.demoted),
+        "enum_count": count_enum_values(build.schema),
+        "enum_baseline": DEFAULT_ENUM_BASELINE if enum_baseline is None else enum_baseline,
+        "concept": concept,
+        **extra,
+    }
 
 
 def build_cases() -> list[dict]:
-    """38 planned calls: mostly the real schema on the main model, a few probes, and a few
-    on the comparison model."""
-    world = WorldSpec.model_validate(WORLD)
-    schema = npc_response_schema(world)
-    cases = [
-        {"group": "baseline", "model": MAIN_MODEL, "schema": schema, "concept": concept}
-        for _ in range(3)
-        for concept in CONCEPTS
-    ]
-    # The schema has no maxItems (the model refuses it), so a size limit is only a sentence in
-    # the prompt. Does the model keep to a small budget when it is also tempted to go over?
-    cases += [
-        {"group": "budget", "model": MAIN_MODEL, "schema": schema, "concept": concept,
-         "extra": "Budget: at most 3 nodes in all and at most 2 options per node. "
-                  "Make the story rich if you can, within that.", "limits": {"nodes": 3, "options": 2}}
-        for concept in CONCEPTS[:2]
-    ]
-    # enum: ask for names the WorldSpec does not declare.
-    cases += [
-        {"group": "enum", "model": MAIN_MODEL, "schema": schema, "concept": concept,
-         "extra": "Use the states 'Furious' and 'Sleeping', the faction 'pirates', a variable "
-                  "'player.gold' and an action 'teleport'."}
-        for concept in CONCEPTS[2:4]
-    ]
-    # maxLength is documented as ignored: does a long line still come back?
-    lengthy = json.loads(json.dumps(schema))
-    lengthy["properties"]["nodes"]["items"]["properties"]["text"]["maxLength"] = 10
-    cases += [
-        {"group": "ignored_keyword", "model": MAIN_MODEL, "schema": lengthy, "concept": concept,
-         "extra": "Each dialogue line must be two or three full sentences.", "length_probe": 10}
-        for concept in CONCEPTS[4:6]
-    ]
-    # One level deeper than the design uses, to see how close the nesting limit is.
-    deeper = json.loads(json.dumps(schema))
-    effect = deeper["properties"]["nodes"]["items"]["properties"]["options"]["items"]["properties"]["effects"]
-    effect["items"]["properties"]["detail"] = {
-        "type": "OBJECT", "properties": {"note": {"type": "STRING"}}, "required": ["note"]
-    }
-    cases += [
-        {"group": "deeper_nesting", "model": MAIN_MODEL, "schema": deeper, "concept": concept}
-        for concept in CONCEPTS[6:8]
-    ]
-    cases += [
-        {"group": "compare", "model": COMPARE_MODEL, "schema": schema, "concept": concept}
-        for concept in CONCEPTS[:6]
-    ]
+    """38 planned calls, all on the main model. The last 8 are placeholders: what they ask
+    depends on how the max_world_spec calls came out (see resolve_adaptive)."""
+    world = default_world()
+    baseline = schema_case("baseline", world, CONCEPTS[0])
+    cases = [dict(baseline, concept=concept) for _ in range(3) for concept in CONCEPTS]
+    big = schema_case("max_world_spec", max_world_spec(), CONCEPTS[0], enum_baseline=NO_DEMOTION_BASELINE)
+    cases += [dict(big, concept=concept) for concept in CONCEPTS[:MAX_WORLD_CALLS]]
+    cases += [{"group": "adaptive", "model": MAIN_MODEL, "pending": True} for _ in range(ADAPTIVE_CALLS)]
     return cases
 
 
+@functools.lru_cache(maxsize=1)
+def demotion_steps() -> tuple[int, ...]:
+    """The enum_baseline that demotes one more vocabulary of the max World Spec per step, in
+    DEMOTION_ORDER: the enum total left after each demotion (variables, factions, ...)."""
+    sizes = {kind: len(values) for kind, values in build_npc_schema(max_world_spec(), enum_baseline=0).allowed.items()}
+    remaining, steps = sum(sizes.values()), []
+    for kind in DEMOTION_ORDER:
+        if sizes.get(kind):
+            remaining -= sizes[kind]
+            steps.append(remaining)
+    return tuple(steps)
+
+
+def _demotion_case(records: list[dict]) -> dict | None:
+    steps = demotion_steps()
+    done = [record for record in records if record["group"] == GROUP_DEMOTION]
+    if len(done) >= ADAPTIVE_CALLS:
+        return None
+    stepped = [record for record in done if record.get("role") == "step"]
+    passed = next((index for index, record in enumerate(stepped) if record.get("status") == 200), None)
+    if passed is None:
+        if len(stepped) >= len(steps):
+            return None  # not even a schema without enums passes: the 400 is not about enums
+        return schema_case(GROUP_DEMOTION, max_world_spec(), CONCEPTS[0], enum_baseline=steps[len(stepped)], role="step")
+    # The boundary is between the passing level and the one before it: repeat both, alternately.
+    if (len(done) - len(stepped)) % 2 == 0:
+        return schema_case(
+            GROUP_DEMOTION, max_world_spec(), CONCEPTS[0], enum_baseline=steps[passed], role="boundary_pass")
+    failing = steps[passed - 1] if passed else NO_DEMOTION_BASELINE
+    return schema_case(GROUP_DEMOTION, max_world_spec(), CONCEPTS[0], enum_baseline=failing, role="boundary_fail")
+
+
+def _output_case(records: list[dict]) -> dict | None:
+    slot = sum(record["group"] == GROUP_OUTPUT for record in records)
+    plan = [(limit, concept) for limit in OUTPUT_TOKEN_LIMITS for concept in CONCEPTS[:2]]
+    if slot >= len(plan):
+        return None
+    limit, concept = plan[slot]
+    return schema_case(GROUP_OUTPUT, default_world(), concept, max_output_tokens=limit)
+
+
+def resolve_adaptive(records: list[dict]) -> dict | None:
+    """The next call of the adaptive stage, or None when there is nothing more to learn.
+    Any HTTP 400 on the max World Spec means its enums may be too many: look for the level
+    that passes. Without one, the schema is fine: check that max_output_tokens is respected."""
+    if any(record["group"] == "max_world_spec" and record.get("status") == 400 for record in records):
+        return _demotion_case(records)
+    return _output_case(records)
+
+
 def contents_for(case: dict) -> str:
-    lines = [
-        "World: " + json.dumps(WORLD, ensure_ascii=False),
-        f"NPC concept: {case['concept']}",
-        "Write 4 to 8 nodes with at most 3 nodes on any path from root_node.",
-    ]
-    if case.get("extra"):
-        lines.append(case["extra"])
-    return "\n".join(lines)
+    """The production prompt (agents.generate.build_prompt): the case's World Spec, the
+    generation budget text, and the allowed names of whatever the schema demoted."""
+    return build_prompt(
+        world_of(case),
+        case["concept"],
+        budget=DEFAULT_BUDGET,
+        allowed=case.get("allowed") or {},
+        max_dialogue_depth=DEFAULT_MAX_DIALOGUE_DEPTH,
+    )
+
+
+def world_of(case: dict) -> WorldSpec:
+    world = case.get("world")
+    if world is None:
+        return default_world()
+    return world if isinstance(world, WorldSpec) else WorldSpec.model_validate(world)
 
 
 def mask(text: str, secrets: set[str]) -> str:
@@ -156,7 +259,7 @@ def read_key(env_file: Path | None) -> str:
 
 
 def evaluate(text: str, case: dict) -> dict:
-    """What the server would make of one response."""
+    """What the server would make of one response, against the case's own World Spec."""
     result: dict = {"parsed": False, "model_valid": False}
     try:
         raw = json.loads(text)
@@ -165,49 +268,41 @@ def evaluate(text: str, case: dict) -> dict:
     if not isinstance(raw, dict):
         return result
     result["parsed"] = True
+    world = world_of(case)
 
     nodes = [node for node in raw.get("nodes") or [] if isinstance(node, dict)]
     options = [option for node in nodes for option in node.get("options") or [] if isinstance(option, dict)]
     result["node_count"] = len(nodes)
     result["max_option_count"] = max((len(node.get("options") or []) for node in nodes), default=0)
-    if "limits" in case:
-        result["budget_respected"] = (
-            len(nodes) <= case["limits"]["nodes"] and result["max_option_count"] <= case["limits"]["options"]
-        )
     states = {node.get("state_context") for node in nodes}
     variables = {item.get("var") for option in options for item in option.get("conditions") or []}
     actions = {item.get("action") for option in options for item in option.get("effects") or []}
-    declared = [variable["key"] for variable in WORLD["variables"]]
+    profile = raw.get("profile") if isinstance(raw.get("profile"), dict) else {}
+    factions = {profile.get("faction")} if world.factions else set()
     result["enum_violations"] = sorted(
         str(value)
         for value in (
-            (states - set(WORLD["states"]))
-            | (variables - set(declared))
-            | (actions - set(WORLD["actions"]) - {"set_state", "set_variable"})
+            (states - set(world.states))
+            | (variables - {variable.key for variable in world.variables})
+            | (actions - set(world.actions) - set(BUILTIN_ACTIONS))
+            | (factions - set(world.factions))
         )
     )
-    if "length_probe" in case:
-        result["longest_line"] = max((len(str(node.get("text", ""))) for node in nodes), default=0)
 
-    profile = raw.get("profile") if isinstance(raw.get("profile"), dict) else {}
     system_name = str(profile.get("system_name") or "npc")
     data = {**raw, "schema_version": "2.0", "npc_id": shorten_id(normalize_id(system_name, "npc"), NPC_ID_MAX)}
-    for node in data.get("nodes") or []:
-        for option in (node.get("options") or []) if isinstance(node, dict) else []:
-            for effect in option.get("effects") or []:
-                if isinstance(effect, dict):
-                    effect.pop("detail", None)  # only the deeper-nesting probe adds it
     try:
         document = NpcDocument.model_validate(assign_ids(data))
     except ValueError as exc:
         result["model_error"] = str(exc)[:500]
         return result
     result["model_valid"] = True
+    result["budget_overrun"] = budget_overrun(document, DEFAULT_BUDGET)
+    result["over_budget"] = bool(result["budget_overrun"])
 
-    world = WorldSpec.model_validate(WORLD)
-    before = validate_npc(document, world, max_depth=3)
+    before = validate_npc(document, world, max_depth=DEFAULT_MAX_DIALOGUE_DEPTH)
     normalized = normalize_state_transitions(assign_loc_keys(document))
-    after = validate_npc(normalized.document, world, max_depth=3)
+    after = validate_npc(normalized.document, world, max_depth=DEFAULT_MAX_DIALOGUE_DEPTH)
     result["readiness_before"] = before["production_readiness"]
     result["readiness_after"] = after["production_readiness"]
     result["auto_set_state"] = len(normalized.notes)
@@ -216,17 +311,27 @@ def evaluate(text: str, case: dict) -> dict:
 
 
 def call_once(client, case: dict, secrets: set[str]) -> tuple[dict, str]:
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        response_mime_type="application/json",
-        response_schema=case["schema"],
-    )
+    # Only these options: no temperature, top_p or top_k (the model ignores them).
+    options = {
+        "system_instruction": SYSTEM_INSTRUCTION,
+        "response_mime_type": "application/json",
+        "response_schema": case["schema"],
+    }
+    if case.get("max_output_tokens"):
+        options["max_output_tokens"] = case["max_output_tokens"]
+    config = types.GenerateContentConfig(**options)
     record = {
         "group": case["group"],
         "requested_model": case["model"],
         "model_version": None,  # filled from the response; an error has none
         "concept": case["concept"],
+        "max_output_tokens": case.get("max_output_tokens"),
+        "enum_count": case.get("enum_count") if case.get("enum_count") is not None else count_enum_values(case["schema"]),
+        "schema_demoted": list(case.get("schema_demoted") or []),
     }
+    for name in ("role", "enum_baseline"):
+        if name in case:
+            record[name] = case[name]
     started = time.perf_counter()
     try:
         response = client.models.generate_content(model=case["model"], contents=contents_for(case), config=config)
@@ -244,23 +349,43 @@ def call_once(client, case: dict, secrets: set[str]) -> tuple[dict, str]:
         name: getattr(usage, f"{name}_token_count", None) for name in ("prompt", "candidates", "thoughts", "total")
     }
     candidates = getattr(response, "candidates", None) or []
-    record["finish_reason"] = str(getattr(candidates[0], "finish_reason", "")) if candidates else ""
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    record["finish_reason"] = (getattr(reason, "name", None) or str(reason or "")) if candidates else ""
+    if case.get("max_output_tokens"):
+        written = (record["tokens"]["candidates"] or 0) + (record["tokens"]["thoughts"] or 0)
+        record["within_max_output_tokens"] = written <= case["max_output_tokens"]
     text = response.text or ""
     record.update(evaluate(text, case))
     return record, text
 
 
+def estimated_cost_usd(tokens: dict) -> float:
+    """Dollars for one call; a missing count is zero. Output includes thinking tokens."""
+    return (
+        (tokens.get("prompt") or 0) * INPUT_USD_PER_MILLION / 1_000_000
+        + ((tokens.get("candidates") or 0) + (tokens.get("thoughts") or 0)) * OUTPUT_USD_PER_MILLION / 1_000_000
+    )
+
+
 def summarize(records: list[dict]) -> list[dict]:
+    """One row per (group, requested model). estimated_cost_usd is the average cost of one
+    answered call (None when no answer reported usage)."""
     rows = []
     for key in dict.fromkeys((record["group"], record["requested_model"]) for record in records):
         group = [record for record in records if (record["group"], record["requested_model"]) == key]
         answered = [record for record in group if record.get("status") == 200]
         latencies = [record["latency_s"] for record in answered]
+        metered = [record["tokens"] for record in answered if record.get("tokens")]
+        accepted = [record["enum_count"] for record in answered if record.get("enum_count") is not None]
+        rejected = [
+            record["enum_count"] for record in group if record.get("status") == 400 and record.get("enum_count") is not None
+        ]
 
         def average(name):
-            values = [r["tokens"][name] for r in answered if r.get("tokens", {}).get(name) is not None]
+            values = [tokens[name] for tokens in metered if tokens.get(name) is not None]
             return round(statistics.mean(values)) if values else None
 
+        overrun_items = Counter(item for record in answered for item in record.get("budget_overrun") or {})
         rows.append(
             {
                 "group": key[0],
@@ -274,22 +399,45 @@ def summarize(records: list[dict]) -> list[dict]:
                 "ready_before": sum(record.get("readiness_before") == "READY" for record in answered),
                 "ready_after": sum(record.get("readiness_after") == "READY" for record in answered),
                 "enum_violations": sum(bool(record.get("enum_violations")) for record in answered),
+                "budget_overrun_calls": sum(bool(record.get("over_budget")) for record in answered),
+                "budget_overrun_by_item": {
+                    item: overrun_items[item] for item in ("nodes", "options", "conditions", "effects", "tags")
+                },
+                "max_enum_count_accepted": max(accepted, default=None),
+                "min_enum_count_rejected": min(rejected, default=None),
+                "over_max_output_tokens": sum(record.get("within_max_output_tokens") is False for record in answered),
+                "finish_reasons": dict(Counter(record.get("finish_reason") or "UNKNOWN" for record in answered)),
                 "median_latency_s": round(statistics.median(latencies), 2) if latencies else None,
                 "avg_prompt_tokens": average("prompt"),
                 "avg_output_tokens": average("candidates"),
                 "avg_thought_tokens": average("thoughts"),
+                "estimated_cost_usd": (
+                    round(statistics.mean(estimated_cost_usd(tokens) for tokens in metered), 8) if metered else None
+                ),
             }
         )
     return rows
 
 
+def _save(out: Path, stopped: str, records: list[dict], secrets: set[str]) -> None:
+    result = {"stopped": stopped, "records": records, "summary": summarize(records)}
+    (out / "results.json").write_text(mask(json.dumps(result, ensure_ascii=False, indent=2), secrets), encoding="utf-8")
+
+
 def run(client, cases: list[dict], max_calls: int, secrets: set[str], out: Path, report=print) -> dict:
-    """Make the calls in order. Returns the records and why the run ended."""
+    """Make the calls in order. Returns the records and why the run ended. Placeholder cases
+    ("pending") are filled in from the records so far; None means nothing is left to ask."""
     records, stopped = [], "completed"
+    limit = min(max_calls, HARD_CALL_LIMIT)
+    planned = min(len(cases), limit)
     responses_dir = out / "responses"
     responses_dir.mkdir(parents=True, exist_ok=True)
-    for number, case in enumerate(cases, start=1):
-        if number > max_calls:
+    for planned_case in cases:
+        case = resolve_adaptive(records) if planned_case.get("pending") else planned_case
+        if case is None:
+            continue
+        number = len(records) + 1
+        if number > limit:
             stopped = "call limit reached"
             break
         record, text = call_once(client, case, secrets)
@@ -297,23 +445,19 @@ def run(client, cases: list[dict], max_calls: int, secrets: set[str], out: Path,
         if text:
             (responses_dir / f"{number:02d}-{case['group']}.json").write_text(mask(text, secrets), encoding="utf-8")
         report(mask(
-            f"{number:2d}/{min(len(cases), max_calls)} {case['group']:15} {case['model']:22} "
+            f"{number:2d}/{planned} {case['group']:15} {case['model']:22} "
             f"status={record.get('status')} {record.get('latency_s')}s "
             f"ready={record.get('readiness_after', '-')} served={record['model_version'] or '-'}", secrets))
         # The run is saved after every call, so a stop loses nothing.
-        result = {"stopped": stopped, "records": records, "summary": summarize(records)}
-        (out / "results.json").write_text(
-            mask(json.dumps(result, ensure_ascii=False, indent=2), secrets), encoding="utf-8")
+        _save(out, stopped, records, secrets)
         if record.get("status") == 429:
             stopped = "stopped at the first 429 (quota)"
             break
         if record.get("status") in (401, 403):
             stopped = f"stopped: the API rejected the key or request ({record['status']})"
             break
-    result = {"stopped": stopped, "records": records, "summary": summarize(records)}
-    (out / "results.json").write_text(
-        mask(json.dumps(result, ensure_ascii=False, indent=2), secrets), encoding="utf-8")
-    return result
+    _save(out, stopped, records, secrets)
+    return {"stopped": stopped, "records": records, "summary": summarize(records)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -333,6 +477,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Dry run: nothing is sent. --live would make {sum(groups.values())} calls (limit {max_calls}):")
         for (group, model), count in groups.items():
             print(f"  {count:2d}  {group:15} {model}")
+        if any(case.get("pending") for case in cases[:max_calls]):
+            print(f"      adaptive: {GROUP_DEMOTION} if any max_world_spec call gets HTTP 400, else {GROUP_OUTPUT}")
         print(f"Schema object depth: {object_depth(cases[0]['schema'])}")
         return 0
 
@@ -344,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     client = genai.Client(api_key=key, http_options=gemini_client._http_options(TIMEOUT_SECONDS))
     result = run(client, cases, max_calls, {key}, arguments.out)
     print(f"\n{result['stopped']}; {len(result['records'])} calls. Results: {arguments.out / 'results.json'}")
-    print(json.dumps(result["summary"], ensure_ascii=False, indent=2))
+    print(mask(json.dumps(result["summary"], ensure_ascii=False, indent=2), {key}))
     return 0 if result["stopped"] == "completed" else 1
 
 
