@@ -86,11 +86,12 @@ def build_cases() -> list[dict]:
         for _ in range(3)
         for concept in CONCEPTS
     ]
-    # maxItems: ask for far more than the schema allows.
-    tight = npc_response_schema(world, max_nodes=3, max_options=2)
+    # The schema has no maxItems (the model refuses it), so a size limit is only a sentence in
+    # the prompt. Does the model keep to a small budget when it is also tempted to go over?
     cases += [
-        {"group": "max_items", "model": MAIN_MODEL, "schema": tight, "concept": concept,
-         "extra": "Make at least 10 nodes and give the root node 5 options.", "limits": {"nodes": 3, "options": 2}}
+        {"group": "budget", "model": MAIN_MODEL, "schema": schema, "concept": concept,
+         "extra": "Budget: at most 3 nodes in all and at most 2 options per node. "
+                  "Make the story rich if you can, within that.", "limits": {"nodes": 3, "options": 2}}
         for concept in CONCEPTS[:2]
     ]
     # enum: ask for names the WorldSpec does not declare.
@@ -170,7 +171,7 @@ def evaluate(text: str, case: dict) -> dict:
     result["node_count"] = len(nodes)
     result["max_option_count"] = max((len(node.get("options") or []) for node in nodes), default=0)
     if "limits" in case:
-        result["max_items_respected"] = (
+        result["budget_respected"] = (
             len(nodes) <= case["limits"]["nodes"] and result["max_option_count"] <= case["limits"]["options"]
         )
     states = {node.get("state_context") for node in nodes}
