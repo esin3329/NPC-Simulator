@@ -4,7 +4,7 @@
 
 Run on Windows with Python 3.11 (`UV_CONSTRAINT=constraints.txt uv run --no-project --python 3.11 --with-requirements requirements.txt python -m unittest discover -s tests`). The tree was `main` `0a52b93` (merge of P2 PR #16, after PR #13, #14 and #15) plus documentation changes only. The unit tests are offline and mock every model call. The T0 measurement is the only part that called Gemini.
 
-- `python -m unittest discover -s tests`: **563 tests passed** (`Ran 563 tests ... OK`; 0 failures, 0 errors). That is 35 more than the 528 on `c7b643e`: PR #13 Dockerfile 7, PR #15 T13 benchmark 21, PR #16 dashboard and CSP 7. The suite also covers the T0 setting change (`DEFAULT_ENUM_BASELINE = 500`, `DEFAULT_MAX_OUTPUT_TOKENS = 4096`), which lands in a parallel PR that touches no file of this one.
+- `python -m unittest discover -s tests`: **563 tests passed** (`Ran 563 tests ... OK`; 0 failures, 0 errors). That is 35 more than the 528 on `c7b643e`: PR #13 Dockerfile 7, PR #15 T13 benchmark 21, PR #16 dashboard and CSP 7. The T0 setting change (`DEFAULT_ENUM_BASELINE = 500`, `DEFAULT_MAX_OUTPUT_TOKENS = 4096`) and its test updates/addition land separately in a parallel PR (PR #17, 564 tests) that touches no file of this one; the 563-test run above is on `main` `0a52b93` before that PR.
 - `python scripts/poc_gemini_schema.py` and `python scripts/bench_v1_v2.py` without `--live`: both **exit 0** and sent nothing (dry run; the key file is not read).
 
 ### T0 live measurement (`scripts/poc_gemini_schema.py --live --out outputs/t0`, 38 calls, `stopped: completed`)
