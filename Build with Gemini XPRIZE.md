@@ -104,7 +104,7 @@ JSON
     }
   },
   "runtime_simulation_sandbox": {
-    "validation_status": "PASSED",
+    "validation_status": "EXAMPLE_ONLY",
     "agent_conversations": [
       {
         "turn": 1,

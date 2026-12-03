@@ -65,7 +65,11 @@ The entry point exposes a secure REST API that accepts user parameters asynchron
 ## 3. Production Deployment Strategy (Google Cloud Run)
 The application is wrapped into an OCI-compliant container using Docker. The deployment configuration on Google Cloud Run brings three distinct competitive advantages for the XPRIZE business metrics criteria:
 1. **Zero-Inactivity Cost (초기 v1 구상):** The container scales down to 0 instances when idle, minimizing infrastructure cost baselines to absolute zero.
-2. **Infinite Elasticity:** Spikes in game developer demand are met with instantaneous microsecond-level scaling.
-3. **Security Isolation:** Each agent generation routine executes isolated within container runtime sandboxes, completely decoupling master infrastructure secrets from client scripts.
+2. **Infinite Elasticity (초기 v1 구상):** Spikes in game developer demand are met with instantaneous microsecond-level scaling.
+3. **Security Isolation (초기 v1 구상):** Each agent generation routine executes isolated within container runtime sandboxes, completely decoupling master infrastructure secrets from client scripts.
 
 > **현행화 노트 (Zero-Inactivity Cost / scales down to 0):** 위 1번은 초기 구상이며 현재 구현에는 그대로 적용되지 않습니다. 현재 v1/v2 저장소는 단일 프로세스 안에 있고 rate limit도 인메모리로 동작하므로, `README.md`의 실제 Cloud Run 배포 예시는 `--min 1 --max 1 --no-cpu-throttling`을 사용합니다. 이 설정은 유휴 상태에서도 instance CPU 비용이 발생할 수 있습니다. 진정한 Scale-to-Zero와 다중 instance 확장은 3단계(외부 DB + Cloud Tasks) 이후 과제입니다. 자세한 내용은 [`README.md`](README.md)와 [`docs/design-v2.md`](docs/design-v2.md)를 참고하세요.
+
+> **현행화 노트 (Infinite Elasticity / Security Isolation):**
+> * **2번 (Elasticity):** 현재는 단일 프로세스 저장소와 메모리 rate limit 제약 때문에 `--max 1` 단일 instance 운영을 전제합니다. 따라서 자동 다중 instance 확장(elasticity)은 비활성 상태이며, 위 "microsecond-level scaling" 표현은 현재 구현·배포 경계에 해당하지 않습니다.
+> * **3번 (Isolation):** 생성 작업은 요청별 별도 컨테이너 샌드박스에서 격리 실행되지 않고, 단일 FastAPI 컨테이너 프로세스 내부에서 실행됩니다. owner별 데이터/job 격리는 서명된 세션 쿠키(`api_security.SessionCookieMiddleware`)로 하며, 사용자 API 키는 요청 메모리에만 두고 1회 job에만 사용합니다. 배포 경계는 [`README.md`](README.md)를 따릅니다.
