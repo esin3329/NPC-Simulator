@@ -628,18 +628,18 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 
 #### 1단계 완료 기준 판정 (T14)
 
-2026-12-03, `main` `70bc0a4` 기준으로 `claude/v2-docs` 브랜치에서 점검했다. 같은 날 PR #6(T1b·T2), #9(T0 개정 스크립트), #10(T6와 v2 생성 라우트)이 머지되어(`main` `7f9fafc`) 2, 3, 4, 7, 8번의 근거를 고쳤다. 8개 중 **통과 1개, 일부 확인 1개**이고 나머지는 확인하지 못했다. 생성 쪽(2, 3, 7번)은 코드와 Gemini를 mock한 테스트가 있지만 실제 Gemini를 호출한 적이 없어서 확인으로 세지 않는다. "미확인"은 실제로 해 보지 못했다는 뜻이며, 통과로 세지 않는다.
+2026-12-03, `main` `70bc0a4` 기준으로 `claude/v2-docs` 브랜치에서 점검했다. 같은 날 PR #6(T1b·T2), #9(T0 개정 스크립트), #10(T6와 v2 생성 라우트)이 머지되어(`main` `7f9fafc`) 2, 3, 4, 7, 8번의 근거를 고쳤다. 8개 중 **통과 1개, 일부 확인 1개**이고 나머지는 확인하지 못했다. 이후 PR #11(문서)과 PR #12(T12b 대시보드 NPC 생성 화면)도 머지되어(`main` `c7b643e`) 판정 근거만 늘었고 판정은 바뀌지 않았다. 생성 쪽(2, 3, 7번)은 코드, 대시보드 생성 화면과 Gemini를 mock한 테스트가 있지만 실제 Gemini를 호출한 적이 없어서 확인으로 세지 않는다. "미확인"은 실제로 해 보지 못했다는 뜻이며, 통과로 세지 않는다.
 
 | # | 기준 | 판정 | 근거 |
 |---|---|---|---|
 | 1 | Unity 2022.3, Unity 6 컴파일과 PlayMode 테스트(CI) | **미확인** | `unity-runtime` 워크플로가 `main` `70bc0a4`에서 두 Unity 버전 모두 "Check the Unity license secrets" 단계에서 실패했다(run 46817830218). `UNITY_LICENSE`, `UNITY_EMAIL`, `UNITY_PASSWORD`가 등록되지 않아 컴파일과 테스트가 실행되지 않았다. 사용자 조치가 필요하다(5.2) |
 | 2 | JSON 파싱·형태 오류 재시도 비율을 v1 대비 수치로 기록 | **미확인** | 수치를 내려면 T0 재측정(38회)이 필요하다. 개정 스크립트(`scripts/poc_gemini_schema.py`, PR #9)는 구현과 mock 테스트까지만 했고 `--live`는 실행하지 않았다. 지금 있는 수치는 아래 "T0 부분 실측"(10회)뿐이다 |
-| 3 | 컨셉 20개 → 20개 모두 `READY`이거나 읽을 수 있는 오류 | **미확인(mock만 통과)** | T1b·T2(`agents/generate.py`, PR #6), T6(`pipeline_v2.py`), `POST /api/v2/projects/{pid}/npcs`·`GET /api/v2/jobs/{job_id}`(`api_v2.py`, PR #10), T0 개정 스크립트(PR #9)가 구현되어 Gemini를 mock한 테스트를 통과했다. 실제 Gemini 키를 사용한 T0 재측정과 컨셉 20개 라이브 실측은 **아직 실행하지 않았다.** 이 기준은 라이브 결과로만 채울 수 있어서 충족으로 세지 않는다 |
+| 3 | 컨셉 20개 → 20개 모두 `READY`이거나 읽을 수 있는 오류 | **미확인(mock만 통과)** | T1b·T2(`agents/generate.py`, PR #6), T6(`pipeline_v2.py`), `POST /api/v2/projects/{pid}/npcs`·`GET /api/v2/jobs/{job_id}`(`api_v2.py`, PR #10), T0 개정 스크립트(PR #9)가 구현되어 Gemini를 mock한 테스트를 통과했다. 대시보드 NPC 생성 화면(T12b, PR #12, `index.html`)도 mock 테스트와 모의 서버 브라우저 스모크만 통과했다. 실제 Gemini 키를 사용한 T0 재측정과 컨셉 20개 라이브 실측은 **아직 실행하지 않았다.** 이 기준은 라이브 결과로만 채울 수 있어서 충족으로 세지 않는다 |
 | 4 | v1(LLM C#) 컴파일 성공률과 v2 성공률 비교 | **미확인** | T13을 하지 못했다. T6은 구현되었지만, T11(CI, Unity 라이선스 secret이 필요)과 실제 Gemini 키가 먼저 필요하다 |
 | 5 | README만 보고 10분 안에 Unity에서 대화 끝까지(테스터 3명) | **미확인** | 서버 쪽 순서(프로젝트 만들기 → v1 샘플 가져오기 `READY` → export zip)는 실제 서버와 `tests/test_docs.py`로 확인했다. `include_runtime=true`는 임시 점검에서 200이었다(자동 테스트 없음). Unity 쪽 단계는 Unity가 없어 실행하지 못했고 테스터도 0명이다 |
 | 6 | 다시 export해도 `NpcController.definition` 참조 유지 | **일부 확인** | 서버 쪽만 확인: 같은 입력이면 zip의 바이트가 같고 경로가 같다(`tests/test_v2_export.py` `test_same_input_and_time_give_identical_bytes` 등). Unity 쪽 GUID 유지 테스트(`NpcJsonImporterTests`)는 작성되어 있지만 실행 결과가 없다(1번과 같은 이유) |
 | 7 | 생성 1회의 LLM 호출 평균 2회 이하 | **미확인(mock만 통과)** | 3번과 같다. mock 테스트(`tests/test_v2_pipeline.py`의 `test_a_critical_problem_is_retried_and_the_average_stays_within_two_calls`)에서는 평균이 2회 이하이고, 파이프라인은 metrics에 모델 호출 수와 입력·출력·thinking 토큰을 기록한다. 실제 모델로 잰 값은 없다 |
-| 8 | v1 회귀 테스트(키 처리, 비용 방어) 통과 | **통과** | `python -m unittest discover -s tests` `70bc0a4`에서 401개, `7f9fafc`에서 520개 통과(Gemini 키 없이, `TEST_REPORT.md`의 2026-12-03 항목). 키 마스킹(`test_client_api_key_never_reaches_server_logs`), 시간당 한도(`test_hourly_limit_is_shared_across_routes_and_scoped_to_session`), 동시 job 한도(`test_active_job_limit_returns_429`), 본문 413 포함. GitHub Actions `Tests`는 `main` `70bc0a4`에서 성공을 확인했고 `7f9fafc`에서는 이 문서에서 다시 확인하지 않았다 |
+| 8 | v1 회귀 테스트(키 처리, 비용 방어) 통과 | **통과** | `python -m unittest discover -s tests` `70bc0a4`에서 401개, `7f9fafc`에서 520개, `c7b643e`(PR #11·#12 포함)에서 528개 통과(Gemini 키 없이, `TEST_REPORT.md`의 2026-12-03 항목). 키 마스킹(`test_client_api_key_never_reaches_server_logs`), 시간당 한도(`test_hourly_limit_is_shared_across_routes_and_scoped_to_session`), 동시 job 한도(`test_active_job_limit_returns_429`), 본문 413 포함. GitHub Actions `Tests`는 `main` `70bc0a4`에서 성공을 확인했고 `7f9fafc`에서는 이 문서에서 다시 확인하지 않았다 |
 
 **T0 부분 실측 (2026-12-02, 호출 10회).** 결과 파일은 저장소에 없고(`outputs/`는 git 제외), `docs/poc/gemini-schema.md`도 쓰지 않았다. 이 수치로 2번을 채울 수 없다.
 - 3회는 키 권한 문제(403)로 거절되어 모델에 닿지 않았다. 그 뒤 같은 키로 요청이 통했다.
@@ -752,7 +752,7 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 | **T9** | Unity zip export | ★`export/unity_zip.py`, ★`export/templates/README.md.tmpl`, ★`export/templates/NpcSimIds.g.cs.tmpl`(1단계에서는 비활성 옵션) | T1, T4 | 3.1의 구조를 따른다: manifest(파일 해시, `runtime_version` 범위), WorldSpec/NPC JSON, `strings.ko.csv`, validation 리포트. `.meta`는 넣지 않는다. 같은 입력이면 manifest의 시각 외에 바이트가 같음을 테스트. 다시 export해도 경로가 같음을 테스트 |
 | **T10** | Unity 런타임 패키지 0.1 | ★`unity/com.npcsim.runtime/` (`package.json`, `Runtime/NpcController.cs`, `NpcDefinition.cs`, `WorldSpecAsset.cs`, `Conditions/`, `Actions/`, `Variables/`, `Editor/NpcJsonImporter.cs`, `Tests/Runtime/`, `Samples~/BasicDialogue/`) | T1 (JSON 계약만) | 3.3 API를 구현한다. ScriptedImporter가 `*.npc.json`과 `*.npcworld.json`을 임포트한다. PlayMode 테스트: 대화 진행, 조건 분기, `set_state`, 변수 효과, 지원하지 않는 `schema_version` 거부. 샘플 씬에 uGUI 대화창 |
 | **T11** | Unity CI | ★`.github/workflows/unity-runtime.yml` (game-ci) | T10, **사용자 Unity 라이선스 secret** | Unity 2022.3 LTS와 Unity 6에서 컴파일 경고 0, PlayMode 테스트 통과. T9 export 샘플을 임포트하는 테스트 포함. 태그 `runtime-v*`를 push하면 `.tgz` 아티팩트를 만든다.<br>**공급망 고정(확정, `d22b694`):**<br>· 워크플로의 모든 액션은 커밋 SHA로 고정한다(`actions/checkout`, `actions/cache`, `actions/upload-artifact`, `actions/setup-node`, `game-ci/unity-test-runner`). game-ci `cliVersion`은 `v0.1.77`로 고정한다.<br>· **남은 위험:** game-ci가 내려받는 CLI 바이너리는 체크섬을 검증하지 않는다. Unity를 돌리는 `unityci/editor` 이미지도 내용(digest)이 아니라 태그로 고른다. 그래서 둘 다 내용으로 고정되어 있지 않다. 워크플로 주석에도 이 위험을 적어 둔다. 공개 전에 game-ci가 digest 고정을 지원하는지 다시 확인한다 |
-| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8, T9 | 아래 **T12 화면 목록과 완료 기준** 참고. NPC 생성 화면(T2/T6)은 Gemini 키 실측 이후 T12b로 분리 |
+| **T12** | 대시보드 v2 (최소) | `index.html` (v2 탭 추가) | T8, T9 | 아래 **T12 화면 목록과 완료 기준** 참고. NPC 생성 화면(T2/T6)은 T12b로 분리했고 PR #12(`c7b643e`)로 병합되었다(아래 **T12b**) |
 
 **T12 화면 목록과 동작 (1단계, 생성 제외)**
 1. **프로젝트 목록과 생성:** 이름과 `project_id`(48자, 예약어와 형식 검사를 즉시 표시), World Spec JSON 편집(PUT world-spec, `If-Match` 충돌 시 다시 불러오기 안내)
@@ -771,7 +771,8 @@ UI는 패키지에 넣지 않는다(이벤트만 제공). 샘플 씬에 uGUI 예
 - [ ] 수동 시나리오가 memory와 file 두 모드에서 통과한다: v1 번들 가져오기 → 손실 확인 → 번들 다운로드 → 프로젝트 삭제 → 복원 → export zip 다운로드
 - [ ] 이 시나리오의 체크리스트와 결과를 `TEST_REPORT.md`에 기록한다
 - [ ] 키보드만으로 주요 흐름을 조작할 수 있고, 오류와 배너는 스크린 리더가 읽을 수 있다(`role="alert"`/`status`)
-- [ ] 사용자 Gemini 키 입력 UI는 이 탭에 추가하지 않는다(T12b)
+- [x] 사용자 Gemini 키 입력 UI는 T12 범위에 넣지 않았고 T12b에서 따로 추가했다(아래)
+| **T12b** | 대시보드 v2 NPC 생성 화면 | `index.html`, `tests/test_v2_dashboard.py` | T8(`POST npcs`·`GET jobs`), T12 | **구현·병합(2026-12-03, PR #12, `main` `c7b643e`).** v2 탭의 **NPC 생성**: 컨셉(1~4000자), `npc_id`(최대 64자), `max_dialogue_depth`(1~8)를 보내기 전에 브라우저에서 검사하고, 1회성 `client_api_key`(`type="password"`)는 제출 시 입력 칸에서 즉시 지워 서버·번들·메시지·화면에 남기지 않는다. `POST .../npcs`로 job을 시작한 뒤 `GET /api/v2/jobs/{job_id}`를 폴링하고, 생성 요청은 CPU 요청 대기열을 거치지 않으며(`mayCompute`), "화면 추적 중단"이나 v1 탭으로의 이동은 화면 추적만 멈춘다(서버 job은 계속될 수 있다). `POST` 응답을 기다리는 중 v1 탭으로 나가도 폴링이 시작되지 않는다. `COMPLETED`·`FAILED` 결과 카드와 서버의 9종 `error_code` 메시지를 보여 준다. v2 스크립트에 `innerHTML`·`eval` 류를 쓰지 않는다. **확인한 것:** mock 단위 테스트 8개(`tests/test_v2_dashboard.py`), 모든 인라인 스크립트의 `node --check`, 모의 서버 브라우저 스모크. **확인하지 못한 것:** 실서버에서 실제 Gemini 키로 한 브라우저 생성(T0 실측 이후) |
 | **T13** | 측정: v1 vs v2 | ★`scripts/bench_v1_v2.py`, ★`docs/poc/bench-v1-v2.md` | T6, T11 | 같은 컨셉 20개로 v1 C#의 Unity 컴파일 성공률(T11 CI 프로젝트에서 일괄 컴파일)과 v2의 검증 `READY` 비율·임포트 성공률을 잰다. 생성 1회의 LLM 호출 수, 토큰, 비용 추정을 기록한다(D4 입력) |
 | **T14** | 문서 | `README.md`, ★`unity/com.npcsim.runtime/README.md`, `docs/design-v2.md` | T8~T11 | 설치(git URL), 10분 퀵스타트, v1 deprecated 일정. 1단계 완료 기준(4절)을 체크한 결과를 기록 |
 
