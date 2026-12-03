@@ -43,14 +43,39 @@ app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES,
 app.add_middleware(SessionCookieMiddleware)
 app.include_router(v2_router)
 
+DASHBOARD_HEADERS = {
+    # The page loads only same-origin assets; inline scripts and styles are still used by index.html.
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+}
+
+
 @app.get("/")
 def dashboard():
-    return FileResponse(BASE_DIR / "index.html")
+    return FileResponse(BASE_DIR / "index.html", headers=DASHBOARD_HEADERS)
+
+
+@app.get("/static/dashboard.css")
+def dashboard_css():
+    return FileResponse(
+        BASE_DIR / "static" / "dashboard.css",
+        media_type="text/css; charset=utf-8",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/favicon.svg")
 def favicon():
-    return FileResponse(BASE_DIR / "favicon.svg", media_type="image/svg+xml")
+    return FileResponse(
+        BASE_DIR / "favicon.svg",
+        media_type="image/svg+xml",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.get("/api/v1/health")
