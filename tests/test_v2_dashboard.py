@@ -218,16 +218,24 @@ class V2DashboardPageTests(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
-    def test_page_keeps_v1_and_offers_v2_generation(self):
+    def test_dashboard_opens_in_projects_and_keeps_legacy_code_generation(self):
         response = self.client.get("/dashboard")
         self.assertEqual(response.status_code, 200)
         html = response.text
-        for expected in ('id="v1App"', 'id="generatorForm"', 'id="v2App"'):
-            with self.subTest(v1=expected):
-                self.assertIn(expected, html)
+        projects = re.search(r'<(?:main|section)\b[^>]*\bid="v2App"[^>]*>', html)
+        legacy = re.search(r'<(?:main|section)\b[^>]*\bid="v1App"[^>]*>', html)
+        self.assertIsNotNone(projects)
+        self.assertIsNotNone(legacy)
+        self.assertNotRegex(projects[0], r"\bhidden\b")
+        self.assertRegex(legacy[0], r"\bhidden\b")
+        self.assertIn('id="generatorForm"', html)
+        self.assertIn("C# 코드 생성 (v1)", html)
+
+    def test_project_add_flow_preserves_generation_status_and_actions(self):
+        html = self.client.get("/dashboard").text
         for expected in (
-            '["generate", "NPC 생성"]',
-            "generate: generateScreen",
+            "NPC 추가",
+            "v1 번들 가져오기",
             "/jobs/",
             "client_api_key",
             "type: \"password\"",
@@ -240,12 +248,6 @@ class V2DashboardPageTests(unittest.TestCase):
         ):
             with self.subTest(v2=expected):
                 self.assertIn(expected, html)
-
-    def test_page_no_longer_says_generation_is_unavailable(self):
-        html = self.client.get("/dashboard").text
-        self.assertNotIn("새 NPC 생성은 아직", html)
-        self.assertIn("'NPC 생성'에서 컨셉으로 NPC를 만들거나", html)
-        self.assertIn("'NPC 생성'에서 컨셉으로 만들거나 'v1 가져오기'로 v1 번들을 추가할 수 있습니다.", html)
 
     def test_every_failure_code_the_server_reports_has_a_message(self):
         script = v2_script()

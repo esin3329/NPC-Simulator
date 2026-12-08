@@ -4,8 +4,8 @@ Gemini 기반 멀티 에이전트가 게임 NPC 설계서, Unity C# FSM 컨트�
 
 이 저장소에는 두 가지 방식이 함께 있습니다.
 
-- **v1**(`/api/v1/*`, 대시보드의 기본 화면): LLM이 NPC 설계와 C# 코드를 만듭니다. 지금도 그대로 동작합니다.
-- **v2**(`/api/v2/*`, 대시보드의 **NPC 프로젝트 (v2)** 탭): NPC를 JSON 데이터로 다루고, 서버가 결정적으로 검증한 뒤 Unity 패키지 `com.npcsim.runtime`이 읽는 파일로 내보냅니다. C# 코드는 만들지 않습니다. 설계는 [docs/design-v2.md](docs/design-v2.md)에 있습니다. **v2 API로 NPC를 새로 생성하는 기능(`POST /api/v2/projects/{pid}/npcs`)과 job 조회(`GET /api/v2/jobs/{job_id}`), 그리고 대시보드 v2 탭의 NPC 생성 화면(T12b)은 구현·병합되어 있고, Gemini를 mock한 자동 테스트와 모의 서버 브라우저 스모크를 통과했습니다. 2026-12-03에 실제 Gemini 키로 T0 실측(38회)과 T13 20컨셉 v1 vs v2 실측(40회, 모델 `gemini-3.5-flash-lite`)을 마쳤습니다. T13에서 v2는 20/20이 검증 `READY`였고(`issue_count` 0, Unity zip export 20/20) 생성 1회 평균 LLM 호출 `1.0회`·NPC당 추정 비용 `$0.001735`로, v1(평균 `3.85회`, `$0.011445`) 대비 호출 -74.0%, 비용 -84.8%, 중앙 지연 2.38초 대 11.38초였습니다([docs/poc/bench-v1-v2.md](docs/poc/bench-v1-v2.md)). 다만 v1 C#의 실제 Unity 컴파일 성공률, v2 zip의 Unity Editor 임포트, Unity CI 실행, 실제 Docker 빌드·실행은 아직 하지 않았습니다(미확인).** 대시보드에서는 v2 탭의 **NPC 생성**으로 컨셉에서 NPC를 만들거나 v1 번들을 가져와 검증하고 Unity로 내보낼 수 있으며, API는 [v2 API](#v2-api-개발-중)로 직접 호출할 수도 있습니다.
+- **v1**(`/api/v1/*`, 대시보드의 보조 화면 **C# 코드 생성 (v1)**): LLM이 NPC 설계와 C# 코드를 만듭니다. 지금도 쓸 수 있습니다.
+- **v2**(`/api/v2/*`, 대시보드의 기본 화면 **NPC 프로젝트**): NPC를 JSON 데이터로 다루고, 서버가 결정적으로 검증한 뒤 Unity 패키지 `com.npcsim.runtime`이 읽는 파일로 내보냅니다. C# 코드는 만들지 않습니다. 설계는 [docs/design-v2.md](docs/design-v2.md)에 있습니다. **v2 API로 NPC를 새로 생성하는 기능(`POST /api/v2/projects/{pid}/npcs`)과 job 조회(`GET /api/v2/jobs/{job_id}`), 그리고 대시보드의 NPC 생성 화면(T12b)은 구현·병합되어 있고, Gemini를 mock한 자동 테스트와 모의 서버 브라우저 스모크(화면 통합 전 기준)를 통과했습니다. 2026-12-03에 실제 Gemini 키로 T0 실측(38회)과 T13 20컨셉 v1 vs v2 실측(40회, 모델 `gemini-3.5-flash-lite`)을 마쳤습니다. T13에서 v2는 20/20이 검증 `READY`였고(`issue_count` 0, Unity zip export 20/20) 생성 1회 평균 LLM 호출 `1.0회`·NPC당 추정 비용 `$0.001735`로, v1(평균 `3.85회`, `$0.011445`) 대비 호출 -74.0%, 비용 -84.8%, 중앙 지연 2.38초 대 11.38초였습니다([docs/poc/bench-v1-v2.md](docs/poc/bench-v1-v2.md)). 다만 v1 C#의 실제 Unity 컴파일 성공률, v2 zip의 Unity Editor 임포트, Unity CI 실행, 실제 Docker 빌드·실행은 아직 하지 않았습니다(미확인).** 대시보드에서는 프로젝트의 **NPC 추가**에서 컨셉으로 NPC를 만들거나(**NPC 생성**) v1 번들을 가져와(**v1 번들 가져오기**) 검증하고 Unity로 내보낼 수 있으며, API는 [v2 API](#v2-api-개발-중)로 직접 호출할 수도 있습니다.
 
 v2를 쓰는 방법은 바로 아래 빠른 시작에, v1의 앞으로의 일정은 [v1 deprecated 일정](#v1-deprecated-일정)에 있습니다.
 
@@ -24,11 +24,11 @@ Python 3.11과 Unity 2022.3 이상이 필요합니다. 이 과정에는 **Gemini
    uvicorn main:app --host 127.0.0.1 --port 8000
    ```
 
-   `http://127.0.0.1:8000`에서 **대시보드 열기**를 선택하거나 `http://127.0.0.1:8000/dashboard`로 바로 이동합니다. 키를 설정하지 않았으므로 `/api/v1/health`의 `status`가 `degraded`로 보이지만, v2 샘플 가져오기·검증·내보내기는 키 없이 동작합니다.
+   `http://127.0.0.1:8000`에서 **대시보드 열기**를 선택하거나 `http://127.0.0.1:8000/dashboard`로 바로 이동합니다. 대시보드는 **NPC 프로젝트** 화면으로 열립니다. 키를 설정하지 않았으므로 `/api/v1/health`의 `status`가 `degraded`로 보이지만, v2 샘플 가져오기·검증·내보내기는 키 없이 동작합니다.
 
-2. **프로젝트를 만듭니다 (약 1분).** 위쪽의 **NPC 프로젝트 (v2)** 탭에서 이름을 적고, World Spec은 기본값 그대로 **프로젝트 만들기**를 누릅니다. 프로젝트는 NPC들이 함께 쓰는 상태, 변수, 팩션, 액션의 목록(World Spec)을 가집니다.
+2. **프로젝트를 만듭니다 (약 1분).** **NPC 프로젝트** 화면에서 이름을 적고 **프로젝트 만들기**를 누릅니다. 프로젝트 ID(선택)와 World Spec은 접혀 있는 **고급 설정**에 있으며, 여기서는 기본값 그대로 둡니다. 프로젝트는 NPC들이 함께 쓰는 상태, 변수, 팩션, 액션의 목록(World Spec)을 가집니다.
 
-3. **NPC를 가져옵니다 (약 1분).** 만든 프로젝트를 열고 **v1 가져오기**에서 `docs/samples/v1-bundle-sample.json`을 고릅니다. NPC 목록에 `archive_memory_keeper`가 `READY`로 나타납니다. 직접 만든 NPC를 쓰려면 v1 화면에서 저장한 Full bundle JSON을 고릅니다. 번들이 쓰는 상태 이름이 프로젝트의 World Spec에 없으면 가져올 때 World Spec에 추가되고 응답에 `world_spec_changed: true`가 담깁니다.
+3. **NPC를 가져옵니다 (약 1분).** 만든 프로젝트를 열고 **NPC 추가 > v1 번들 가져오기**에서 `docs/samples/v1-bundle-sample.json`을 골라 가져옵니다. NPC 목록에 `archive_memory_keeper`가 `READY`로 나타납니다. 직접 만든 NPC를 쓰려면 **C# 코드 생성 (v1)** 결과에서 [바로 가져오거나](#v1-결과를-프로젝트로-옮기기), 전에 저장한 Full bundle JSON 파일을 여기서 고릅니다. 샘플 대신 컨셉으로 만들려면 **NPC 추가 > NPC 생성**을 쓰며, 이때는 Gemini 키가 필요합니다. 번들이 쓰는 상태 이름이 프로젝트의 World Spec에 없으면 가져올 때 World Spec에 추가되고 응답에 `world_spec_changed: true`가 담깁니다.
 
 4. **Unity용 zip을 받습니다 (약 1분).** **번들과 Unity export**에서 **Unity zip 내려받기**를 눌러 zip을 저장합니다. 안에는 `Assets/NpcSim/{project_id}/` 아래 `WorldSpec.npcworld.json`, `Npcs/*.npc.json`, `Localization/strings.ko.csv`, `Reports/validation-report.json`, `npcsim-manifest.json`, 그리고 zip 안의 `README.md`가 들어 있습니다. 검증이 `FAILED`인 NPC는 기본으로 빠지고 manifest의 `skipped`에 사유가 적힙니다.
 
@@ -65,11 +65,18 @@ v2 설계의 원칙은 "v1은 1단계 동안 유지하고 이후 deprecated로 �
 
 | 시점 | v1 (`/api/v1/*`, v1 화면, LLM이 만든 C#) | v2 (`/api/v2/*`) |
 | --- | --- | --- |
-| 1단계 (지금) | 그대로 유지합니다. 변경과 deprecated 표시 모두 없습니다 | 프로젝트, 검증, v1 가져오기, 번들, Unity export를 쓸 수 있고, API와 대시보드 NPC 생성 화면으로 NPC 생성 job을 시작하고 조회할 수 있습니다(자동 테스트는 mock). 실제 Gemini 실측은 T0 38회([docs/poc/gemini-schema.md](docs/poc/gemini-schema.md))와 T13 20컨셉 v1 vs v2 40회([docs/poc/bench-v1-v2.md](docs/poc/bench-v1-v2.md))를 마쳤고, v2는 20/20 `READY`, 평균 `1.0회`·`$0.001735`(v1 `3.85회`·`$0.011445`)였습니다. v1 C#의 Unity 컴파일 성공률, v2 zip의 Unity Editor 임포트와 10분 테스터 측정, Unity CI 실행은 아직 하지 않았습니다 |
+| 1단계 (지금) | API와 C# 생성 기능을 유지합니다. 대시보드에서는 보조 화면 **C# 코드 생성 (v1)**입니다. deprecated 표시는 없습니다 | 프로젝트, 검증, v1 가져오기, 번들, Unity export를 쓸 수 있고, API와 대시보드 NPC 생성 화면으로 NPC 생성 job을 시작하고 조회할 수 있습니다(자동 테스트는 mock). 실제 Gemini 실측은 T0 38회([docs/poc/gemini-schema.md](docs/poc/gemini-schema.md))와 T13 20컨셉 v1 vs v2 40회([docs/poc/bench-v1-v2.md](docs/poc/bench-v1-v2.md))를 마쳤고, v2는 20/20 `READY`, 평균 `1.0회`·`$0.001735`(v1 `3.85회`·`$0.011445`)였습니다. v1 C#의 Unity 컴파일 성공률, v2 zip의 Unity Editor 임포트와 10분 테스터 측정, Unity CI 실행은 아직 하지 않았습니다 |
 | 1단계 완료 기준을 통과한 뒤 | deprecated로 표시합니다. 표시 방법(문서, 화면, 응답 헤더)은 그때 정합니다 | v1 C#의 Unity 컴파일 성공률과 v2 임포트 성공률 측정, Unity CI 통과까지 갖춥니다. 컨셉 20개 v1 vs v2 서버 측 실측(T13 `--live`)과 T0 재측정은 끝났고, 대시보드의 NPC 생성 화면은 이미 있습니다 |
 | 제거 | 날짜 없음. 정하기 전에는 제거하지 않습니다 | |
 
-지금 v1 NPC를 v2로 옮기는 방법은 위 빠른 시작 3단계의 **v1 가져오기**입니다. v1 번들의 조건 중 변환하지 못한 것은 `import_losses`로 남고, 사용자가 조건을 새로 넣거나 그 선택지를 지우기 전까지 `READY`가 되지 않습니다. v1이 만든 C# 코드는 v2로 옮겨지지 않습니다(v2는 C#을 만들지 않습니다). 1단계 완료 기준의 현재 판정은 [docs/design-v2.md](docs/design-v2.md#1단계-완료-기준-판정-t14)에 있고, 8개 중 통과 3개(3·7·8번), 일부 확인 3개(2·4·6번), 미확인 2개(1·5번)입니다.
+### v1 결과를 프로젝트로 옮기기
+
+지금 v1 NPC를 v2로 옮기는 방법은 두 가지이며, 둘 다 Gemini 키가 필요 없습니다.
+
+- **C# 코드 생성 (v1)** 결과에서 **NPC 프로젝트로 가져오기**를 누르고, 대상 프로젝트를 고르거나 새로 만든 뒤 가져오기를 확인합니다. 파일을 내려받아 다시 올리지 않아도 됩니다.
+- 프로젝트의 **NPC 추가 > v1 번들 가져오기**에서 전에 저장한 Full bundle JSON 파일이나 샘플 파일을 고릅니다.
+
+v1 번들의 조건 중 변환하지 못한 것은 `import_losses`로 남고, 사용자가 조건을 새로 넣거나 그 선택지를 지우기 전까지 `READY`가 되지 않습니다. v1이 만든 C# 코드는 v2로 옮겨지지 않습니다(v2는 C#을 만들지 않습니다). 1단계 완료 기준의 현재 판정은 [docs/design-v2.md](docs/design-v2.md#1단계-완료-기준-판정-t14)에 있고, 8개 중 통과 3개(3·7·8번), 일부 확인 3개(2·4·6번), 미확인 2개(1·5번)입니다.
 
 ## 대상 고객
 
@@ -97,6 +104,11 @@ NPC 제작은 기획 문서, 대화 트리, 런타임 코드, QA 검증이 분�
 
 ## 대시보드 동작
 
+- `/dashboard`는 **NPC 프로젝트** 화면으로 열립니다. 코드 생성은 별도의 보조 선택지 **C# 코드 생성 (v1)**에 있고, `/dashboard#v1`로 바로 열 수 있습니다.
+- 프로젝트 안의 **NPC 추가**에서 **NPC 생성**(Gemini 키 필요: 서버 키 또는 직접 입력)과 **v1 번들 가져오기**(키 불필요) 중 하나를 고릅니다.
+
+아래는 **C# 코드 생성 (v1)** 화면의 동작입니다.
+
 - API 키 입력은 제출 시 브라우저 필드에서 지우며, 생성 bundle에는 저장하지 않습니다.
 - 초기화는 브라우저의 요청과 화면 추적을 중단합니다. 서버가 이미 접수한 job은 계속 실행될 수 있고 화면에서 그 가능성을 알립니다.
 - 복사와 다운로드는 유효한 결과가 있을 때만 활성화됩니다. 개별 다운로드는 선택한 JSON/C#/QA/대사와 일치하고, 전체 저장은 bundle을 내보냅니다.
@@ -109,7 +121,7 @@ QA는 blueprint 구조와 대화 그래프를 검증하고, 생성된 C#의 필�
 ## 아키텍처
 
 ```text
-Browser dashboard
+Browser dashboard: C# 코드 생성 (v1)
   -> FastAPI /api/v1/generation-jobs
     -> Design Agent: Gemini blueprint JSON 생성
     -> Pydantic JSON/schema/graph validation
@@ -132,7 +144,7 @@ uvicorn main:app --reload --host 0.0.0.0 --port 8000
 
 환경 변수 예시는 `.env.example`에 있습니다. 실제 비밀 값은 `.env`처럼 git에 포함되지 않는 파일이나 배포 환경 변수로 관리하세요. 앱은 시작 시 프로젝트 루트의 `.env`를 자동으로 읽되, 이미 설정된 환경 변수는 덮어쓰지 않습니다.
 
-브라우저에서 `http://127.0.0.1:8000`을 열면 소개 페이지가 표시됩니다. 작업 화면은 **대시보드 열기** 또는 `http://127.0.0.1:8000/dashboard`로 이동하면 됩니다.
+브라우저에서 `http://127.0.0.1:8000`을 열면 소개 페이지가 표시됩니다. 작업 화면은 **대시보드 열기** 또는 `http://127.0.0.1:8000/dashboard`로 이동하면 됩니다. 대시보드는 **NPC 프로젝트** 화면으로 열립니다.
 
 서버와 필수 설정 상태는 health endpoint로 확인할 수 있습니다.
 
@@ -140,7 +152,7 @@ uvicorn main:app --reload --host 0.0.0.0 --port 8000
 curl http://127.0.0.1:8000/api/v1/health
 ```
 
-`status`가 `degraded`이고 `gemini_api_key`가 `false`이면 서버 데모 키가 없다는 뜻입니다. 대시보드에서 사용자 Gemini API 키를 입력하거나 서버에 `GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`를 설정해야 NPC 생성 API를 사용할 수 있습니다.
+`status`가 `degraded`이고 `gemini_api_key`가 `false`이면 서버 데모 키가 없다는 뜻입니다. 대시보드에서 사용자 Gemini API 키를 입력하거나 서버에 `GEMINI_API_KEY` 또는 `GOOGLE_API_KEY`를 설정해야 NPC 생성 API를 사용할 수 있습니다. v1 번들 가져오기, 검증, Unity export는 키 없이 동작합니다.
 
 의존성 버전은 직접 의존성은 `requirements.txt`, 전이 의존성까지는 `constraints.txt`에 고정합니다. 갱신할 때는 `requirements.txt`의 버전을 바꾼 뒤, 새 Python 3.11 venv에서 `pip install -r requirements.txt`를 실행하고 `pip freeze` 결과로 `constraints.txt`를 교체하세요(파일 위 주석은 유지).
 
@@ -261,7 +273,7 @@ curl -b npc-cookies.txt http://127.0.0.1:8000/api/v1/generations/{generation_id}
 
 ## v2 API (개발 중)
 
-`/api/v2`는 NPC를 데이터 문서로 다룹니다(`docs/design-v2.md`). v1 API와 v1 대시보드 화면은 그대로이고, 대시보드 위쪽의 **NPC 프로젝트 (v2)** 탭에서 프로젝트, 검증 결과, v1 가져오기, 번들, Unity export, 삭제를 다룰 수 있습니다. 지금 있는 것은 프로젝트, World Spec, NPC 조회·삭제, 검증, v1 번들 가져오기, 프로젝트 번들 다운로드·복원, **NPC 생성 job과 job 조회**입니다. 생성은 API로 직접 호출하거나 v2 탭의 **NPC 생성** 화면(T12b)에서 할 수 있습니다. 이 화면은 컨셉(1~4000자)·`npc_id`(최대 64자)·`max_dialogue_depth`(1~8)를 보내기 전에 브라우저에서 검사하고, 1회성 `client_api_key`는 제출하는 즉시 입력 칸에서 지우며 저장하지 않습니다. 이어서 job을 폴링하고(`화면 추적 중단`을 누르거나 v1 탭으로 나가면 추적만 멈추며, 서버가 이미 접수한 작업은 계속 실행될 수 있습니다), `COMPLETED`·`FAILED` 결과를 카드로 보여 줍니다. 이 화면은 mock 단위 테스트와 모의 서버 브라우저 스모크를 통과했고, 실제 Gemini 키로 한 생성은 시험하지 않았습니다. 모든 문서는 서명 세션 쿠키별로 분리됩니다.
+`/api/v2`는 NPC를 데이터 문서로 다룹니다(`docs/design-v2.md`). v1 API는 그대로이고 v1 코드 생성 화면은 대시보드의 **C# 코드 생성 (v1)**에 있습니다. 대시보드의 기본 화면 **NPC 프로젝트**에서 프로젝트, 검증 결과, v1 가져오기, 번들, Unity export, 삭제를 다룰 수 있습니다. 지금 있는 것은 프로젝트, World Spec, NPC 조회·삭제, 검증, v1 번들 가져오기, 프로젝트 번들 다운로드·복원, **NPC 생성 job과 job 조회**입니다. 생성은 API로 직접 호출하거나 프로젝트의 **NPC 추가 > NPC 생성** 화면(T12b)에서 할 수 있습니다. 이 화면은 컨셉(1~4000자)·`npc_id`(최대 64자)·`max_dialogue_depth`(1~8)를 보내기 전에 브라우저에서 검사하고, 1회성 `client_api_key`는 제출하는 즉시 입력 칸에서 지우며 저장하지 않습니다. 이어서 job을 폴링하고(`화면 추적 중단`을 누르거나 **C# 코드 생성 (v1)** 화면으로 나가면 추적만 멈추며, 서버가 이미 접수한 작업은 계속 실행될 수 있습니다), `COMPLETED`·`FAILED` 결과를 카드로 보여 줍니다. 이 화면은 mock 단위 테스트와 모의 서버 브라우저 스모크(화면 통합 전 기준)를 통과했고, 실제 Gemini 키로 한 생성은 시험하지 않았습니다. 모든 문서는 서명 세션 쿠키별로 분리됩니다.
 
 | 라우트 | 설명 |
 | --- | --- |
