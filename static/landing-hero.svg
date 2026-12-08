@@ -1,0 +1,63 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 480" fill="none">
+  <defs>
+    <radialGradient id="atmosphere" cx="50%" cy="48%" r="58%"><stop stop-color="#34442b" stop-opacity=".55"/><stop offset=".55" stop-color="#1a251c" stop-opacity=".35"/><stop offset="1" stop-color="#101310" stop-opacity="0"/></radialGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#27362a"/><stop offset="1" stop-color="#151d17"/></linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#e6efcf"/><stop offset="1" stop-color="#778d6a"/></linearGradient>
+    <linearGradient id="lime" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#eeff9d"/><stop offset="1" stop-color="#a9d948"/></linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M24 0H0V24" stroke="#9bb58d" stroke-opacity=".09" stroke-width=".7"/></pattern>
+    <pattern id="grain" width="37" height="37" patternUnits="userSpaceOnUse"><circle cx="4" cy="8" r=".6" fill="#d5e8b3" fill-opacity=".23"/><circle cx="27" cy="19" r=".45" fill="#d5e8b3" fill-opacity=".17"/><circle cx="13" cy="32" r=".5" fill="#d5e8b3" fill-opacity=".15"/></pattern>
+    <filter id="glow" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="6"/></filter>
+  </defs>
+  <!-- An open field integrates with the surrounding dark page. -->
+  <rect width="600" height="480" fill="url(#atmosphere)"/>
+  <rect x="25" y="18" width="550" height="444" fill="url(#grid)"/>
+  <rect x="25" y="18" width="550" height="444" fill="url(#grain)"/>
+  <g stroke="#71886c" stroke-opacity=".35" stroke-width="1">
+    <path d="M28 63V35h28M544 35h28v28M28 417v28h28M544 445h28v-28"/>
+    <path d="M300 33v18m-9-9h18M300 429v18m-9-9h18M34 240h18m-9-9v18M548 240h18m-9-9v18"/>
+    <circle cx="300" cy="240" r="177" stroke-dasharray="2 7"/><circle cx="300" cy="240" r="151" stroke-opacity=".35"/>
+    <path d="M109 116h31M460 116h31M109 364h31M460 364h31"/>
+  </g>
+  <!-- Dialogue routes: one choice is active, the rest recede. -->
+  <g stroke="#627b60" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M222 219h-42v-83h-34M222 260h-42v85h-34M378 210h40v-78h35M378 250h53v90h22"/>
+    <path d="M180 176h-30M418 174h29M431 291h26" stroke-dasharray="3 5" opacity=".55"/>
+  </g>
+  <path d="M146 136h34v83h42M378 210h40v-78h35" stroke="#d9ff66" stroke-opacity=".22" stroke-width="9" filter="url(#glow)"/>
+  <path d="M146 136h34v83h42M378 210h40v-78h35" stroke="#d9ff66" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#d9ff66"><circle cx="180" cy="136" r="3"/><circle cx="180" cy="219" r="3"/><circle cx="418" cy="210" r="3"/><circle cx="418" cy="132" r="3"/></g>
+  <g fill="#18221a" stroke="#617b5d" stroke-width="1.2"><circle cx="180" cy="260" r="3"/><circle cx="180" cy="345" r="3"/><circle cx="431" cy="250" r="3"/><circle cx="431" cy="340" r="3"/></g>
+  <!-- Incoming and outgoing dialogue cards use marks rather than lettering. -->
+  <g>
+    <path d="M47 104h99v64H47z" fill="#1a251b" stroke="#b0d461" stroke-width="1.2"/>
+    <path d="M47 104h99v4H47z" fill="#d9ff66"/><circle cx="62" cy="122" r="4" fill="#d9ff66"/>
+    <path d="M73 120h50M73 128h36M58 145h66M58 152h43" stroke="#9aaf90" stroke-width="2" stroke-linecap="round" opacity=".65"/>
+    <path d="M47 312h99v64H47z" fill="#171f18" stroke="#50674f"/>
+    <circle cx="62" cy="330" r="4" fill="#60795c"/><path d="M73 328h48M73 336h31M58 353h66M58 360h42" stroke="#71896c" stroke-width="2" stroke-linecap="round" opacity=".6"/>
+    <path d="M453 100h100v64H453z" fill="#263322" stroke="#d9ff66" stroke-width="1.4"/>
+    <path d="M453 100h4v64h-4z" fill="#d9ff66"/><circle cx="469" cy="119" r="4" fill="#d9ff66"/>
+    <path d="M480 117h52M480 125h37M465 143h68M465 150h45" stroke="#dce9c6" stroke-width="2" stroke-linecap="round" opacity=".8"/>
+    <path d="M453 308h100v64H453z" fill="#171f18" stroke="#50674f"/>
+    <circle cx="469" cy="326" r="4" fill="#60795c"/><path d="M480 324h48M480 332h35M465 349h68M465 356h42" stroke="#71896c" stroke-width="2" stroke-linecap="round" opacity=".6"/>
+  </g>
+  <!-- Framed, faceted character: the decision point. -->
+  <path d="M222 171l18-18h120l18 18v138l-18 18H240l-18-18z" fill="#101710" stroke="#819b72" stroke-width="1.2"/>
+  <path d="M228 174l15-15h114l15 15v132l-15 15H243l-15-15z" fill="url(#panel)"/>
+  <path d="M241 171h18M241 171v18M359 171h-18M359 171v18M241 309h18M241 309v-18M359 309h-18M359 309v-18" stroke="#a9c89a" stroke-opacity=".55"/>
+  <circle cx="300" cy="231" r="62" fill="#9fcb5c" fill-opacity=".06" stroke="#b8dd81" stroke-opacity=".25"/>
+  <circle cx="300" cy="231" r="51" stroke="#c0df91" stroke-opacity=".18" stroke-dasharray="2 5"/>
+  <path d="M259 280l17-15 12-4h24l12 4 17 15v17h-82z" fill="#536f4f"/>
+  <path d="M259 280l29-19 12 16-18 20h-23z" fill="#819a70"/><path d="M341 280l-29-19-12 16 18 20h23z" fill="#344d38"/>
+  <path d="M288 252h24v15l-12 10-12-10z" fill="#b0c59b"/>
+  <path d="M270 207l8-20 22-8 22 8 8 20-4 30-12 18-14 6-14-6-12-18z" fill="url(#face)"/>
+  <path d="M270 207l8-20 22-8v28l-18 9z" fill="#d0e1ba"/><path d="M300 179l22 8 8 20-12 9-18-9z" fill="#90a987"/>
+  <path d="M274 216l8 0 18-9v28l-15 13-11-11z" fill="#adc5a0"/><path d="M300 207l18 9h8v21l-11 11-15-13z" fill="#718c70"/>
+  <path d="M285 248l15-13 15 13-1 7-14 6-14-6z" fill="#a2b998"/>
+  <path d="M279 222l11 1M310 223l11-1" stroke="#253b2c" stroke-width="2.5" stroke-linecap="round"/><path d="M296 242h8" stroke="#456047" stroke-width="1.5" stroke-linecap="round"/>
+  <path d="M270 207l8-20 22-8 22 8 8 20M270 207l4 30 12 18 14 6 14-6 12-18 4-30" stroke="#d7e9c5" stroke-opacity=".65" stroke-width="1.2"/>
+  <path d="M251 298h98" stroke="#a6bf91" stroke-opacity=".4"/><circle cx="300" cy="312" r="3" fill="#d9ff66"/>
+  <path d="M209 219h13M378 210h13" stroke="#d9ff66" stroke-width="3"/><path d="M209 260h13M378 250h13" stroke="#718a69" stroke-width="2"/>
+  <!-- Peripheral instrument marks. -->
+  <g stroke="#87a27c" stroke-opacity=".5"><path d="M78 77h34M78 82h21M488 397h34M501 402h21"/><path d="M152 61v12m-6-6h12M450 414v12m-6-6h12"/><circle cx="450" cy="67" r="5"/><circle cx="150" cy="414" r="5"/></g>
+  <g fill="#d9ff66"><path d="M195 98l4 4-4 4-4-4z"/><path d="M406 370l4 4-4 4-4-4z" opacity=".55"/></g>
+</svg>

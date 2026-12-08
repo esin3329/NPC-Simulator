@@ -43,19 +43,36 @@ app.add_middleware(RequestBodyLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES,
 app.add_middleware(SessionCookieMiddleware)
 app.include_router(v2_router)
 
-DASHBOARD_HEADERS = {
-    # The page loads only same-origin assets; inline scripts and styles are still used by index.html.
-    "Content-Security-Policy": (
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
-    ),
+PAGE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
 }
 
+DASHBOARD_HEADERS = {
+    **PAGE_HEADERS,
+    # The existing dashboard still uses inline scripts and styles.
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+    ),
+}
+
+LANDING_HEADERS = {
+    **PAGE_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; img-src 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+    ),
+}
+
 
 @app.get("/")
+def landing():
+    return FileResponse(BASE_DIR / "landing.html", headers=LANDING_HEADERS)
+
+
+@app.get("/dashboard")
 def dashboard():
     return FileResponse(BASE_DIR / "index.html", headers=DASHBOARD_HEADERS)
 
@@ -65,6 +82,24 @@ def dashboard_css():
     return FileResponse(
         BASE_DIR / "static" / "dashboard.css",
         media_type="text/css; charset=utf-8",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/static/landing.css")
+def landing_css():
+    return FileResponse(
+        BASE_DIR / "static" / "landing.css",
+        media_type="text/css; charset=utf-8",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.get("/static/landing-hero.svg")
+def landing_hero():
+    return FileResponse(
+        BASE_DIR / "static" / "landing-hero.svg",
+        media_type="image/svg+xml",
         headers={"X-Content-Type-Options": "nosniff"},
     )
 
