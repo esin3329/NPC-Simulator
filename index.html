@@ -10,10 +10,10 @@
   </head>
   <body class="min-h-screen text-slate-100 antialiased">
     <nav aria-label="대시보드 선택" class="mx-auto flex max-w-[1500px] gap-2 px-3 pt-3 sm:px-4 lg:px-6">
-      <button type="button" data-dashboard="v1" aria-pressed="true">NPC 생성 (v1)</button>
-      <button type="button" data-dashboard="v2" aria-pressed="false">NPC 프로젝트 (v2)</button>
+      <button type="button" data-dashboard="v2" aria-pressed="true">NPC 프로젝트</button>
+      <button type="button" data-dashboard="v1" aria-pressed="false">C# 코드 생성 (v1)</button>
     </nav>
-    <main id="v1App" class="mx-auto grid min-h-screen max-w-[1500px] gap-4 px-3 py-3 sm:px-4 lg:grid-cols-[400px_minmax(0,1fr)] lg:px-6 lg:py-6">
+    <main id="v1App" class="mx-auto grid min-h-screen max-w-[1500px] gap-4 px-3 py-3 sm:px-4 lg:grid-cols-[400px_minmax(0,1fr)] lg:px-6 lg:py-6" hidden>
       <p id="appStatus" class="col-span-full rounded-md border border-line bg-void/75 px-4 py-3 text-sm text-slate-300" role="status" aria-live="polite" aria-atomic="true">백엔드 연결을 확인하는 중입니다.</p>
       <p id="storageBanner" role="status" class="rounded-md border border-amber/40 bg-amber/10 px-4 py-3 text-sm text-amber lg:col-span-2" hidden>
         이 서버는 작업을 보관하지 않습니다. 번들을 내려받으세요.
@@ -224,6 +224,7 @@
                 <i data-lucide="package-down" class="h-4 w-4"></i>
                 전체 저장
               </button>
+              <button id="importToProjectButton" type="button" disabled class="inline-flex min-h-11 items-center rounded-md border border-cyan/60 bg-cyan/15 px-3 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">NPC 프로젝트로 가져오기</button>
             </div>
           </div>
           <div class="min-h-0 flex-1 overflow-hidden p-5">
@@ -279,12 +280,16 @@
       </section>
     </main>
 
-    <section id="v2App" aria-labelledby="v2Title" class="mx-auto grid max-w-[1100px] gap-4 px-3 py-3 sm:px-4 lg:px-6" hidden>
+    <section id="v2App" aria-labelledby="v2Title" class="mx-auto grid max-w-[1100px] gap-4 px-3 py-3 sm:px-4 lg:px-6">
       <p id="v2Banner" role="status" class="rounded-md border border-amber/40 bg-amber/10 px-4 py-3 text-sm text-amber" hidden>
         이 서버는 작업을 보관하지 않습니다. 번들을 내려받으세요.
       </p>
-      <h1 id="v2Title" class="text-2xl font-bold text-white">NPC 프로젝트 (v2)</h1>
-      <p class="text-sm text-slate-400">NPC를 데이터 문서로 관리합니다. 작업은 이 브라우저 세션에만 보입니다. 프로젝트를 연 뒤 'NPC 생성'에서 컨셉으로 NPC를 만들거나, 'v1 가져오기'로 v1 번들을 가져올 수 있습니다.</p>
+      <h1 id="v2Title" class="text-2xl font-bold text-white">NPC 프로젝트</h1>
+      <p class="text-sm text-slate-400">작업은 이 브라우저 세션에만 보입니다.</p>
+      <div id="v2Pending" class="flex flex-wrap items-center justify-between gap-3 rounded-md border border-cyan/40 bg-cyan/10 px-4 py-3 text-sm text-slate-100" hidden>
+        <p id="v2PendingText" role="status" class="min-w-0"></p>
+        <button type="button" id="v2PendingCancel" class="rounded-md border border-line bg-panelSoft px-3 py-2 text-sm disabled:opacity-50">가져오기 취소</button>
+      </div>
       <p id="v2Alert" role="alert" class="rounded-md border border-rose/50 bg-rose/10 px-4 py-3 text-sm text-rose" hidden></p>
       <p id="v2Status" role="status" aria-live="polite" class="min-h-5 text-sm text-cyan"></p>
       <div id="v2Content" class="grid gap-4"></div>
@@ -398,6 +403,7 @@
       const comparePanel = $("comparePanel");
       const uploadBundleButton = $("uploadBundleButton");
       const bundleUploadInput = $("bundleUploadInput");
+      const importToProjectButton = $("importToProjectButton");
 
       const apiBaseUrl = window.location.protocol === "file:" ? "http://127.0.0.1:8000" : window.location.origin;
       const urls = {
@@ -512,6 +518,7 @@
         downloadButton.disabled = disabled;
         downloadBundleButton.disabled = disabled;
         downloadTarget.disabled = disabled;
+        importToProjectButton.disabled = disabled;
       }
 
       function seconds(ms) {
@@ -1087,6 +1094,11 @@
       copyActiveButton.addEventListener("click", copyActiveOutput);
       downloadButton.addEventListener("click", downloadSelectedOutput);
       downloadBundleButton.addEventListener("click", downloadBundle);
+      // The project screens take the result as it is in memory; nothing is sent until the user confirms there.
+      importToProjectButton.addEventListener("click", () => {
+        if (!currentPayload || generationActive) return;
+        window.dispatchEvent(new CustomEvent("npcsim:v1-import", { detail: { bundle: currentPayload, name: npcName.textContent } }));
+      });
       uploadBundleButton.addEventListener("click", () => bundleUploadInput.click());
       bundleUploadInput.addEventListener("change", () => openBundleFile(bundleUploadInput.files[0]));
       $("refreshHistoryButton").addEventListener("click", loadHistory);
@@ -1118,6 +1130,8 @@
         let tracking = null; // the polling of one generation job, see trackJob
         let trackingEpoch = 0; // grows on every cancelTracking(), even when nothing is being polled
         let serverHasApiKey = null; // true/false from /api/v1/health; null when it could not be read
+        let pendingImport = null; // a v1 result waiting for its project: { bundle, label, sending }
+        let showImportSource = null; // set by the import screen on display, so that it follows pendingImport
 
         const STYLE = {
           card: "glass grid gap-3 rounded-lg border border-line p-4",
@@ -1158,6 +1172,10 @@
           el("span", { class: `rounded border px-2 py-0.5 text-xs font-semibold ${BADGES[readiness] || "border-line text-slate-400"}` }, readiness || "확인 전");
         const list = (items, render, empty) =>
           items.length ? el("ul", { class: "grid gap-2" }, items.map((item) => el("li", {}, render(item)))) : el("p", { class: STYLE.muted }, empty);
+        // Optional inputs stay folded away until asked for, or until one of them needs fixing.
+        const advancedSettings = (id, ...children) =>
+          el("details", { id }, el("summary", { class: "cursor-pointer text-sm text-cyan" }, "고급 설정"),
+            el("div", { class: "mt-3 grid gap-3" }, ...children));
 
         // --- messages and requests -------------------------------------------------------
 
@@ -1343,12 +1361,24 @@
         function startScreen(heading, ...nodes) {
           cancelTracking();
           view += 1;
+          showImportSource = null;
           fail("");
           const title = el("h2", { class: "text-xl font-semibold text-white", tabindex: "-1" }, heading);
           content.replaceChildren(title, ...nodes);
           return { token: view, title };
         }
         const stale = (token) => token !== view;
+        // Where opening a project leads: straight to the import while a v1 result is waiting.
+        const entrySection = () => (pendingImport ? "import" : "npcs");
+
+        function renderPending() {
+          byId("v2Pending").hidden = !pendingImport;
+          byId("v2PendingText").textContent = pendingImport
+            ? `가져오기 대기 중인 v1 결과: ${pendingImport.label}. 대상 프로젝트를 열거나 새로 만든 뒤 '가져오기'를 누르세요.`
+            : "";
+          byId("v2PendingCancel").disabled = Boolean(pendingImport?.sending);
+          showImportSource?.();
+        }
 
         async function showProjects(message) {
           const listArea = el("div", {}, el("p", { class: STYLE.muted }, "불러오는 중입니다."));
@@ -1359,7 +1389,7 @@
             const { projects } = await getJson("GET", "/projects");
             if (stale(token)) return;
             listArea.replaceChildren(list(projects, (project) => el("div", { class: "flex flex-wrap items-center gap-3" },
-              button(project.name, () => showProject(project.project_id), "link"),
+              button(project.name, () => showProject(project.project_id, "", entrySection()), "link"),
               el("span", { class: STYLE.muted }, `${project.project_id} · World Spec ${project.world_spec_revision}`)),
               "아직 프로젝트가 없습니다."));
           });
@@ -1371,29 +1401,38 @@
           const spec = el("textarea", { class: `${STYLE.input} min-h-40 font-mono`, id: "v2NewSpec", spellcheck: "false" });
           spec.value = JSON.stringify({ states: ["Idle", "Guarded", "Trusting"], variables: [], factions: [], actions: [] }, null, 2);
           const submit = el("button", { type: "submit", class: STYLE.primary }, "프로젝트 만들기");
-          const form = el("form", { class: "grid gap-3" }, field("이름", name),
-            field("project_id (선택, 최대 48자)", id.input, id.hint), field("World Spec (JSON)", spec), submit);
+          const advanced = advancedSettings("v2NewAdvanced",
+            field("project_id (선택, 최대 48자)", id.input, id.hint), field("World Spec (JSON)", spec));
+          const form = el("form", { class: "grid gap-3" }, field("이름", name), advanced, submit);
           form.addEventListener("submit", (event) => {
             event.preventDefault();
             act(submit, async () => {
               if (!name.value.trim()) throw new ApiError(0, "프로젝트 이름을 입력하세요.");
               const problem = id.check();
-              if (problem) throw new ApiError(0, `project_id: ${problem}`);
-              const worldSpec = parseSpec(spec.value);
+              if (problem) { advanced.open = true; throw new ApiError(0, `project_id: ${problem}`); }
+              let worldSpec;
+              try {
+                worldSpec = parseSpec(spec.value);
+              } catch (error) {
+                advanced.open = true;
+                throw error;
+              }
               const chosen = id.input.value.trim();
               if (chosen && "project_id" in worldSpec && worldSpec.project_id !== chosen) {
+                advanced.open = true;
                 throw new ApiError(0, "project_id 칸과 World Spec JSON의 project_id가 다릅니다. 같게 맞추거나 한쪽을 지우세요.");
               }
               let created;
               try {
                 created = await getJson("POST", "/projects", { body: { name: name.value, world_spec: chosen ? { ...worldSpec, project_id: chosen } : worldSpec } });
               } catch (error) {
+                if (error.status === 409 || error.status === 422) advanced.open = true;
                 // The project count limit also answers 409 and keeps its own text.
                 const taken = error.status === 409 && /^project '(.+)' already exists$/.exec(describeDetail(error.detail));
                 if (taken) throw new ApiError(409, `'${taken[1]}'는 이미 있는 프로젝트 ID입니다. 다른 ID를 쓰세요. 아무것도 바꾸지 않았습니다.`);
                 throw error;
               }
-              await showProject(created.project_id, "프로젝트를 만들었습니다.");
+              await showProject(created.project_id, "프로젝트를 만들었습니다.", entrySection());
             });
           });
           return card("새 프로젝트", form);
@@ -1410,7 +1449,7 @@
           }));
           const restore = button("새 프로젝트로 복원", () => act(restore, async () => {
             const bundle = await readJsonFile(file);
-            if (bundle?.bundle_type !== "npcsim.project") throw new ApiError(0, "v2 프로젝트 번들이 아닙니다. v1 파일은 프로젝트 안의 'v1 가져오기'를 쓰세요.");
+            if (bundle?.bundle_type !== "npcsim.project") throw new ApiError(0, "v2 프로젝트 번들이 아닙니다. v1 파일은 프로젝트 안의 'NPC 추가'에서 'v1 번들 가져오기'를 쓰세요.");
             const target = id.input.value.trim();
             if (!target) throw new ApiError(0, "새 프로젝트 ID를 입력하세요.");
             if (id.check()) throw new ApiError(0, `project_id: ${id.check()}`);
@@ -1432,21 +1471,28 @@
               list(pending, (npc) => el("div", { class: "flex flex-wrap items-center gap-2" },
                 button(npc.npc_id, () => showNpc(projectId, npc.npc_id), "link"), badge(npc.production_readiness)), "모든 NPC가 READY입니다."),
               restored.warnings.length ? list(restored.warnings, (warning) => el("span", { class: "text-sm text-amber" }, warning), "") : null,
-              button("복원한 프로젝트 열기", () => showProject(projectId), "primary"),
+              button("복원한 프로젝트 열기", () => showProject(projectId, "", entrySection()), "primary"),
             );
           }), "primary");
           return card("번들에서 복원", field("프로젝트 번들 파일", file),
             field("project_id (최대 48자)", id.input, id.hint), restore, result);
         }
 
-        const SECTIONS = [["npcs", "NPC 목록"], ["generate", "NPC 생성"], ["spec", "World Spec"], ["import", "v1 가져오기"], ["export", "번들과 Unity export"]];
+        const SECTIONS = [["npcs", "NPC 목록"], ["add", "NPC 추가"], ["spec", "World Spec"], ["export", "번들과 Unity export"]];
+        const ADD_MODES = [["generate", "NPC 생성"], ["import", "v1 번들 가져오기"]]; // the screens under 'NPC 추가'
 
         async function showProject(projectId, message, section = "npcs") {
           const body = el("div", { class: "grid gap-4" }, el("p", { class: STYLE.muted }, "불러오는 중입니다."));
+          const adding = ADD_MODES.some(([key]) => key === section);
+          const current = adding ? "add" : section;
+          const open = (key) => showProject(projectId, "", key !== "add" ? key : adding ? section : pendingImport ? "import" : "generate");
           const nav = el("nav", { "aria-label": "프로젝트 화면", class: "flex flex-wrap gap-2" },
-            SECTIONS.map(([key, label]) => button(label, () => showProject(projectId, "", key), key === section ? "primary" : "button",
-              { "aria-current": key === section ? "page" : null })));
-          const { token, title } = startScreen("프로젝트", button("← 프로젝트 목록", () => showProjects(), "link"), nav, body);
+            SECTIONS.map(([key, label]) => button(label, () => open(key), key === current ? "primary" : "button",
+              { "aria-current": key === current ? "page" : null, "data-section": key })));
+          const modes = adding ? el("div", { id: "v2AddModes", role: "group", "aria-label": "NPC 추가 방식", class: "flex flex-wrap gap-2" },
+            ADD_MODES.map(([key, label]) => button(label, () => showProject(projectId, "", key), key === section ? "primary" : "button",
+              { "aria-pressed": String(key === section), "data-add-mode": key }))) : "";
+          const { token, title } = startScreen("프로젝트", button("← 프로젝트 목록", () => showProjects(), "link"), nav, modes, body);
           say(message);
           title.focus();
           await act(null, async () => {
@@ -1489,7 +1535,7 @@
               el("span", { class: STYLE.muted }, npc.npc_id), badge(npc.readiness),
               el("span", { class: STYLE.muted }, `가져오기 손실 ${npc.import_loss_count}건`),
               el("span", { class: STYLE.muted }, `${npc.revision_id} · ${new Date(npc.latest_revision_at).toLocaleString()}`));
-          }, "아직 NPC가 없습니다. 'NPC 생성'에서 컨셉으로 만들거나 'v1 가져오기'로 v1 번들을 추가할 수 있습니다.");
+          }, "아직 NPC가 없습니다. 'NPC 추가'에서 컨셉으로 생성하거나 v1 번들을 가져올 수 있습니다.");
           const remove = button("프로젝트 삭제", () => confirmDelete(project, null), "danger");
           const unknown = npcs.some((npc) => !npc.readiness)
             ? el("p", { class: STYLE.muted }, "'확인 전'은 아직 검증 결과를 계산하지 않은 NPC입니다. 이름을 눌러 상세를 열면 계산합니다.")
@@ -1651,11 +1697,13 @@
           const stop = button("화면 추적 중단", () => { cancelTracking(); submit.focus(); }, "button", { hidden: true });
           const results = el("div", { class: "grid gap-3" });
           const submit = el("button", { type: "submit", class: STYLE.primary }, "NPC 생성 시작");
+          const advanced = advancedSettings("v2GenAdvanced",
+            field("npc_id (선택, 최대 64자)", npcId.input, npcId.hint),
+            field("max_dialogue_depth (1~8)", depth));
           const form = el("form", { class: "grid gap-3", novalidate: true },
             field("concept (필수)", concept, count),
-            field("npc_id (선택, 최대 64자)", npcId.input, npcId.hint),
-            field("max_dialogue_depth (1~8)", depth),
-            field("API 키 (선택)", keyInput, keyHelp),
+            field(serverHasApiKey === false ? "API 키 (필수)" : "API 키 (선택)", keyInput, keyHelp),
+            advanced,
             submit);
 
           const settle = () => { stop.hidden = true; submit.disabled = false; };
@@ -1681,6 +1729,7 @@
                   results.replaceChildren(completedCard(project, done));
                 } else {
                   say("");
+                  if (done.error_code === "conflict") advanced.open = true; // the fix is the npc_id
                   progress.replaceChildren(el("p", { class: "font-semibold" }, "생성이 실패했습니다."), el("p", { class: STYLE.muted }, `job_id ${job.job_id}`));
                   results.replaceChildren(failedCard(done));
                 }
@@ -1714,11 +1763,11 @@
             if (!length) { showError("concept를 입력하세요. 공백만으로는 생성할 수 없습니다."); concept.focus(); return; }
             if (length > CONCEPT_MAX) { showError(`concept는 ${CONCEPT_MAX}자까지입니다. 지금 ${length}자입니다.`); concept.focus(); return; }
             const idProblem = npcId.check();
-            if (idProblem) { showError(`npc_id: ${idProblem}`); npcId.input.focus(); return; }
+            if (idProblem) { showError(`npc_id: ${idProblem}`); advanced.open = true; npcId.input.focus(); return; }
             const depthText = depth.value.trim();
             const depthNumber = Number(depthText);
             if (!depthText || !Number.isInteger(depthNumber) || depthNumber < 1 || depthNumber > 8) {
-              showError("max_dialogue_depth는 1에서 8 사이의 정수여야 합니다."); depth.focus(); return;
+              showError("max_dialogue_depth는 1에서 8 사이의 정수여야 합니다."); advanced.open = true; depth.focus(); return;
             }
             // The key leaves the page's inputs before anything is sent, and is only ever part of the request body.
             const apiKey = keyInput.value.trim(); keyInput.value = "";
@@ -1743,6 +1792,7 @@
               if (stale(token)) return;
               say("");
               submit.disabled = false;
+              if (chosen && (error.status === 409 || error.status === 422)) advanced.open = true;
               showError(generateMessage(error));
               return;
             }
@@ -1763,7 +1813,7 @@
           });
 
           body.replaceChildren(card("NPC 생성",
-            el("p", { class: STYLE.muted }, "컨셉을 적으면 이 프로젝트의 World Spec에 맞춰 NPC를 만들고 검증한 뒤 저장합니다. 보통 수십 초가 걸립니다. 다른 화면으로 가면 화면 추적만 멈추고, 서버가 접수한 작업은 계속 실행될 수 있습니다."),
+            el("p", { class: STYLE.muted }, "보통 수십 초가 걸립니다. 다른 화면으로 가면 화면 추적만 멈추고, 서버가 접수한 작업은 계속 실행될 수 있습니다."),
             form, formAlert, progress, stop, results));
         }
 
@@ -1808,16 +1858,25 @@
         }
         const textList = (items, empty) => list(items, (item) => el("span", { class: "text-sm" }, item), empty);
 
-        async function importScreen(project, body) {
-          const file = el("input", { class: STYLE.input, type: "file", accept: "application/json,.json" });
-          const npcId = el("input", { class: STYLE.input, autocomplete: "off", placeholder: "비워 두면 v1의 system_name을 씁니다" });
+        async function importScreen(project, body, token) {
+          const file = el("input", { class: STYLE.input, type: "file", accept: "application/json,.json", id: "v2ImportFile" });
+          const fileField = field("v1 full bundle 파일", file);
+          const source = el("p", { id: "v2ImportSource", class: "text-sm text-slate-100" });
+          const npcId = el("input", { class: STYLE.input, id: "v2ImportNpcId", autocomplete: "off", placeholder: "비워 두면 v1의 system_name을 씁니다" });
           const result = el("div", { class: "grid gap-3" });
+          // A waiting v1 result takes the place of the file; cancelling or importing it brings the file input back.
           const submit = button("가져오기", () => act(submit, async () => {
-            const bundle = await readJsonFile(file);
+            const waiting = pendingImport;
+            if (waiting?.sending) throw new ApiError(0, "이 v1 결과를 보내는 중입니다. 잠시 뒤 다시 확인하세요.");
+            const bundle = waiting ? waiting.bundle : await readJsonFile(file);
             if (bundle?.bundle_type === "npcsim.project") throw new ApiError(0, "v2 프로젝트 번들입니다. 프로젝트 목록의 '번들에서 복원'을 쓰세요.");
             const query = npcId.value.trim() ? `?npc_id=${encodeURIComponent(npcId.value.trim())}` : "";
             result.replaceChildren();
             say("변환하는 중입니다.");
+            if (waiting) {
+              waiting.sending = true;
+              renderPending();
+            }
             let imported;
             try {
               imported = await getJson("POST", `${projectPath(project)}/imports${query}`, { body: bundle });
@@ -1825,13 +1884,25 @@
               const report = error.detail?.report;
               if (report) result.replaceChildren(el("h3", { class: "font-semibold" }, "저장하지 않은 이유"), textList(report.issues, ""));
               const duplicate = error.status === 409 && /^NPC '(.+)' already exists$/.exec(describeDetail(error.detail));
-              if (duplicate) {
-                throw new ApiError(409, `'${duplicate[1]}' NPC가 이미 있습니다. 'npc_id (선택)'에 다른 ID를 넣고 다시 가져오세요. 아무것도 바꾸지 않았습니다.`);
+              const message = duplicate
+                ? `'${duplicate[1]}' NPC가 이미 있습니다. 'npc_id (선택)'에 다른 ID를 넣고 다시 가져오세요. 아무것도 바꾸지 않았습니다.`
+                : error.message;
+              // The alert area is shared, so after a screen change it has to say which import failed.
+              throw new ApiError(error.status, stale(token) ? `'${project.project_id}' 프로젝트로의 v1 가져오기에 실패했습니다. ${message}` : message);
+            } finally {
+              if (waiting) {
+                waiting.sending = false;
+                renderPending();
               }
-              throw error;
+            }
+            // Only what was sent is cleared: a result chosen in the meantime stays.
+            if (waiting && pendingImport === waiting) {
+              pendingImport = null;
+              renderPending();
             }
             const conversion = imported.validation.conversion;
             say(`'${imported.npc_id}'를 가져왔습니다.`);
+            if (stale(token)) return;
             const heading = el("h3", { class: "text-base font-semibold text-white", tabindex: "-1" }, "변환 결과");
             result.replaceChildren(heading, el("div", { class: "flex items-center gap-2" }, badge(imported.validation.production_readiness),
               button(`${imported.npc_id} 열기`, () => showNpc(project.project_id, imported.npc_id), "primary")),
@@ -1839,8 +1910,16 @@
               el("h4", { class: "font-semibold" }, "변환 경고"), textList(conversion.warnings, "경고가 없습니다."),
               el("p", { class: STYLE.muted }, `옮기지 않은 항목: ${conversion.dropped.join(", ") || "없음"}`));
             heading.focus();
-          }), "primary");
-          body.replaceChildren(card("v1 번들 가져오기", field("v1 full bundle 파일", file), field("npc_id (선택)", npcId), submit, result));
+          }), "primary", { id: "v2ImportSubmit" });
+          body.replaceChildren(card("v1 번들 가져오기", source, fileField, field("npc_id (선택)", npcId), submit, result));
+          showImportSource = () => {
+            fileField.hidden = Boolean(pendingImport);
+            source.hidden = !pendingImport;
+            source.textContent = pendingImport
+              ? `보낼 v1 결과: ${pendingImport.label} → 프로젝트 '${project.name}'. '가져오기'를 누르면 저장합니다.`
+              : "";
+          };
+          showImportSource();
         }
 
         async function exportScreen(project, body, token) {
@@ -1980,7 +2059,7 @@
             control.setAttribute("aria-pressed", String(selected));
             control.className = STYLE[selected ? "primary" : "button"];
           }
-          history.replaceState(null, "", v2 ? "#v2" : window.location.pathname);
+          history.replaceState(null, "", v2 ? window.location.pathname + window.location.search : "#v1");
           if (v2 && !opened) {
             checkStorageMode();
             showProjects().finally(() => { opened = true; });
@@ -1989,7 +2068,28 @@
         for (const control of document.querySelectorAll("[data-dashboard]")) {
           control.addEventListener("click", () => showDashboard(control.dataset.dashboard));
         }
-        showDashboard(window.location.hash === "#v2" ? "v2" : "v1");
+        const dashboardFromHash = () => (window.location.hash === "#v1" ? "v1" : "v2");
+        window.addEventListener("hashchange", () => showDashboard(dashboardFromHash()));
+
+        // 'NPC 프로젝트로 가져오기' on a v1 result: keep it, then let the user pick where it goes.
+        window.addEventListener("npcsim:v1-import", (event) => {
+          const { bundle, name } = event.detail;
+          pendingImport = { bundle, label: `${name} (${bundle.generation_id})`, sending: false };
+          const firstVisit = !opened;
+          opened = true; // so that showDashboard does not load the list too, and the new screen takes the focus
+          showDashboard("v2");
+          if (firstVisit) checkStorageMode();
+          renderPending();
+          showProjects();
+          window.scrollTo(0, 0); // the v1 result can be far down the page
+        });
+        byId("v2PendingCancel").addEventListener("click", () => {
+          pendingImport = null;
+          renderPending();
+          say("v1 결과 가져오기를 취소했습니다.");
+          content.querySelector("h2")?.focus();
+        });
+        showDashboard(dashboardFromHash());
       })();
     </script>
   </body>

@@ -218,16 +218,24 @@ class V2DashboardPageTests(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
-    def test_page_keeps_v1_and_offers_v2_generation(self):
-        response = self.client.get("/")
+    def test_dashboard_opens_in_projects_and_keeps_legacy_code_generation(self):
+        response = self.client.get("/dashboard")
         self.assertEqual(response.status_code, 200)
         html = response.text
-        for expected in ('id="v1App"', 'id="generatorForm"', 'id="v2App"'):
-            with self.subTest(v1=expected):
-                self.assertIn(expected, html)
+        projects = re.search(r'<(?:main|section)\b[^>]*\bid="v2App"[^>]*>', html)
+        legacy = re.search(r'<(?:main|section)\b[^>]*\bid="v1App"[^>]*>', html)
+        self.assertIsNotNone(projects)
+        self.assertIsNotNone(legacy)
+        self.assertNotRegex(projects[0], r"\bhidden\b")
+        self.assertRegex(legacy[0], r"\bhidden\b")
+        self.assertIn('id="generatorForm"', html)
+        self.assertIn("C# 코드 생성 (v1)", html)
+
+    def test_project_add_flow_preserves_generation_status_and_actions(self):
+        html = self.client.get("/dashboard").text
         for expected in (
-            '["generate", "NPC 생성"]',
-            "generate: generateScreen",
+            "NPC 추가",
+            "v1 번들 가져오기",
             "/jobs/",
             "client_api_key",
             "type: \"password\"",
@@ -240,12 +248,6 @@ class V2DashboardPageTests(unittest.TestCase):
         ):
             with self.subTest(v2=expected):
                 self.assertIn(expected, html)
-
-    def test_page_no_longer_says_generation_is_unavailable(self):
-        html = self.client.get("/").text
-        self.assertNotIn("새 NPC 생성은 아직", html)
-        self.assertIn("'NPC 생성'에서 컨셉으로 NPC를 만들거나", html)
-        self.assertIn("'NPC 생성'에서 컨셉으로 만들거나 'v1 가져오기'로 v1 번들을 추가할 수 있습니다.", html)
 
     def test_every_failure_code_the_server_reports_has_a_message(self):
         script = v2_script()
@@ -274,13 +276,35 @@ class V2DashboardPageTests(unittest.TestCase):
         self.assertEqual(favicon.headers["x-content-type-options"], "nosniff")
 
     def test_dashboard_page_carries_a_strict_content_security_policy(self):
-        response = self.client.get("/")
+        response = self.client.get("/dashboard")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["content-security-policy"], CSP)
         self.assertNotRegex(response.headers["content-security-policy"], r"https?:|\*")
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
         self.assertEqual(response.headers["referrer-policy"], "no-referrer")
         self.assertEqual(response.headers["x-frame-options"], "DENY")
+
+
+class LandingPageTests(unittest.TestCase):
+    def test_home_links_to_the_dashboard_and_loads_same_origin_assets(self):
+        with TestClient(app) as client:
+            page = client.get("/")
+            self.assertEqual(page.status_code, 200)
+            self.assertIn('href="/dashboard"', page.text)
+            self.assertNotIn('id="generatorForm"', page.text)
+            self.assertIn("default-src 'none'", page.headers["content-security-policy"])
+            self.assertNotIn("'unsafe-inline'", page.headers["content-security-policy"])
+
+            for attribute, path, media_type in (
+                ("href", "/static/landing.css", "text/css"),
+                ("src", "/static/landing-hero.svg", "image/svg+xml"),
+            ):
+                with self.subTest(path=path):
+                    self.assertIn(f'{attribute}="{path}"', page.text)
+                    asset = client.get(path)
+                    self.assertEqual(asset.status_code, 200)
+                    self.assertEqual(asset.headers["content-type"].split(";")[0], media_type)
+                    self.assertEqual(asset.headers["x-content-type-options"], "nosniff")
 
 
 if __name__ == "__main__":
